@@ -1,0 +1,146 @@
+# Control-plane state, and how the gateway reads it
+
+ADR-001 §1 says the control plane owns the PostgreSQL schema and the gateway routes
+traffic according to it. It does not say how the state gets from one to the other. This
+document is that decision and the contract that follows from it.
+
+## Decision: the gateway reads Postgres directly, through three views
+
+No Redis mirror. The gateway opens its own connection to the same database with a
+read-only role, and reads three views — nothing else.
+
+`swarm-gatekeeper`, which this gateway is ported from, kept its service accounts and
+policies in Redis and invalidated a local cache over pub/sub. That shape made sense
+there: Redis was already in the deployment and the control plane was a different system.
+Here it would mean putting a second stateful component inside the confidential
+environment whose only job is to hold a copy of rows that are already two milliseconds
+away, and taking on the failure mode that copy brings — a mirror that is stale, or
+diverged, in a component whose whole purpose is to decide who may read what.
+
+What Redis was actually buying was cache invalidation, and Postgres has that natively:
+`LISTEN` / `NOTIFY`. The triggers are in the schema migration, so the gateway gets the
+same two-tier cache it had upstream with one fewer thing to deploy.
+
+Accepted consequences:
+
+- **Postgres is in the data path.** A control plane outage already stops bucket and key
+  management; now it also stops the gateway resolving anything it has not cached. The
+  gateway's cache is what keeps a database restart from becoming an S3 outage, so it
+  needs a TTL long enough to ride one out, and must serve from cache while reconnecting.
+- **Connection budget.** The gateway holds a small pool per replica. Sized in the chart,
+  not here.
+- **One schema, two readers.** Changing a view is a cross-component change, with the
+  release ordering that implies. That is exactly why the interface is three views rather
+  than the tables.
+
+## The read interface
+
+The gateway's role is granted `SELECT` on these three views and on nothing else. It
+cannot read `users.password_hash`, and it cannot read a back-storage row except through
+`gateway_buckets`.
+
+```sql
+CREATE ROLE confidential_s3_gateway LOGIN PASSWORD :'gateway_password';
+GRANT CONNECT ON DATABASE confidential_s3 TO confidential_s3_gateway;
+GRANT USAGE ON SCHEMA public TO confidential_s3_gateway;
+GRANT SELECT ON gateway_service_accounts, gateway_buckets, gateway_policy_rules
+  TO confidential_s3_gateway;
+```
+
+The encryption stage additionally needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on
+`encrypted_objects` — it writes the object index. That grant lands with that stage.
+
+### `gateway_service_accounts`
+
+Resolves the `sa_id` carried in the access-key envelope. Feeds
+`ServiceAccountStore::resolve_sa`.
+
+| Column | Meaning |
+| --- | --- |
+| `id` | text, the value that travels inside the access key |
+| `workspace_id` | text |
+| `salt` | `secret_key = HMAC-SHA256(salt, access_key)`, hex |
+| `enabled` | a disabled account resolves but has no rules |
+| `confinement_mode` | `simple`, `advanced`, or NULL for unconfined |
+| `confinement_rego` | the tenant's own module in advanced mode, else NULL |
+
+### `gateway_buckets`
+
+Resolves a client-facing bucket name to an id and, for the external modes, to its
+backend. Feeds `BucketResolver::resolve_bucket` and the routing that follows it.
+
+| Column | Meaning |
+| --- | --- |
+| `id`, `name`, `workspace_id` | text; `name` is unique across the deployment |
+| `mode` | `internal`, `external`, `external_encrypted` |
+| `backend_bucket` | the bucket's name on the backend; NULL for `internal` |
+| `wrapped_kek` | bucket KEK sealed under the master key; set only for `external_encrypted` |
+| `endpoint`, `region`, `force_path_style` | the registered backend; NULL for `internal` |
+| `access_key_id_enc`, `secret_access_key_enc` | sealed backend credentials (below) |
+
+### `gateway_policy_rules`
+
+One row per (service account, bucket, action), in exactly the shape
+`contracts/policy/rule.schema.json` describes and `gateway-policy`'s `PolicyRule`
+deserializes. Feeds `PolicyStore::rules_for_subject`.
+
+| Column | Meaning |
+| --- | --- |
+| `subject` | service account id |
+| `object` | `/s3/<bucket id>/**` |
+| `action` | `read` / `write` / `delete` / `list` |
+| `effect` | always `allow`; the model is default-deny |
+| `conditions` | simple-mode conditions, or NULL |
+
+Two things about this view are load-bearing:
+
+- **`**`, not `*`.** The model matches with `/` as a glob delimiter, so `/s3/<id>/*`
+  admits `a.jpg` and silently denies `nested/a.jpg`. Pinned on both sides by
+  `a_whole_bucket_grant_covers_nested_keys_and_the_bucket_root` (Rust) and the
+  `gateway-views` integration suite (TypeScript).
+- **A disabled account produces no rows.** Disabling revokes through the same path a
+  deletion does, so there is no second revocation mechanism to keep in step.
+
+Advanced-mode `conditions` stay NULL: a tenant's Rego is evaluated as its own model
+through `PolicyEngine::enforce_package`, not folded into the built-in one.
+
+## Cache invalidation
+
+Every insert, update and delete on `service_accounts`, `service_account_grants`,
+`confinement_policies`, `buckets` and `back_storages` fires:
+
+```
+NOTIFY control_plane_changed, '{"entity":"<table>","id":"<row id>"}'
+```
+
+The payload is a hint to drop a cache entry, never a carrier of state — a listener that
+misses a notification must still converge on its TTL, and Postgres caps a payload at
+8000 bytes. A gateway that loses its listener connection should treat its cache as cold.
+
+## Sealed values
+
+Back-storage credentials and bucket KEKs are stored as AES-256-GCM under the app master
+key (ADR-001 §5), as one line of ASCII:
+
+```
+v1:<purpose>:<base64url(iv ‖ tag ‖ ciphertext)>        iv 12 bytes, tag 16 bytes
+```
+
+`purpose` is one of `back_storage.access_key_id`, `back_storage.secret_access_key`,
+`bucket.kek`, and is also the additional authenticated data, as
+`confidential-s3/v1/<purpose>`. Both halves matter: a ciphertext lifted from one column
+into another fails to authenticate instead of decrypting into the wrong meaning.
+
+The reference implementation is `apps/api/src/crypto/sealed-value.ts`. The gateway needs
+to open these to reach an external backend; when it does, that implementation belongs
+beside this document with vectors both sides test against, the way
+`fixtures/access-key-vectors.json` pins the credential format.
+
+## Open
+
+- **Gateway cache TTLs and the behaviour of a confined account during a database
+  outage.** Fail closed is the obvious answer for a confined account and the wrong one
+  for an unconfined bucket that was working a second ago. Decided with the gatekeeper
+  stage, which is where evidence caching is specified.
+- **Replica count and `DB_RUN_MIGRATIONS`.** Migrations run on boot; more than one API
+  replica needs exactly one of them to own that. Decided with the chart.

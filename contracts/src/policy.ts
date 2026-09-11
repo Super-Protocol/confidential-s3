@@ -55,6 +55,18 @@ export function policyObject(bucketId: string, key: string): string {
 }
 
 /**
+ * The `object` pattern for a grant covering a whole bucket.
+ *
+ * `**` rather than `*`: the model calls `glob.match` with `/` as a delimiter, so a
+ * single `*` stops at the first slash and `/s3/<id>/*` would admit `a.jpg` while
+ * silently denying `nested/a.jpg`. Pinned on the gateway side by
+ * `a_whole_bucket_grant_covers_nested_keys_and_the_bucket_root`.
+ */
+export function bucketGrantObject(bucketId: string): string {
+  return `/s3/${bucketId}/**`;
+}
+
+/**
  * What the console's "simple mode" writes when a user pastes expected evidence digests.
  */
 export function digestConditions(digests: string[]): PolicyConditions {
