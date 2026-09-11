@@ -1,0 +1,16 @@
+[package]
+name = "gateway-core"
+description = "Shared error and request types for the Confidential S3 gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum.workspace = true
+http.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

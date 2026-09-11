@@ -1,0 +1,32 @@
+[package]
+name = "gateway"
+description = "Confidential S3 data plane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gateway"
+path = "src/main.rs"
+
+[dependencies]
+gateway-auth.workspace = true
+gateway-core.workspace = true
+gateway-policy.workspace = true
+gateway-proxy.workspace = true
+
+anyhow.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+http-body-util = { workspace = true }
+tower = "0.5"
+
+[lints]
+workspace = true

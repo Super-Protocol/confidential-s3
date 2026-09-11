@@ -1,0 +1,28 @@
+[package]
+name = "gateway-auth"
+description = "SigV4 verification, access-key envelope and evidence resolution for the Confidential S3 gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gateway-core.workspace = true
+
+async-trait.workspace = true
+base64.workspace = true
+hmac.workspace = true
+http.workspace = true
+moka.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+urlencoding.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

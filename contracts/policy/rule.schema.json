@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://super-protocol.com/confidential-s3/policy/rule.schema.json",
+  "title": "Policy rule",
+  "description": "One grant, as stored by the control plane and handed to the gateway's Rego engine as an element of data.s3.policies.",
+  "type": "object",
+  "properties": {
+    "subject": {
+      "type": "string",
+      "description": "Service account id — the sa_id carried in the access-key envelope."
+    },
+    "object": {
+      "type": "string",
+      "pattern": "^/s3/",
+      "description": "Glob over the normalized object path, e.g. /s3/<bucket id>/*. Matched with '/' as the delimiter, so '*' does not cross a path separator."
+    },
+    "action": { "enum": ["read", "write", "delete", "list"] },
+    "effect": {
+      "const": "allow",
+      "description": "The model is default-deny; only allow rules are meaningful."
+    },
+    "conditions": { "$ref": "./conditions.schema.json" }
+  },
+  "required": ["subject", "object", "action", "effect"],
+  "additionalProperties": false
+}
