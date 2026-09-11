@@ -1,0 +1,112 @@
+# Ported modules — provenance
+
+The gateway's authentication, policy and proxy layers are ports, not rewrites. ADR-001 §2
+picks `swarm-cloud/apps/swarm-gatekeeper` as the foundation: it is the one server-side
+admission proxy in the organization with a complete SigV4 verifier and the access-key
+evidence envelope, and that envelope — attestation carried inside an ordinary S3
+credential — is the hard part of the whole design.
+
+Both repositories are Super-Protocol private, so the port is a straight copy with
+provenance, per the ADR's open question 1.
+
+## Source
+
+| | |
+| --- | --- |
+| Repository | `Super-Protocol/swarm-cloud` (private) |
+| Path | `apps/swarm-gatekeeper` |
+| Commit | `259044550e80cc04dfbc50ea46290082989e4979` |
+| Subject | `feat: add Azure support for Swarm test-cluster (#196)` |
+| Copied | 2026-09-11 |
+
+Every ported file repeats that SHA in its module header, next to the list of deviations,
+so a file read on its own still says where it came from.
+
+## What was taken
+
+| This repository | Source file | Shape of the change |
+| --- | --- | --- |
+| `crates/gateway-core/src/error.rs` | `src/error.rs` | `GatekeeperError` → `GatewayError`; `Redis` variant replaced by a transport-agnostic `Store`; `Backend` added |
+| `crates/gateway-core/src/types.rs` | `src/auth/common/types.rs` | verbatim |
+| `crates/gateway-auth/src/access_key.rs` | `src/auth/common/access_key.rs` | verbatim decoder; `encode`/`plain` added; tested against the shared vectors |
+| `crates/gateway-auth/src/sigv4/actions.rs` | `src/auth/aws_sigv4/actions.rs` | verbatim |
+| `crates/gateway-auth/src/sigv4/parser.rs` | `src/auth/aws_sigv4/parser.rs` | percent-decoding fixed (see below) |
+| `crates/gateway-auth/src/sigv4/signature.rs` | `src/auth/aws_sigv4/signature.rs` | constant-time signature comparison; extra headers keyed by their lowercased name; nine positional arguments grouped into `SigningParams` |
+| `crates/gateway-auth/src/sigv4/mod.rs` | `src/auth/aws_sigv4/mod.rs` | Redis `IamResolver` → `ServiceAccountStore` / `BucketResolver` traits; `AuthModule` trait dropped |
+| `crates/gateway-auth/src/evidence/client.rs` | `src/auth/evidence/client.rs` | `default_url` is optional |
+| `crates/gateway-auth/src/evidence/cache.rs` | `src/auth/evidence/cache.rs` | Redis L2 tier removed |
+| `crates/gateway-auth/src/iam.rs` | `src/iam/` | reduced to two traits plus an in-memory implementation |
+| `crates/gateway-policy/src/engine.rs` | `src/policy/engine.rs` | rules from a `PolicyStore`; built-in model compiled in; `RwLock` → `Mutex` (evaluation needs `&mut`) |
+| `crates/gateway-policy/src/input.rs` | `src/policy/input.rs` | verbatim |
+| `crates/gateway-policy/src/store.rs` | `src/store/` | reduced to a trait plus an in-memory implementation |
+| `crates/gateway-proxy/src/exact_len_body.rs` | `src/proxy/exact_len_body.rs` | verbatim |
+| `crates/gateway-proxy/src/forwarder.rs` | `src/proxy/forwarder.rs` | the hyper client is built once, not per request |
+| `crates/gateway-proxy/src/s3_resign.rs` | `src/proxy/s3_resign.rs` | backend lookup via `BackendResolver`; local/external paths merged; bucket rewrite fixed (see below); `external-encrypted` refused |
+| `contracts/policy/s3.rego` | `services/swarm-gatekeeper-s3/gatekeeper.yaml` (inline `policy.rego`) | reformatted and commented; the three `allow` branches share a `matches_grant` helper |
+
+## What was deliberately left behind
+
+- **Redis and the whole `store/` sync layer.** Confidential S3 keeps control-plane state
+  in Postgres inside the confidential environment (ADR-001 §1, §5). A shared cache tier
+  would put service-account salts and attestation documents outside the TEE for no gain:
+  there is one gateway process per deployment.
+- **`bearer_jwt` auth, the `router/` matcher tree, `passthrough` proxy, `config.rs`'s
+  upstream model.** All of it exists to make one binary serve S3 *and* Docker Registry
+  from a YAML file. This gateway serves S3, and its routing is bucket records in a
+  database.
+- **`rate_limit`, `metrics`, `audit`.** Wanted, but they are deployment concerns that
+  should be designed against this product's own requirements rather than inherited.
+
+## Bugs fixed in the port
+
+Three, all found by writing tests the source did not have. They are worth reporting
+upstream:
+
+1. **Percent-decoding mangled non-ASCII object keys** (`parser.rs`). The source decoded
+   each `%XX` escape into a `char` via `byte as char`, so a UTF-8 multi-byte sequence
+   came out as one Latin-1 character per byte. A presigned URL for an object with a
+   non-ASCII name decoded to the wrong key. The port decodes into a byte buffer and
+   interprets the result as UTF-8.
+
+   The upstream decoder is character-based (`chars.by_ref().take(2)`), so it does **not**
+   have the char-boundary panic that byte-index slicing would introduce. The port works on
+   bytes and so does have to guard the boundary — `urldecode_preserves_multibyte_utf8`
+   covers `%` followed by a multi-byte character for that reason. Only the mojibake half
+   of this is a defect to report upstream.
+
+2. **Signature comparison was not constant-time** (`signature.rs`). `expected != provided`
+   on two hex strings returns as soon as the bytes differ, which leaks how many leading
+   characters of a guess were right to an attacker who can time requests. Now a
+   length-checked XOR fold.
+3. **The bucket rewrite could rewrite the wrong thing** (`s3_resign.rs`). When the path
+   did not start with the bucket name, the source fell back to
+   `path.replacen(original, target, 1)` — so a request for `/other/photos/a.jpg` on a
+   bucket named `photos` was forwarded as `/other/bkt-1/a.jpg`: a different object,
+   silently. The port leaves a non-matching path alone.
+
+## Hardened, but not a live bug
+
+`sign_s3_request` builds its signed-header list from the caller's `extra_headers`
+**lowercased**, then looked the values up out of a map keyed by the caller's *original*
+casing. A caller passing `Content-Type` would have signed `content-type:` with an empty
+value while forwarding the real one, and every such request would have been rejected by
+the backend. Both the source and the first draft of this port only ever pass lowercase
+names, so neither was broken — but nothing said so. The port lowercases at insert, and
+`extra_headers_are_signed_under_their_lowercased_name` fails if that is undone. The same
+latent hazard is still in the source.
+
+## Behaviour worth knowing about
+
+`glob.match` in regorus is backed by `wax`, which **rejects `:` inside a pattern**. A
+condition like `{"glob": "sha256:*"}` is not a usable glob, and a pattern the engine
+cannot compile makes the evaluation error out — fail-closed, but as a 500 rather than a
+denial. Use `one_of` (what the console's simple mode generates) or `prefix` for
+digest-shaped values. Pinned by
+`gateway-policy`'s `a_glob_pattern_regorus_cannot_compile_fails_closed`, documented in
+`contracts/README.md`.
+
+## Keeping the port honest
+
+The port is a fork from here on: upstream and this copy will diverge. When a fix lands in
+`swarm-gatekeeper` that matters here, port it as its own commit that says which upstream
+commit it came from — not folded into unrelated work.
