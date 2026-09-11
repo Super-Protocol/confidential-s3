@@ -1,6 +1,6 @@
 import { ServiceUnavailableException } from '@nestjs/common';
-import { getDataSourceToken } from '@nestjs/typeorm';
 import { Test } from '@nestjs/testing';
+import { getDataSourceToken } from '@nestjs/typeorm';
 import { HealthController } from './health.controller';
 
 async function controllerWith(query: () => Promise<unknown>): Promise<HealthController> {
