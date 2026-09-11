@@ -31,7 +31,7 @@ so a file read on its own still says where it came from.
 | `crates/gateway-auth/src/access_key.rs` | `src/auth/common/access_key.rs` | verbatim decoder; `encode`/`plain` added; tested against the shared vectors |
 | `crates/gateway-auth/src/sigv4/actions.rs` | `src/auth/aws_sigv4/actions.rs` | verbatim |
 | `crates/gateway-auth/src/sigv4/parser.rs` | `src/auth/aws_sigv4/parser.rs` | percent-decoding fixed (see below) |
-| `crates/gateway-auth/src/sigv4/signature.rs` | `src/auth/aws_sigv4/signature.rs` | constant-time signature comparison; nine positional arguments grouped into `SigningParams` |
+| `crates/gateway-auth/src/sigv4/signature.rs` | `src/auth/aws_sigv4/signature.rs` | constant-time signature comparison; extra headers keyed by their lowercased name; nine positional arguments grouped into `SigningParams` |
 | `crates/gateway-auth/src/sigv4/mod.rs` | `src/auth/aws_sigv4/mod.rs` | Redis `IamResolver` → `ServiceAccountStore` / `BucketResolver` traits; `AuthModule` trait dropped |
 | `crates/gateway-auth/src/evidence/client.rs` | `src/auth/evidence/client.rs` | `default_url` is optional |
 | `crates/gateway-auth/src/evidence/cache.rs` | `src/auth/evidence/cache.rs` | Redis L2 tier removed |
@@ -66,9 +66,14 @@ upstream:
    each `%XX` escape into a `char` via `byte as char`, so a UTF-8 multi-byte sequence
    came out as one Latin-1 character per byte. A presigned URL for an object with a
    non-ASCII name decoded to the wrong key. The port decodes into a byte buffer and
-   interprets the result as UTF-8. It also fixes a latent panic: the source sliced the
-   string at `i+1..i+3` without checking char boundaries, so `%` followed by a multi-byte
-   character could abort the process.
+   interprets the result as UTF-8.
+
+   The upstream decoder is character-based (`chars.by_ref().take(2)`), so it does **not**
+   have the char-boundary panic that byte-index slicing would introduce. The port works on
+   bytes and so does have to guard the boundary — `urldecode_preserves_multibyte_utf8`
+   covers `%` followed by a multi-byte character for that reason. Only the mojibake half
+   of this is a defect to report upstream.
+
 2. **Signature comparison was not constant-time** (`signature.rs`). `expected != provided`
    on two hex strings returns as soon as the bytes differ, which leaks how many leading
    characters of a guess were right to an attacker who can time requests. Now a
@@ -78,6 +83,17 @@ upstream:
    `path.replacen(original, target, 1)` — so a request for `/other/photos/a.jpg` on a
    bucket named `photos` was forwarded as `/other/bkt-1/a.jpg`: a different object,
    silently. The port leaves a non-matching path alone.
+
+## Hardened, but not a live bug
+
+`sign_s3_request` builds its signed-header list from the caller's `extra_headers`
+**lowercased**, then looked the values up out of a map keyed by the caller's *original*
+casing. A caller passing `Content-Type` would have signed `content-type:` with an empty
+value while forwarding the real one, and every such request would have been rejected by
+the backend. Both the source and the first draft of this port only ever pass lowercase
+names, so neither was broken — but nothing said so. The port lowercases at insert, and
+`extra_headers_are_signed_under_their_lowercased_name` fails if that is undone. The same
+latent hazard is still in the source.
 
 ## Behaviour worth knowing about
 

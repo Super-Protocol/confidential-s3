@@ -169,17 +169,20 @@ pub fn sign_s3_request(params: &SigningParams<'_>) -> SignedRequest {
     }
     signed_header_names.sort();
 
-    let mut header_map: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-    header_map.insert("host", params.host);
-    header_map.insert("x-amz-content-sha256", params.payload_hash);
-    header_map.insert("x-amz-date", &x_amz_date);
+    let mut header_map: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+    header_map.insert("host".to_string(), params.host);
+    header_map.insert("x-amz-content-sha256".to_string(), params.payload_hash);
+    header_map.insert("x-amz-date".to_string(), x_amz_date.as_str());
+    // Lowercased at insert, because the signed-headers list is lowercased and looked up
+    // by that form. A caller passing `Content-Type` would otherwise sign an empty value
+    // while forwarding the real one, and the backend would reject every such request.
     for (k, v) in params.extra_headers {
-        header_map.insert(k, v);
+        header_map.insert(k.to_lowercase(), v.as_str());
     }
 
     let mut canonical_headers = String::new();
     for name in &signed_header_names {
-        let value = header_map.get(name.as_str()).copied().unwrap_or("");
+        let value = header_map.get(name).copied().unwrap_or("");
         canonical_headers.push_str(name);
         canonical_headers.push(':');
         canonical_headers.push_str(value.trim());
@@ -523,6 +526,50 @@ mod tests {
             verify_s3_signature(&parts, &req, &other_secret),
             Err(GatewayError::SignatureInvalid)
         ));
+    }
+
+    #[test]
+    fn extra_headers_are_signed_under_their_lowercased_name() {
+        // The signed-headers list is lowercased. If the value were looked up by the
+        // caller's original casing it would come back empty, and the signature would
+        // cover `content-type:` while the forwarded request carried the real value.
+        let secret = derive_secret_key(ACCESS_KEY, SALT);
+        let extra = [("Content-Type".to_string(), "image/jpeg".to_string())];
+        let signed = sign_s3_request(&SigningParams {
+            method: "PUT",
+            path: "/photos/a.jpg",
+            query: "",
+            host: "s3.confidential.local",
+            access_key: ACCESS_KEY,
+            secret_key: &secret,
+            region: "us-east-1",
+            payload_hash: "UNSIGNED-PAYLOAD",
+            extra_headers: &extra,
+        });
+
+        assert!(
+            signed
+                .authorization
+                .contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date"),
+            "got {}",
+            signed.authorization
+        );
+
+        let parts = http::Request::builder()
+            .method("PUT")
+            .uri("/photos/a.jpg")
+            .header("host", "s3.confidential.local")
+            .header("content-type", "image/jpeg")
+            .header("x-amz-date", &signed.x_amz_date)
+            .header("x-amz-content-sha256", &signed.x_amz_content_sha256)
+            .header("authorization", &signed.authorization)
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+
+        let req = S3Request::parse(&parts).unwrap();
+        verify_s3_signature(&parts, &req, &secret).unwrap();
     }
 
     #[test]
