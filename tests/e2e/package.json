@@ -1,0 +1,16 @@
+{
+  "name": "@confidential-s3/e2e",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end tests: the AWS SDK against the real gateway, Garage and PostgreSQL",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "e2e": "./run.sh"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.750.0",
+    "@aws-sdk/s3-request-presigner": "^3.750.0",
+    "@confidential-s3/contracts": "workspace:*"
+  }
+}

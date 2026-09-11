@@ -1,0 +1,37 @@
+# The two stateful pieces the data plane sits in front of. Brought up by `run.sh`, which
+# also bootstraps Garage and seeds the control-plane relations.
+#
+# Both bind to high, non-default ports so that running the suite never collides with a
+# Postgres or an S3 a developer already has running.
+
+name: confidential-s3-e2e
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: confidential_s3
+    ports:
+      - '${E2E_POSTGRES_PORT:-55433}:5432'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d confidential_s3']
+      interval: 1s
+      timeout: 3s
+      retries: 40
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  garage:
+    image: dxflrs/garage:v1.0.1
+    volumes:
+      - ./garage/garage.toml:/etc/garage.toml:ro
+    ports:
+      # The S3 port is published only because the suite runs outside the compose network.
+      # In a deployment it is never exposed: the gateway is the only thing that speaks to
+      # it (ADR-001 §4).
+      - '${E2E_GARAGE_PORT:-53900}:3900'
+      - '${E2E_GARAGE_ADMIN_PORT:-53903}:3903'
+    tmpfs:
+      - /var/lib/garage/meta
+      - /var/lib/garage/data

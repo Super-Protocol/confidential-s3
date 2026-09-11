@@ -25,6 +25,20 @@ jobs:
     defaults:
       run:
         working-directory: apps/gateway
+    # The control-plane store is tested against a real PostgreSQL, not a mock: its whole
+    # job is to speak SQL correctly.
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@v5
 
@@ -45,6 +59,8 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+        env:
+          GATEWAY_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
 
   node:
     name: api / console / contracts (Node)
@@ -73,3 +89,33 @@ jobs:
 
       - name: Build
         run: pnpm build
+
+  e2e:
+    name: data plane end-to-end
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/gateway
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # Brings up PostgreSQL and Garage, bootstraps the engine, seeds the control-plane
+      # relations, starts the gateway binary and runs the AWS SDK against it.
+      - name: End-to-end
+        run: ./tests/e2e/run.sh

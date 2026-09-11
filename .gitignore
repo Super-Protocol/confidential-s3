@@ -6,6 +6,9 @@ target/
 .next/
 next-env.d.ts
 *.tsbuildinfo
+
+# Written by tests/e2e/run.sh; printed on failure, not kept.
+tests/e2e/gateway.log
 .env
 .env.local
 .DS_Store

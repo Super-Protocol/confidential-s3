@@ -4,6 +4,11 @@
 //! Changes from the source: `GatekeeperError` → `GatewayError`; signature comparison is
 //! now constant-time (the source used `!=` on hex strings, which leaks a prefix-length
 //! oracle to an online attacker); unit tests added (the source had none here).
+//!
+//! Stage 2 added the time checks the source skipped. The source accepted a header-signed
+//! request of any age, so a single captured `Authorization` header stayed replayable
+//! forever; and it treated a presigned URL with a missing or unparseable `X-Amz-Expires`
+//! as unexpiring. Both are now hard failures.
 
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
@@ -15,6 +20,12 @@ use gateway_core::GatewayError;
 use super::parser::S3Request;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// How far a header-signed request's timestamp may be from ours. Matches AWS.
+pub const MAX_CLOCK_SKEW_SECS: u64 = 900;
+
+/// The longest life a presigned URL may claim. Matches the AWS SigV4 ceiling of 7 days.
+pub const MAX_PRESIGNED_EXPIRY_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Derive the secret_key from access_key and salt.
 /// `secret_key = HMAC-SHA256(salt, access_key)` — salt is the key, access_key the message.
@@ -42,8 +53,19 @@ pub fn verify_s3_signature(
     s3_req: &S3Request,
     derived_secret: &str,
 ) -> Result<(), GatewayError> {
+    verify_s3_signature_at(parts, s3_req, derived_secret, unix_now())
+}
+
+/// [`verify_s3_signature`] with the current time injected, so the time checks are
+/// testable without sleeping or stubbing the clock globally.
+pub fn verify_s3_signature_at(
+    parts: &Parts,
+    s3_req: &S3Request,
+    derived_secret: &str,
+    now: u64,
+) -> Result<(), GatewayError> {
     if s3_req.is_presigned {
-        return verify_presigned(parts, s3_req, derived_secret);
+        return verify_presigned(parts, s3_req, derived_secret, now);
     }
 
     let canonical_request = build_canonical_request(parts, s3_req);
@@ -53,7 +75,11 @@ pub fn verify_s3_signature(
         .headers
         .get("x-amz-date")
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| GatewayError::Auth("missing x-amz-date header".into()))?;
+        .ok_or_else(|| GatewayError::MalformedAuth("missing x-amz-date header".into()))?;
+
+    // A header signature covers the timestamp, so an old one stays valid forever unless
+    // its age is checked. AWS bounds it at 15 minutes; so do we.
+    check_clock_skew(x_amz_date, now)?;
 
     let scope = format!("{}/{}/s3/aws4_request", s3_req.date, s3_req.region);
     let string_to_sign = format!(
@@ -79,13 +105,31 @@ fn verify_presigned(
     parts: &Parts,
     s3_req: &S3Request,
     derived_secret: &str,
+    now: u64,
 ) -> Result<(), GatewayError> {
     let method = parts.method.as_str();
     let path = parts.uri.path();
     let query = parts.uri.query().unwrap_or("");
 
+    // Structural checks first: they need no secret, and a URL that cannot state its own
+    // lifetime must never be treated as one that lives forever.
     let x_amz_date = query_param(query, "X-Amz-Date")
-        .ok_or_else(|| GatewayError::Auth("missing X-Amz-Date in presigned URL".into()))?;
+        .ok_or_else(|| GatewayError::MalformedAuth("missing X-Amz-Date in presigned URL".into()))?;
+    let signed_at = parse_amz_date(&x_amz_date)
+        .ok_or_else(|| GatewayError::MalformedAuth("unparseable X-Amz-Date".into()))?;
+
+    let expires_secs: u64 = query_param(query, "X-Amz-Expires")
+        .ok_or_else(|| {
+            GatewayError::MalformedAuth("missing X-Amz-Expires in presigned URL".into())
+        })?
+        .parse()
+        .map_err(|_| GatewayError::MalformedAuth("unparseable X-Amz-Expires".into()))?;
+    if expires_secs == 0 || expires_secs > MAX_PRESIGNED_EXPIRY_SECS {
+        return Err(GatewayError::MalformedAuth(format!(
+            "X-Amz-Expires must be between 1 and {} seconds",
+            MAX_PRESIGNED_EXPIRY_SECS
+        )));
+    }
 
     let canonical_query = build_presigned_canonical_query(query);
     let canonical_headers = canonical_headers(parts, &s3_req.signed_headers);
@@ -112,18 +156,24 @@ fn verify_presigned(
         return Err(GatewayError::SignatureInvalid);
     }
 
-    // Check expiry: X-Amz-Date + X-Amz-Expires must still be in the future.
-    if let Some(expires_str) = query_param(query, "X-Amz-Expires") {
-        if let Ok(expires_secs) = expires_str.parse::<u64>() {
-            if let Some(signed_at) = parse_amz_date(&x_amz_date) {
-                let now = unix_now();
-                if now > signed_at + expires_secs {
-                    return Err(GatewayError::Auth("presigned URL has expired".into()));
-                }
-            }
-        }
+    // Post-dating a URL would otherwise stretch its usable life past the 7-day ceiling.
+    if signed_at > now + MAX_CLOCK_SKEW_SECS {
+        return Err(GatewayError::RequestTimeTooSkewed);
+    }
+    if now > signed_at.saturating_add(expires_secs) {
+        return Err(GatewayError::RequestExpired);
     }
 
+    Ok(())
+}
+
+/// Reject a header signature whose timestamp is too far from ours in either direction.
+fn check_clock_skew(x_amz_date: &str, now: u64) -> Result<(), GatewayError> {
+    let signed_at = parse_amz_date(x_amz_date)
+        .ok_or_else(|| GatewayError::MalformedAuth("unparseable x-amz-date header".into()))?;
+    if signed_at.abs_diff(now) > MAX_CLOCK_SKEW_SECS {
+        return Err(GatewayError::RequestTimeTooSkewed);
+    }
     Ok(())
 }
 
@@ -470,7 +520,7 @@ mod tests {
     #[test]
     fn signing_then_verifying_round_trips() {
         let (parts, secret) = signed_parts("GET", "/photos/a.jpg", "", "UNSIGNED-PAYLOAD");
-        let req = S3Request::parse(&parts).unwrap();
+        let req = S3Request::parse(&parts, &[]).unwrap();
         assert_eq!(req.access_key, ACCESS_KEY);
         verify_s3_signature(&parts, &req, &secret).unwrap();
     }
@@ -483,14 +533,14 @@ mod tests {
             "list-type=2&prefix=2026%2F",
             "UNSIGNED-PAYLOAD",
         );
-        let req = S3Request::parse(&parts).unwrap();
+        let req = S3Request::parse(&parts, &[]).unwrap();
         verify_s3_signature(&parts, &req, &secret).unwrap();
     }
 
     #[test]
     fn a_tampered_path_fails_verification() {
         let (parts, secret) = signed_parts("GET", "/photos/a.jpg", "", "UNSIGNED-PAYLOAD");
-        let mut req = S3Request::parse(&parts).unwrap();
+        let mut req = S3Request::parse(&parts, &[]).unwrap();
 
         let tampered = http::Request::builder()
             .method("GET")
@@ -509,7 +559,7 @@ mod tests {
             .unwrap()
             .into_parts()
             .0;
-        req.key = "secret.jpg".into();
+        req.addressing.key = "secret.jpg".into();
 
         assert!(matches!(
             verify_s3_signature(&tampered, &req, &secret),
@@ -520,7 +570,7 @@ mod tests {
     #[test]
     fn the_wrong_salt_derives_a_secret_that_fails_verification() {
         let (parts, _) = signed_parts("PUT", "/photos/a.jpg", "", "UNSIGNED-PAYLOAD");
-        let req = S3Request::parse(&parts).unwrap();
+        let req = S3Request::parse(&parts, &[]).unwrap();
         let other_secret = derive_secret_key(ACCESS_KEY, "someone-elses-salt");
         assert!(matches!(
             verify_s3_signature(&parts, &req, &other_secret),
@@ -568,7 +618,7 @@ mod tests {
             .into_parts()
             .0;
 
-        let req = S3Request::parse(&parts).unwrap();
+        let req = S3Request::parse(&parts, &[]).unwrap();
         verify_s3_signature(&parts, &req, &secret).unwrap();
     }
 
@@ -586,10 +636,35 @@ mod tests {
             .unwrap()
             .into_parts()
             .0;
-        let req = S3Request::parse(&parts).unwrap();
+        let req = S3Request::parse(&parts, &[]).unwrap();
         assert!(matches!(
             verify_s3_signature(&parts, &req, "secret"),
-            Err(GatewayError::Auth(_))
+            Err(GatewayError::MalformedAuth(_))
+        ));
+    }
+
+    #[test]
+    fn a_header_signature_older_than_the_skew_window_is_refused() {
+        // Without this, one captured Authorization header replays forever.
+        let (parts, secret) = signed_parts("GET", "/photos/a.jpg", "", "UNSIGNED-PAYLOAD");
+        let req = S3Request::parse(&parts, &[]).unwrap();
+
+        let signed_at = parse_amz_date(parts.headers["x-amz-date"].to_str().unwrap()).unwrap();
+        verify_s3_signature_at(&parts, &req, &secret, signed_at + MAX_CLOCK_SKEW_SECS).unwrap();
+        assert!(matches!(
+            verify_s3_signature_at(&parts, &req, &secret, signed_at + MAX_CLOCK_SKEW_SECS + 1),
+            Err(GatewayError::RequestTimeTooSkewed)
+        ));
+    }
+
+    #[test]
+    fn a_header_signature_from_the_future_is_refused_too() {
+        let (parts, secret) = signed_parts("GET", "/photos/a.jpg", "", "UNSIGNED-PAYLOAD");
+        let req = S3Request::parse(&parts, &[]).unwrap();
+        let signed_at = parse_amz_date(parts.headers["x-amz-date"].to_str().unwrap()).unwrap();
+        assert!(matches!(
+            verify_s3_signature_at(&parts, &req, &secret, signed_at - MAX_CLOCK_SKEW_SECS - 1),
+            Err(GatewayError::RequestTimeTooSkewed)
         ));
     }
 
@@ -635,7 +710,7 @@ mod tests {
     #[test]
     fn a_live_presigned_url_verifies() {
         let (parts, secret) = presign("/photos/a.jpg", 3600, unix_now());
-        let req = S3Request::parse(&parts).unwrap();
+        let req = S3Request::parse(&parts, &[]).unwrap();
         assert!(req.is_presigned);
         verify_s3_signature(&parts, &req, &secret).unwrap();
     }
@@ -643,12 +718,67 @@ mod tests {
     #[test]
     fn an_expired_presigned_url_is_rejected_even_though_the_signature_is_valid() {
         let (parts, secret) = presign("/photos/a.jpg", 60, unix_now() - 3600);
-        let req = S3Request::parse(&parts).unwrap();
-        let err = verify_s3_signature(&parts, &req, &secret).unwrap_err();
-        assert!(
-            matches!(&err, GatewayError::Auth(m) if m.contains("expired")),
-            "expected an expiry error, got {err:?}"
-        );
+        let req = S3Request::parse(&parts, &[]).unwrap();
+        assert!(matches!(
+            verify_s3_signature(&parts, &req, &secret),
+            Err(GatewayError::RequestExpired)
+        ));
+    }
+
+    #[test]
+    fn expiry_is_checked_to_the_second() {
+        let signed_at = unix_now();
+        let (parts, secret) = presign("/photos/a.jpg", 60, signed_at);
+        let req = S3Request::parse(&parts, &[]).unwrap();
+        verify_s3_signature_at(&parts, &req, &secret, signed_at + 60).unwrap();
+        assert!(matches!(
+            verify_s3_signature_at(&parts, &req, &secret, signed_at + 61),
+            Err(GatewayError::RequestExpired)
+        ));
+    }
+
+    #[test]
+    fn a_presigned_url_that_cannot_state_its_lifetime_is_refused() {
+        // The ported code silently skipped the expiry check when X-Amz-Expires was
+        // missing or unparseable, which made the URL eternal.
+        let (parts, secret) = presign("/photos/a.jpg", 3600, unix_now());
+        let query = parts.uri.query().unwrap().to_string();
+
+        for mutated in [
+            query.replace("X-Amz-Expires=3600&", ""),
+            query.replace("X-Amz-Expires=3600", "X-Amz-Expires=forever"),
+            query.replace("X-Amz-Expires=3600", "X-Amz-Expires=0"),
+            query.replace(
+                "X-Amz-Expires=3600",
+                &format!("X-Amz-Expires={}", MAX_PRESIGNED_EXPIRY_SECS + 1),
+            ),
+        ] {
+            let mut builder = http::Request::builder()
+                .method("GET")
+                .uri(format!("/photos/a.jpg?{}", mutated))
+                .header("host", "s3.confidential.local");
+            builder = builder.header("x-amz-content-sha256", "UNSIGNED-PAYLOAD");
+            let mutated_parts = builder.body(()).unwrap().into_parts().0;
+            let req = S3Request::parse(&mutated_parts, &[]).unwrap();
+            assert!(
+                matches!(
+                    verify_s3_signature(&mutated_parts, &req, &secret),
+                    Err(GatewayError::MalformedAuth(_))
+                ),
+                "query '{mutated}' should have been refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_post_dated_presigned_url_cannot_outlive_the_seven_day_ceiling() {
+        let signed_at = unix_now() + 30 * 24 * 60 * 60;
+        let (parts, secret) = presign("/photos/a.jpg", MAX_PRESIGNED_EXPIRY_SECS, signed_at);
+        let req = S3Request::parse(&parts, &[]).unwrap();
+        assert!(matches!(
+            verify_s3_signature(&parts, &req, &secret),
+            Err(GatewayError::RequestTimeTooSkewed)
+        ));
     }
 
     #[test]
