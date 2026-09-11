@@ -51,6 +51,30 @@ deployment's parameters.
 First sign-in is `POST /api/auth/redeem` with the address, the token and a chosen
 password. The same endpoint redeems the invite token issued for every other user.
 
+## Known property: sessions are stateless until they expire
+
+A session is a signed JWT carrying the user's id, workspace and role, and nothing reads
+the database to check it. That means **disabling a user, demoting them, resetting their
+password or re-inviting them does not end a session that is already open** — the old
+token keeps working, with its old role, until `SESSION_TTL_HOURS` runs out (default 12).
+`RolesGuard` trusts the `role` claim in the token, not the row.
+
+This is a deliberate stage-2 trade-off: the alternative is a database read on every
+request, which is the cost the stateless design exists to avoid. It is written down
+because it is the kind of property that is invisible until it matters — an admin who
+disables an account expects the account to be off.
+
+Until it is revisited:
+
+- lower `SESSION_TTL_HOURS` where a tenant needs a tighter revocation window; it is the
+  only lever that exists today;
+- treat "disable the user" as "disable them within the TTL", not "cut them off now".
+
+The fix, when sessions are revisited, is a version claim: a counter on the user row,
+copied into the token and bumped by disable / demote / reset, with the guard comparing
+the two. That still costs a read per request unless the counters are cached, which is
+the trade-off to weigh then — not a change to slip in without deciding it.
+
 ## Endpoints
 
 Everything is under `/api` and needs a bearer session token, except where marked. The

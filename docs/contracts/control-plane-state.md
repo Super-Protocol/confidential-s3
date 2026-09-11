@@ -142,5 +142,11 @@ beside this document with vectors both sides test against, the way
   outage.** Fail closed is the obvious answer for a confined account and the wrong one
   for an unconfined bucket that was working a second ago. Decided with the gatekeeper
   stage, which is where evidence caching is specified.
+- **Session revocation.** Sessions are stateless JWTs, so disabling or demoting a user
+  does not end a session already open — see the app README. A version claim is the
+  obvious fix and costs a read per request; worth deciding alongside whatever else
+  starts needing per-request user state. Note this is the console's session only:
+  a *service account* is checked against the database on every S3 request, so disabling
+  one revokes it immediately through `gateway_policy_rules`.
 - **Replica count and `DB_RUN_MIGRATIONS`.** Migrations run on boot; more than one API
   replica needs exactly one of them to own that. Decided with the chart.

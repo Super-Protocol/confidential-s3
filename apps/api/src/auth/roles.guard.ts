@@ -8,6 +8,12 @@ export const REQUIRED_ROLES = 'confidential-s3:roles';
 /** Restricts a handler to the listed roles. Without it, any workspace member may call. */
 export const Roles = (...roles: UserRole[]) => SetMetadata(REQUIRED_ROLES, roles);
 
+/**
+ * Note that the role checked here is the one in the caller's token, not the one in the
+ * database: sessions are stateless, so a demotion does not take effect until the token
+ * expires. See "Known property" in the app README before relying on this for anything
+ * time-sensitive.
+ */
 @Injectable()
 export class RolesGuard implements CanActivate {
   constructor(private readonly reflector: Reflector) {}
