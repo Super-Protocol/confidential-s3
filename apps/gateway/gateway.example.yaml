@@ -1,0 +1,48 @@
+# Example gateway configuration.
+#
+# Copy, adjust, and pass as the first argument (or set GATEWAY_CONFIG).
+# Every section is optional; the defaults below are what you get without a file.
+
+server:
+  host: "0.0.0.0"
+  port: 9100
+
+evidence:
+  # Fallback evidence service, used only when a caller's access key names none of its
+  # own. Most deployments leave this unset: where evidence comes from is the caller's
+  # problem by design (ADR-001 §8).
+  default_url: null
+  # How long a dereferenced attestation document stays usable. This bounds revocation.
+  ttl_seconds: 300
+  max_entries: 10000
+  timeout_seconds: 5
+
+# Identities and buckets for running without a control plane. NEVER set this in a
+# deployment — the gateway logs a warning at startup when it is present.
+#
+# dev_fixtures:
+#   service_accounts:
+#     - id: sa-1
+#       workspace_id: ws-1
+#       # secret_key = HMAC-SHA256(salt, access_key)
+#       salt: replace-me
+#   buckets:
+#     - name: photos          # what the client asks for
+#       id: bkt-1             # internal id, and the policy object path
+#       endpoint: http://garage:3900
+#       access_key: garage-key
+#       secret_key: garage-secret
+#   policies:
+#     # Unconfined: behaves like ordinary S3.
+#     - subject: sa-1
+#       object: /s3/bkt-1/*
+#       action: read
+#       effect: allow
+#     # Confined to callers whose evidence carries one of these digests.
+#     - subject: sa-1
+#       object: /s3/bkt-1/*
+#       action: write
+#       effect: allow
+#       conditions:
+#         evidenceDigest:
+#           one_of: ["sha256:..."]

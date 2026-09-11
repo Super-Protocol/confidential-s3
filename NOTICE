@@ -1,0 +1,42 @@
+Confidential S3
+Copyright 2026 Super Protocol
+
+This product includes software developed at Super Protocol
+(https://superprotocol.com/).
+
+This repository does not yet declare a license of its own. Doing so is a decision
+for the copyright holder, not a default to be picked in a skeleton PR — it is
+tracked as an open item against ADR-001. Until then the repository is private and
+all rights are reserved.
+
+Ported components
+-----------------
+
+  * apps/gateway/crates/gateway-{core,auth,policy,proxy}
+      from Super-Protocol/swarm-cloud `apps/swarm-gatekeeper`
+      (https://github.com/Super-Protocol/swarm-cloud), commit
+      259044550e80cc04dfbc50ea46290082989e4979, which is licensed under the
+      Business Source License 1.1. ADR-001 §2 records the decision to port; both
+      repositories belong to the same copyright holder.
+      See apps/gateway/PORTED.md for the file-by-file provenance, the deviations
+      from the source, and the three defects fixed during the port.
+
+  * contracts/policy/s3.rego
+      from the same commit's `services/swarm-gatekeeper-s3/gatekeeper.yaml`
+      (inline Rego model), reformatted and commented.
+
+  * libs/ui
+      from Super-Protocol/confidential-router `libs/ui`
+      (https://github.com/Super-Protocol/confidential-router), commit
+      ec83cdeaf043ab7000813d058aa85eddf94f40f1, which is licensed under the
+      Apache License 2.0. That library is itself a port of swarm-cloud's
+      `libs/ui` — see its README and the upstream NOTICE. The shadcn/ui
+      primitives it builds on are MIT-licensed.
+
+Dependencies
+------------
+
+  Garage (https://garagehq.deuxfleurs.fr/) is deployed as an unmodified upstream
+  image and is licensed under the AGPL-3.0. ADR-001 §4 records the reasoning:
+  deploying it unmodified alongside this software keeps our own code outside the
+  AGPL's scope. No Garage source is vendored here.

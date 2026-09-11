@@ -1,0 +1,37 @@
+{
+  "$comment": "Cross-language test vectors for the access-key envelope of ADR-001 §2. Both the gateway's Rust decoder (apps/gateway/crates/gateway-auth/src/access_key.rs) and the TypeScript one (contracts/src/access-key.ts) are tested against this file, so the two cannot drift. Encoding writes all three positions, including explicit nulls; decoding accepts a shorter array.",
+  "roundTrip": [
+    {
+      "name": "unconfined service account",
+      "payload": { "saId": "sa-1" },
+      "accessKey": "WyJzYS0xIixudWxsLG51bGxd"
+    },
+    {
+      "name": "attested caller with its own evidence service",
+      "payload": {
+        "saId": "sa-7f3c9b21",
+        "evidenceToken": "evd_2f8a...",
+        "evidenceSource": "https://evidence.example/v1/evidence/{token}"
+      },
+      "accessKey": "WyJzYS03ZjNjOWIyMSIsImV2ZF8yZjhhLi4uIiwiaHR0cHM6Ly9ldmlkZW5jZS5leGFtcGxlL3YxL2V2aWRlbmNlL3t0b2tlbn0iXQ=="
+    },
+    {
+      "name": "token without a source, deferring to the gateway default",
+      "payload": { "saId": "sa-2", "evidenceToken": "evd_plain" },
+      "accessKey": "WyJzYS0yIiwiZXZkX3BsYWluIixudWxsXQ=="
+    }
+  ],
+  "decodeOnly": [
+    {
+      "name": "one-element array",
+      "accessKey": "WyJzYS0zIl0=",
+      "payload": { "saId": "sa-3" }
+    }
+  ],
+  "invalid": [
+    { "name": "not base64", "accessKey": "not-base64!!!" },
+    { "name": "an object, not an array", "accessKey": "eyJzYUlkIjoic2EtMSJ9" },
+    { "name": "empty array", "accessKey": "W10=" },
+    { "name": "sa_id is not a string", "accessKey": "WzQyXQ==" }
+  ]
+}

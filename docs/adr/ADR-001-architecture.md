@@ -1,7 +1,8 @@
 # ADR-001: Confidential S3 — product architecture
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-09-11
+- Accepted: 2026-09-11 (PR #1)
 - Deciders: anthrax63 (product), CTO agent (architecture)
 
 ## Context
@@ -135,8 +136,10 @@ configuration, bucket policies (AWS JSON), website hosting, `CopyObject` across 
 
 ### 9. Repository conventions
 
-Default working branch `develop`; `feature/<short-desc>` branches; PRs into `develop`; `main` is
+Default working branch `develop`; `feature/<JIRA-KEY>-<short-desc>` branches (`bugfix/` for
+fixes); PRs into `develop`, squash-merged, with the Jira key in the title; `main` is
 release-only. English for code, commits, and docs. No pushes to `main` outside release merges.
+Details in [CONTRIBUTING.md](../../CONTRIBUTING.md).
 
 ## Open questions (tracked in the issue tree, not blockers for the skeleton)
 

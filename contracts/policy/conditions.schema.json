@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://super-protocol.com/confidential-s3/policy/conditions.schema.json",
+  "title": "Policy conditions",
+  "description": "Declarative confinement for a service-account grant (ADR-001 §8, simple mode). Absent conditions mean the grant is unconfined and admits an unattested caller. `{ \"evidence\": \"exists\" }` admits any attested caller. Anything else matches named fields of the dereferenced evidence document; a caller that brought no evidence never matches. Interpreted by contracts/policy/s3.rego.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": { "evidence": { "const": "exists" } },
+      "required": ["evidence"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "minProperties": 1,
+      "not": { "required": ["evidence"] },
+      "additionalProperties": { "$ref": "#/$defs/fieldCondition" }
+    }
+  ],
+  "$defs": {
+    "scalar": { "type": ["string", "number", "boolean"] },
+    "fieldCondition": {
+      "description": "A scalar is an exact match; an object selects one operator.",
+      "oneOf": [
+        { "$ref": "#/$defs/scalar" },
+        {
+          "type": "object",
+          "properties": {
+            "one_of": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/scalar" }
+            }
+          },
+          "required": ["one_of"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": { "not_eq": { "$ref": "#/$defs/scalar" } },
+          "required": ["not_eq"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": { "prefix": { "type": "string" } },
+          "required": ["prefix"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "glob": {
+              "type": "string",
+              "description": "Evaluated by regorus' wax-backed glob.match, which rejects ':' inside a pattern — 'sha256:*' is not a usable glob. Use prefix or one_of for digest-shaped values. A pattern the engine cannot compile fails closed.",
+              "not": { "pattern": ":" }
+            }
+          },
+          "required": ["glob"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "gte": { "type": "number" },
+            "lte": { "type": "number" }
+          },
+          "anyOf": [{ "required": ["gte"] }, { "required": ["lte"] }],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": { "tree_match": { "type": "object" } },
+          "required": ["tree_match"],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}
