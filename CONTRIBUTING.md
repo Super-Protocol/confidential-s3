@@ -19,7 +19,7 @@ English everywhere: code, comments, commits, PR descriptions, documentation.
 
 ```bash
 pnpm install
-pnpm verify                                   # lint, typecheck, test, build
+pnpm verify                                   # lint, typecheck, build, test
 cargo fmt --all --manifest-path apps/gateway/Cargo.toml -- --check
 pnpm gateway:lint                             # clippy, warnings are errors
 pnpm gateway:test
@@ -48,6 +48,8 @@ libs/ui          that design system, vendored — see its README before editing
 contracts/       formats shared across languages: Rego model, JSON schemas, test vectors
 tests/e2e        the AWS SDK against the real gateway, Garage and PostgreSQL
 docs/adr/        accepted architecture decisions
+docs/contracts/  interfaces between components that are not code: the schema the
+                 gateway reads, sealed-value formats
 ```
 
 ## Things that need a decision, not just a PR

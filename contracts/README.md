@@ -9,18 +9,25 @@ directory rather than keeping private copies that drift.
 | `policy/s3.rego` | The built-in admission model | Compiled into `gateway-policy` via `include_str!` |
 | `policy/rule.schema.json` | One grant, as stored and as handed to the engine | Control plane validation, `src/policy.ts` types |
 | `policy/conditions.schema.json` | Declarative confinement, ADR-001 §8 simple mode | Console policy editor, control plane validation |
-| `fixtures/access-key-vectors.json` | Access-key envelope test vectors | Rust *and* TypeScript unit tests |
-| `src/access-key.ts` | Envelope encode/decode | Control plane, console |
+| `fixtures/access-key-vectors.json` | Access-key envelope and secret-key vectors | Rust *and* TypeScript unit tests |
+| `src/access-key.ts` | Envelope encode/decode, secret-key derivation | Control plane, console |
 | `src/policy.ts` | Rule and condition types, object-path helper | Control plane, console |
 
 ## Why the vectors matter
 
-The access-key envelope of ADR-001 §2 is implemented twice: the gateway decodes it in
-Rust, the control plane mints it in TypeScript. There is no way to make that one
-implementation, so instead both are tested against
-`fixtures/access-key-vectors.json`. Change the format on one side only and the other
-side's test suite fails — which is the cheapest possible version of a cross-language
-contract test.
+The credential format of ADR-001 §2 is implemented twice: the gateway decodes the
+envelope and re-derives the secret in Rust, the control plane mints both in TypeScript.
+There is no way to make that one implementation, so instead both are tested against
+`fixtures/access-key-vectors.json` — `roundTrip` / `decodeOnly` / `invalid` for the
+envelope, `secretKeys` for `HMAC-SHA256(salt, access_key)`. Change the format on one side
+only and the other side's test suite fails, which is the cheapest possible version of a
+cross-language contract test.
+
+## This package is built, not consumed as source
+
+The control plane is a plain Node application, so it `require`s the compiled package:
+`pnpm build` emits CommonJS into `dist/`, and `pnpm verify` builds before it tests. The
+`types` entry still points at `src/`, so typechecking never needs a prior build.
 
 ## Known engine limitation: `glob`
 

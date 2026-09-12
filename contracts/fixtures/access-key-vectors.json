@@ -1,5 +1,5 @@
 {
-  "$comment": "Cross-language test vectors for the access-key envelope of ADR-001 §2. Both the gateway's Rust implementation (apps/gateway/crates/gateway-auth/src/access_key.rs and sigv4/signature.rs) and the TypeScript one (contracts/src/access-key.ts) are tested against this file, so the two cannot drift. Encoding writes all three positions, including explicit nulls; decoding accepts a shorter array. `secretKeyDerivation` pins secret_key = HMAC-SHA256(salt, access_key), which is what makes a credential unforgeable once the salt is known only to the control plane and the gateway.",
+  "$comment": "Cross-language test vectors for the access-key envelope of ADR-001 \u00a72. Both the gateway's Rust decoder (apps/gateway/crates/gateway-auth/src/access_key.rs) and the TypeScript one (contracts/src/access-key.ts) are tested against this file, so the two cannot drift. Encoding writes all three positions, including explicit nulls; decoding accepts a shorter array. `secretKeys` pins the other half of the credential \u2014 secret_key = HMAC-SHA256(salt, access_key), hex \u2014 minted by the control plane and re-derived by the gateway's derive_secret_key. The secretKeyDerivation section carries the gateway access_key.rs vectors for the same derivation; secretKeys and secretKeyDerivation are consumed by different tests and both must stay.",
   "roundTrip": [
     {
       "name": "unconfined service account",
@@ -51,6 +51,26 @@
     {
       "name": "sa_id is not a string",
       "accessKey": "WzQyXQ=="
+    }
+  ],
+  "secretKeys": [
+    {
+      "name": "hex salt, unconfined access key",
+      "accessKey": "WyJzYS0xIixudWxsLG51bGxd",
+      "salt": "7b1f0c3d5e9a4b8c",
+      "secretKey": "ffd1364f02234ff267b8f30e1188d8567a0585d7633b4046d1496900308391e3"
+    },
+    {
+      "name": "salt is an opaque byte string, not just hex",
+      "accessKey": "WyJzYS03ZjNjOWIyMSIsImV2ZF8yZjhhLi4uIiwiaHR0cHM6Ly9ldmlkZW5jZS5leGFtcGxlL3YxL2V2aWRlbmNlL3t0b2tlbn0iXQ==",
+      "salt": "a-salt-with-$pecial-chars",
+      "secretKey": "eeed24fc814eeaacdf4952d86905cc94cffa362de69172db84bb8db60aa5422d"
+    },
+    {
+      "name": "empty salt still derives \u2014 HMAC takes a key of any size",
+      "accessKey": "WyJzYS0zIl0=",
+      "salt": "",
+      "secretKey": "4ce10ba1111c9e63f282788a814204fbd48f8190dae657a33bdec2d078696b4a"
     }
   ],
   "secretKeyDerivation": [

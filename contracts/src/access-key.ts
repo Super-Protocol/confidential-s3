@@ -1,3 +1,5 @@
+import { createHmac } from 'node:crypto';
+
 /**
  * The access-key envelope.
  *
@@ -10,8 +12,6 @@
  * Both implementations are checked against `fixtures/access-key-vectors.json`; change
  * the format in one place and the other side's tests fail, which is the point.
  */
-
-import { createHmac } from 'node:crypto';
 
 export type AccessKeyPayload = {
   /** Service account id. */
@@ -63,18 +63,26 @@ export function decodeAccessKey(accessKey: string): AccessKeyPayload {
 }
 
 /**
- * Derive the S3 secret key a service account's client must sign with:
- * `secret_key = HMAC-SHA256(salt, access_key)`, hex-encoded.
+ * Derive the secret key a client signs with: `HMAC-SHA256(salt, access_key)`, hex.
  *
- * The salt is the per-account secret; only the control plane (which issues the key) and
- * the gateway (which verifies it) ever see it. Because the *whole* access key is the
- * HMAC message — evidence token included — a caller cannot swap the attestation inside
- * its credential without invalidating every signature it makes.
+ * The salt is the HMAC key and the access key the message, so the secret is bound to
+ * the envelope's contents — swapping the evidence token in a credential invalidates
+ * every signature made with it. Only the control plane knows the salt; it mints the
+ * pair once and never stores the secret.
  *
- * The gateway's side of this is `derive_secret_key` in
- * `apps/gateway/crates/gateway-auth/src/sigv4/signature.rs`; both are checked against
- * `fixtures/access-key-vectors.json`.
+ * The gateway's counterpart is `derive_secret_key` in
+ * `apps/gateway/crates/gateway-auth/src/sigv4/signature.rs`. Both are checked against
+ * the `secretKeys` vectors in `fixtures/access-key-vectors.json`.
  */
 export function deriveSecretKey(accessKey: string, salt: string): string {
   return createHmac('sha256', salt).update(accessKey, 'utf8').digest('hex');
+}
+
+/** An access key and the secret derived from it, as handed to a client exactly once. */
+export type Credentials = { accessKey: string; secretKey: string };
+
+/** Mint the credential pair for a service account's current salt. */
+export function buildCredentials(payload: AccessKeyPayload, salt: string): Credentials {
+  const accessKey = encodeAccessKey(payload);
+  return { accessKey, secretKey: deriveSecretKey(accessKey, salt) };
 }

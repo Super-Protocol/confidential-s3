@@ -823,3 +823,35 @@ mod tests {
         assert!(constant_time_eq(b"", b""));
     }
 }
+
+/// The other half of the credential is minted by the control plane in TypeScript
+/// (`deriveSecretKey` in `contracts/src/access-key.ts`) and re-derived here on every
+/// request. Pinning both to the same vectors means a change on either side breaks a
+/// build rather than every client's signature.
+#[cfg(test)]
+mod cross_language_secret_key_vectors {
+    use super::derive_secret_key;
+
+    const VECTORS: &str =
+        include_str!("../../../../../../contracts/fixtures/access-key-vectors.json");
+
+    #[test]
+    fn derived_secrets_agree_with_the_control_plane() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(VECTORS).expect("access-key vectors are valid JSON");
+        let cases = vectors["secretKeys"].as_array().expect("secretKeys");
+        assert!(!cases.is_empty(), "fixture must carry at least one vector");
+
+        for case in cases {
+            let name = case["name"].as_str().unwrap_or("<unnamed>");
+            assert_eq!(
+                derive_secret_key(
+                    case["accessKey"].as_str().expect("accessKey"),
+                    case["salt"].as_str().expect("salt"),
+                ),
+                case["secretKey"].as_str().expect("secretKey"),
+                "secret-key mismatch for vector '{name}'"
+            );
+        }
+    }
+}

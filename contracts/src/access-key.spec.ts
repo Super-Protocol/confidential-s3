@@ -1,5 +1,11 @@
 import vectors from '../fixtures/access-key-vectors.json' with { type: 'json' };
-import { type AccessKeyPayload, decodeAccessKey, deriveSecretKey, encodeAccessKey } from './access-key';
+import {
+  type AccessKeyPayload,
+  buildCredentials,
+  decodeAccessKey,
+  deriveSecretKey,
+  encodeAccessKey,
+} from './access-key';
 
 describe('access-key envelope', () => {
   for (const vector of vectors.roundTrip) {
@@ -26,19 +32,32 @@ describe('access-key envelope', () => {
   });
 });
 
-describe('secret key derivation', () => {
-  for (const vector of vectors.secretKeyDerivation) {
+describe('secret-key derivation', () => {
+  for (const vector of vectors.secretKeys) {
     it(`matches the gateway: ${vector.name}`, () => {
       expect(deriveSecretKey(vector.accessKey, vector.salt)).toBe(vector.secretKey);
     });
   }
 
-  it('binds the secret to the whole credential, evidence token included', () => {
-    // Otherwise a caller could paste someone else's attestation into its own access key
-    // and keep signing with the secret it already has.
-    const salt = 'per-service-account-salt';
-    const plain = deriveSecretKey(encodeAccessKey({ saId: 'sa-1' }), salt);
-    const attested = deriveSecretKey(encodeAccessKey({ saId: 'sa-1', evidenceToken: 'evd_x' }), salt);
-    expect(attested).not.toBe(plain);
+  for (const vector of vectors.secretKeyDerivation) {
+    it(`matches the gateway (access_key.rs vectors): ${vector.name}`, () => {
+      expect(deriveSecretKey(vector.accessKey, vector.salt)).toBe(vector.secretKey);
+    });
+  }
+
+  it('binds the secret to the envelope: changing the evidence token changes the secret', () => {
+    const salt = 'a-salt';
+    const plain = buildCredentials({ saId: 'sa-1' }, salt);
+    const attested = buildCredentials({ saId: 'sa-1', evidenceToken: 'evd_1' }, salt);
+
+    expect(attested.accessKey).not.toBe(plain.accessKey);
+    expect(attested.secretKey).not.toBe(plain.secretKey);
+  });
+
+  it('mints the pair the client signs with', () => {
+    const { accessKey, secretKey } = buildCredentials({ saId: 'sa-9' }, 'salt-9');
+
+    expect(decodeAccessKey(accessKey).saId).toBe('sa-9');
+    expect(secretKey).toBe(deriveSecretKey(accessKey, 'salt-9'));
   });
 });

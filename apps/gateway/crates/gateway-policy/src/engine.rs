@@ -247,6 +247,37 @@ mod tests {
         );
     }
 
+    /// The pattern the control plane generates for a whole-bucket grant.
+    ///
+    /// `glob.match` is called with `/` as a delimiter, so a single `*` stops at the
+    /// first slash and a `/s3/<id>/*` grant would silently miss every nested key. The
+    /// control plane emits `/s3/<id>/**`; this pins that it covers what a bucket grant
+    /// has to cover, including the bucket root a list or HeadBucket normalizes to.
+    #[tokio::test]
+    async fn a_whole_bucket_grant_covers_nested_keys_and_the_bucket_root() {
+        for key in ["", "a.jpg", "nested/a.jpg", "deeply/nested/path/a.jpg"] {
+            assert_eq!(
+                decide(
+                    vec![PolicyRule::allow("sa-1", "/s3/bkt-1/**", "read")],
+                    &request(PolicyAction::Read, key, None)
+                )
+                .await,
+                Decision::Allow,
+                "a whole-bucket grant should cover {key:?}"
+            );
+        }
+
+        // The narrower pattern is still available, and still means one level.
+        assert_eq!(
+            decide(
+                vec![PolicyRule::allow("sa-1", "/s3/bkt-1/*", "read")],
+                &request(PolicyAction::Read, "nested/a.jpg", None)
+            )
+            .await,
+            Decision::Deny,
+        );
+    }
+
     #[tokio::test]
     async fn a_grant_does_not_leak_across_actions_buckets_or_subjects() {
         let rules = vec![PolicyRule::allow("sa-1", "/s3/bkt-1/*", "read")];

@@ -84,11 +84,13 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
-      - name: Test
-        run: pnpm test
-
+      # Build before test: `@confidential-s3/contracts` is consumed as a compiled package
+      # by the control plane at runtime, so its dist has to exist before anything runs.
       - name: Build
         run: pnpm build
+
+      - name: Test
+        run: pnpm test
 
   e2e:
     name: data plane end-to-end
@@ -119,3 +121,45 @@ jobs:
       # relations, starts the gateway binary and runs the AWS SDK against it.
       - name: End-to-end
         run: ./tests/e2e/run.sh
+
+  api-integration:
+    name: api integration (Postgres)
+    runs-on: ubuntu-latest
+    # The control plane's job is to own a schema: CHECK constraints, cascades and the
+    # three views the gateway reads only exist in a real database, so this suite runs
+    # against one rather than against a mock.
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: confidential_s3_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # The control plane imports the compiled contracts package at runtime.
+      - name: Build contracts
+        run: pnpm --filter @confidential-s3/contracts build
+
+      - name: Integration tests
+        run: pnpm --filter @confidential-s3/api test:integration
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/confidential_s3_test

@@ -3,24 +3,34 @@
   "version": "0.0.1",
   "private": true,
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node -e \"require('node:fs').cpSync('src/migrations', 'dist/migrations', { recursive: true })\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "start": "node dist/main.js",
-    "dev": "node --watch dist/main.js"
+    "dev": "node --watch dist/main.js",
+    "migration:run": "typeorm migration:run -d dist/db/data-source.js",
+    "migration:revert": "typeorm migration:revert -d dist/db/data-source.js",
+    "test:integration": "vitest run --config vitest.integration.config.mts"
   },
   "dependencies": {
     "@confidential-s3/contracts": "workspace:*",
     "@nestjs/common": "^11.1.6",
-    "@nestjs/config": "^4.0.2",
     "@nestjs/core": "^11.1.6",
+    "@nestjs/jwt": "^11.0.2",
     "@nestjs/platform-express": "^11.1.6",
+    "@nestjs/typeorm": "^11.0.3",
+    "ajv": "^8.20.0",
+    "class-transformer": "^0.5.1",
+    "class-validator": "^0.14.4",
+    "pg": "^8.23.0",
     "reflect-metadata": "^0.2.2",
-    "rxjs": "^7.8.2"
+    "rxjs": "^7.8.2",
+    "typeorm": "^0.3.31"
   },
   "devDependencies": {
     "@nestjs/testing": "^11.1.6",
-    "supertest": "^7.2.2",
-    "@types/supertest": "^7.2.1"
+    "@types/express": "^5.0.6",
+    "@types/supertest": "^7.2.1",
+    "supertest": "^7.2.2"
   }
 }
