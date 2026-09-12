@@ -1,0 +1,211 @@
+import conditionsSchema from '@confidential-s3/contracts/policy/conditions.schema.json';
+import ruleSchema from '@confidential-s3/contracts/policy/rule.schema.json';
+import Ajv2020 from 'ajv/dist/2020';
+import { createHarness, type Harness, signInAsAdmin } from './harness';
+
+/**
+ * The three views are the control plane's interface to the gateway
+ * (docs/contracts/control-plane-state.md). These tests are the contract: they assert the
+ * rows the data plane will actually read, and validate every policy rule against
+ * `contracts/policy/rule.schema.json` — the same file the Rego model is written around.
+ */
+describe('the views the gateway reads', () => {
+  let harness: Harness;
+  let token: string;
+  let validateRule: ReturnType<Ajv2020['compile']>;
+
+  beforeAll(async () => {
+    harness = await createHarness();
+    const ajv = new Ajv2020({ strict: false });
+    ajv.addSchema(conditionsSchema);
+    validateRule = ajv.compile(ruleSchema);
+  });
+  afterAll(() => harness.close());
+  beforeEach(async () => {
+    await harness.reset();
+    token = await signInAsAdmin(harness);
+  });
+
+  const auth = () => ({ Authorization: `Bearer ${token}` });
+
+  async function scenario() {
+    const { body: sa } = await harness
+      .http()
+      .post('/api/service-accounts')
+      .set(auth())
+      .send({ name: 'robot' })
+      .expect(201);
+    const { body: bucket } = await harness
+      .http()
+      .post('/api/buckets')
+      .set(auth())
+      .send({ name: 'photos', mode: 'internal' })
+      .expect(201);
+
+    await harness
+      .http()
+      .put(`/api/service-accounts/${sa.serviceAccount.id}/grants/${bucket.id}`)
+      .set(auth())
+      .send({ actions: ['read', 'list'] })
+      .expect(200);
+
+    return { saId: sa.serviceAccount.id as string, bucketId: bucket.id as string, accessKey: sa.accessKey as string };
+  }
+
+  const rulesFor = (saId: string) =>
+    harness.dataSource.query('SELECT * FROM gateway_policy_rules WHERE subject = $1 ORDER BY action', [saId]);
+
+  it('expands a grant into one rule per action, in the shape the Rego model expects', async () => {
+    const { saId, bucketId } = await scenario();
+    const rules = await rulesFor(saId);
+
+    expect(rules).toEqual([
+      { subject: saId, object: `/s3/${bucketId}/**`, action: 'list', effect: 'allow', conditions: null },
+      { subject: saId, object: `/s3/${bucketId}/**`, action: 'read', effect: 'allow', conditions: null },
+    ]);
+
+    for (const rule of rules) {
+      // `conditions: null` is how SQL says absent; the wire form omits the key.
+      const { conditions, ...rest } = rule;
+      expect(validateRule(conditions === null ? rest : rule)).toBe(true);
+    }
+  });
+
+  it('uses ** so a grant covers nested keys', async () => {
+    const { saId } = await scenario();
+    const [rule] = await rulesFor(saId);
+
+    // A single `*` would stop at the first slash: the model matches with `/` as a glob
+    // delimiter, so `/s3/<id>/*` admits `a.jpg` and denies `nested/a.jpg`. Pinned on the
+    // gateway side by `a_whole_bucket_grant_covers_nested_keys_and_the_bucket_root`.
+    expect(rule.object.endsWith('/**')).toBe(true);
+  });
+
+  it('carries simple-mode conditions onto every rule of the account', async () => {
+    const { saId } = await scenario();
+    const conditions = { evidenceDigest: { one_of: ['sha256:abc'] } };
+
+    await harness
+      .http()
+      .put(`/api/service-accounts/${saId}/policy`)
+      .set(auth())
+      .send({ mode: 'simple', conditions })
+      .expect(200);
+
+    const rules = await rulesFor(saId);
+    expect(rules).toHaveLength(2);
+    for (const rule of rules) {
+      expect(rule.conditions).toEqual(conditions);
+      expect(validateRule(rule)).toBe(true);
+    }
+  });
+
+  it('leaves conditions null for advanced mode, which is evaluated as its own model', async () => {
+    const { saId } = await scenario();
+
+    await harness
+      .http()
+      .put(`/api/service-accounts/${saId}/policy`)
+      .set(auth())
+      .send({ mode: 'advanced', rego: 'package sa_policy\n' })
+      .expect(200);
+
+    const rules = await rulesFor(saId);
+    expect(rules.every((rule: { conditions: unknown }) => rule.conditions === null)).toBe(true);
+
+    const [sa] = await harness.dataSource.query('SELECT * FROM gateway_service_accounts WHERE id = $1', [saId]);
+    expect(sa).toMatchObject({ confinement_mode: 'advanced', confinement_rego: 'package sa_policy\n' });
+  });
+
+  it('revokes every rule when the account is disabled, through the same path as a delete', async () => {
+    const { saId } = await scenario();
+    expect(await rulesFor(saId)).toHaveLength(2);
+
+    await harness.http().patch(`/api/service-accounts/${saId}`).set(auth()).send({ enabled: false }).expect(200);
+    expect(await rulesFor(saId)).toHaveLength(0);
+
+    await harness.http().patch(`/api/service-accounts/${saId}`).set(auth()).send({ enabled: true }).expect(200);
+    expect(await rulesFor(saId)).toHaveLength(2);
+
+    await harness.http().delete(`/api/service-accounts/${saId}`).set(auth()).expect(204);
+    expect(await rulesFor(saId)).toHaveLength(0);
+  });
+
+  it('drops a bucket grant with the bucket', async () => {
+    const { saId, bucketId } = await scenario();
+
+    await harness.http().delete(`/api/buckets/${bucketId}`).set(auth()).expect(204);
+    expect(await rulesFor(saId)).toHaveLength(0);
+  });
+
+  it('resolves a service account the way the access-key envelope names it', async () => {
+    const { saId } = await scenario();
+    const [sa] = await harness.dataSource.query('SELECT * FROM gateway_service_accounts WHERE id = $1', [saId]);
+
+    // Text, not uuid: the id travels through the access key as a string.
+    expect(typeof sa.id).toBe('string');
+    expect(sa).toMatchObject({ enabled: true, confinement_mode: null, confinement_rego: null });
+    expect(typeof sa.salt).toBe('string');
+    expect(typeof sa.workspace_id).toBe('string');
+  });
+
+  it('resolves a bucket name to its id and backend, credentials still sealed', async () => {
+    const { body: storage } = await harness
+      .http()
+      .post('/api/back-storages')
+      .set(auth())
+      .send({
+        name: 'primary',
+        endpoint: 'https://s3.example.com',
+        accessKeyId: 'AKIAEXAMPLE',
+        secretAccessKey: 'backend-secret',
+      })
+      .expect(201);
+    const { body: bucket } = await harness
+      .http()
+      .post('/api/buckets')
+      .set(auth())
+      .send({ name: 'external', mode: 'external', backStorageId: storage.id, backendBucket: 'remote' })
+      .expect(201);
+
+    const [row] = await harness.dataSource.query('SELECT * FROM gateway_buckets WHERE name = $1', ['external']);
+    expect(row).toMatchObject({
+      id: bucket.id,
+      name: 'external',
+      mode: 'external',
+      backend_bucket: 'remote',
+      endpoint: 'https://s3.example.com',
+      region: 'us-east-1',
+      force_path_style: true,
+    });
+    // The gateway opens these with the master key; the view does not decrypt.
+    expect(row.secret_access_key_enc).not.toContain('backend-secret');
+
+    const [internal] = await harness.dataSource.query(
+      `INSERT INTO buckets (workspace_id, name, mode) SELECT id, 'plain', 'internal' FROM workspaces RETURNING id`,
+    );
+    const [internalRow] = await harness.dataSource.query('SELECT * FROM gateway_buckets WHERE id = $1', [internal.id]);
+    expect(internalRow).toMatchObject({ mode: 'internal', endpoint: null, backend_bucket: null });
+  });
+
+  it('notifies on every change the gateway caches, so a cache can be invalidated', async () => {
+    const listener = await harness.dataSource.driver.obtainMasterConnection();
+    const received: { entity: string; id: string }[] = [];
+
+    try {
+      const [connection] = listener;
+      connection.on('notification', (message: { payload: string }) => received.push(JSON.parse(message.payload)));
+      await connection.query('LISTEN control_plane_changed');
+
+      const { saId } = await scenario();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+
+      expect(received.map((event) => event.entity)).toEqual(
+        expect.arrayContaining(['service_accounts', 'buckets', 'service_account_grants']),
+      );
+      expect(received.some((event) => event.id === saId)).toBe(true);
+    } finally {
+      listener[1]?.();
+    }
+  });
+});

@@ -1,4 +1,7 @@
-import { Controller, Get } from '@nestjs/common';
+import { Controller, Get, ServiceUnavailableException } from '@nestjs/common';
+import { InjectDataSource } from '@nestjs/typeorm';
+import { DataSource } from 'typeorm';
+import { Public } from '../auth/public.decorator';
 
 export type HealthStatus = {
   status: 'ok';
@@ -8,19 +11,31 @@ export type HealthStatus = {
 /**
  * Liveness and readiness for the control plane.
  *
- * Readiness is deliberately the same answer as liveness today: there are no
- * dependencies to check yet. It becomes a real check when the Postgres connection and
- * the master key land.
+ * They differ now that there is a database: liveness says the process is up, readiness
+ * says it can serve — and without Postgres it cannot serve anything at all, since every
+ * other endpoint reads or writes the schema this service owns.
+ *
+ * `@Public()` because a kubelet does not carry a session token — without it the probes
+ * fail closed and the deployment never becomes ready.
  */
+@Public()
 @Controller()
 export class HealthController {
+  constructor(@InjectDataSource() private readonly dataSource: DataSource) {}
+
   @Get('healthz')
   live(): HealthStatus {
     return { status: 'ok', service: 'confidential-s3-api' };
   }
 
   @Get('readyz')
-  ready(): HealthStatus {
+  async ready(): Promise<HealthStatus> {
+    try {
+      await this.dataSource.query('SELECT 1');
+    } catch {
+      // The reason belongs in the logs, not in an unauthenticated probe response.
+      throw new ServiceUnavailableException('the database is not reachable');
+    }
     return this.live();
   }
 }
