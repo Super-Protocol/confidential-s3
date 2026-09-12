@@ -26,6 +26,8 @@ apps/console     Next.js console on the @confidential-router/ui design system
 libs/ui          that design system, vendored from confidential-router
 contracts/       what more than one component has to agree on: the Rego admission
                  model, JSON schemas, cross-language test vectors
+tests/e2e        the AWS SDK against the real gateway, a real Garage and a real
+                 PostgreSQL — no stubs anywhere in the path
 docs/adr/        accepted architecture decisions
 ```
 
@@ -39,6 +41,7 @@ deliberately left behind, and the three bugs the port fixed on the way.
 pnpm install
 pnpm verify                  # lint, typecheck, test, build across the TypeScript packages
 pnpm gateway:test            # cargo test across the Rust workspace
+pnpm e2e                     # end-to-end: needs docker, brings its own Postgres and Garage
 ```
 
 Per-component notes: [`apps/gateway`](apps/gateway/README.md),
@@ -47,9 +50,13 @@ Per-component notes: [`apps/gateway`](apps/gateway/README.md),
 
 ## Status
 
-The skeleton and the ported data-plane modules are in. Nothing serves real traffic yet:
-the control plane is a health endpoint, the console is one page, and `external-encrypted`
-buckets are refused rather than proxied in plaintext. The ADR is the source of truth for
-where it goes next.
+The S3 data plane serves **internal** buckets end to end: an `aws s3` client authenticates
+with a service-account key, is authorized per bucket, and reads and writes real objects in
+the built-in engine. Multipart, range GET and presigned URLs work.
+
+The control plane is still a health endpoint — the gateway reads three views it will
+publish, and `tests/e2e` stands them up itself in the meantime. `external` and
+`external-encrypted` buckets are refused rather than served wrongly, and the console is one
+page. The ADR is the source of truth for where it goes next.
 
 Contributing, branching and the pre-PR checklist: [CONTRIBUTING.md](CONTRIBUTING.md).

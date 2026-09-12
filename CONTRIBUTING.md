@@ -23,6 +23,16 @@ pnpm verify                                   # lint, typecheck, build, test
 cargo fmt --all --manifest-path apps/gateway/Cargo.toml -- --check
 pnpm gateway:lint                             # clippy, warnings are errors
 pnpm gateway:test
+pnpm e2e                                      # data plane end to end; needs docker
+```
+
+`pnpm gateway:test` skips the control-plane store's PostgreSQL tests unless
+`GATEWAY_TEST_DATABASE_URL` points at a database. CI always sets it, so a change that only
+passes without one still fails there — run them before you push:
+
+```bash
+docker run --rm -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:17-alpine
+GATEWAY_TEST_DATABASE_URL=postgres://postgres:postgres@localhost/postgres pnpm gateway:test
 ```
 
 CI runs exactly this. A PR describes what changed and why, and its **Test plan** lists
@@ -36,6 +46,7 @@ apps/api         NestJS control plane; owns the PostgreSQL schema
 apps/console     Next.js console, on the @confidential-router/ui design system
 libs/ui          that design system, vendored — see its README before editing
 contracts/       formats shared across languages: Rego model, JSON schemas, test vectors
+tests/e2e        the AWS SDK against the real gateway, Garage and PostgreSQL
 docs/adr/        accepted architecture decisions
 docs/contracts/  interfaces between components that are not code: the schema the
                  gateway reads, sealed-value formats

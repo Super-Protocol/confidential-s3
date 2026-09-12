@@ -79,7 +79,19 @@ impl PolicyEngine {
         store: &dyn PolicyStore,
     ) -> Result<Decision, GatewayError> {
         let rules = store.rules_for_subject(&request.subject).await?;
+        self.enforce_rules(request, package, &rules)
+    }
 
+    /// Enforce against rules already in hand.
+    ///
+    /// `ListBuckets` evaluates one request per bucket against the same rule set; going
+    /// back to the store for each would turn one listing into N lookups.
+    pub fn enforce_rules(
+        &self,
+        request: &NormalizedRequest,
+        package: &str,
+        rules: &[crate::store::PolicyRule],
+    ) -> Result<Decision, GatewayError> {
         let data = serde_json::json!({ package: { "policies": rules } });
         let input = build_rego_input(request);
 

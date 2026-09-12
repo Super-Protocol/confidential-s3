@@ -1,0 +1,13 @@
+# Gateway configuration for the end-to-end suite. Secrets (the database URL and the
+# engine credential) come from the environment, as they do in a deployment.
+
+server:
+  host: '127.0.0.1'
+  port: 59100
+
+database:
+  # No caching: the suite changes control-plane state between assertions and must see it.
+  cache_ttl_seconds: 0
+
+internal_engine:
+  region: garage

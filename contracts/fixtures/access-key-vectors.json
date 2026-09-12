@@ -1,5 +1,5 @@
 {
-  "$comment": "Cross-language test vectors for the access-key envelope of ADR-001 §2. Both the gateway's Rust decoder (apps/gateway/crates/gateway-auth/src/access_key.rs) and the TypeScript one (contracts/src/access-key.ts) are tested against this file, so the two cannot drift. Encoding writes all three positions, including explicit nulls; decoding accepts a shorter array. `secretKeys` pins the other half of the credential — secret_key = HMAC-SHA256(salt, access_key), hex — minted by the control plane and re-derived by the gateway's derive_secret_key.",
+  "$comment": "Cross-language test vectors for the access-key envelope of ADR-001 \u00a72. Both the gateway's Rust decoder (apps/gateway/crates/gateway-auth/src/access_key.rs) and the TypeScript one (contracts/src/access-key.ts) are tested against this file, so the two cannot drift. Encoding writes all three positions, including explicit nulls; decoding accepts a shorter array. `secretKeys` pins the other half of the credential \u2014 secret_key = HMAC-SHA256(salt, access_key), hex \u2014 minted by the control plane and re-derived by the gateway's derive_secret_key. The secretKeyDerivation section carries the gateway access_key.rs vectors for the same derivation; secretKeys and secretKeyDerivation are consumed by different tests and both must stay.",
   "roundTrip": [
     {
       "name": "unconfined service account",
@@ -67,10 +67,30 @@
       "secretKey": "eeed24fc814eeaacdf4952d86905cc94cffa362de69172db84bb8db60aa5422d"
     },
     {
-      "name": "empty salt still derives — HMAC takes a key of any size",
+      "name": "empty salt still derives \u2014 HMAC takes a key of any size",
       "accessKey": "WyJzYS0zIl0=",
       "salt": "",
       "secretKey": "4ce10ba1111c9e63f282788a814204fbd48f8190dae657a33bdec2d078696b4a"
+    }
+  ],
+  "secretKeyDerivation": [
+    {
+      "name": "unconfined service account",
+      "salt": "per-service-account-salt",
+      "accessKey": "WyJzYS0xIixudWxsLG51bGxd",
+      "secretKey": "77dcb4d40239e47a9bb052cf318526c348081074ca103799f3832661bc97c4d2"
+    },
+    {
+      "name": "the evidence token is inside the credential the secret is bound to",
+      "salt": "per-service-account-salt",
+      "accessKey": "WyJzYS03ZjNjOWIyMSIsImV2ZF8yZjhhLi4uIiwiaHR0cHM6Ly9ldmlkZW5jZS5leGFtcGxlL3YxL2V2aWRlbmNlL3t0b2tlbn0iXQ==",
+      "secretKey": "727a82c72be5b37d4cafbb1afbb1f9e4bdd91d2bbdca0393d15e7e6b2898f2a5"
+    },
+    {
+      "name": "a different salt derives a different secret",
+      "salt": "another-salt",
+      "accessKey": "WyJzYS0xIixudWxsLG51bGxd",
+      "secretKey": "a053f11101003185188ada6a287317f4ae1da59fa34592457bf19a7b8a3ed86e"
     }
   ]
 }

@@ -27,21 +27,21 @@ so a file read on its own still says where it came from.
 | This repository | Source file | Shape of the change |
 | --- | --- | --- |
 | `crates/gateway-core/src/error.rs` | `src/error.rs` | `GatekeeperError` → `GatewayError`; `Redis` variant replaced by a transport-agnostic `Store`; `Backend` added |
-| `crates/gateway-core/src/types.rs` | `src/auth/common/types.rs` | verbatim |
+| `crates/gateway-core/src/types.rs` | `src/auth/common/types.rs` | verbatim; the control-plane records the data plane reads (`BucketMode`, `Bucket`) added alongside |
 | `crates/gateway-auth/src/access_key.rs` | `src/auth/common/access_key.rs` | verbatim decoder; `encode`/`plain` added; tested against the shared vectors |
-| `crates/gateway-auth/src/sigv4/actions.rs` | `src/auth/aws_sigv4/actions.rs` | verbatim |
-| `crates/gateway-auth/src/sigv4/parser.rs` | `src/auth/aws_sigv4/parser.rs` | percent-decoding fixed (see below) |
-| `crates/gateway-auth/src/sigv4/signature.rs` | `src/auth/aws_sigv4/signature.rs` | constant-time signature comparison; extra headers keyed by their lowercased name; nine positional arguments grouped into `SigningParams` |
-| `crates/gateway-auth/src/sigv4/mod.rs` | `src/auth/aws_sigv4/mod.rs` | Redis `IamResolver` → `ServiceAccountStore` / `BucketResolver` traits; `AuthModule` trait dropped |
+| `crates/gateway-auth/src/sigv4/parser.rs` | `src/auth/aws_sigv4/parser.rs` | percent-decoding fixed (see below); bucket/key extraction moved to `gateway-core::s3`, which also understands virtual-host addressing |
+| `crates/gateway-auth/src/sigv4/signature.rs` | `src/auth/aws_sigv4/signature.rs` | constant-time signature comparison; clock-skew and presigned-expiry checks added (see below); extra headers keyed by their lowercased name; nine positional arguments grouped into `SigningParams` |
+| `crates/gateway-auth/src/sigv4/mod.rs` | `src/auth/aws_sigv4/mod.rs` | Redis `IamResolver` → `ServiceAccountStore`; `AuthModule` trait dropped; stops at the identity rather than producing a normalized request |
 | `crates/gateway-auth/src/evidence/client.rs` | `src/auth/evidence/client.rs` | `default_url` is optional |
 | `crates/gateway-auth/src/evidence/cache.rs` | `src/auth/evidence/cache.rs` | Redis L2 tier removed |
 | `crates/gateway-auth/src/iam.rs` | `src/iam/` | reduced to two traits plus an in-memory implementation |
+| `crates/gateway-store/` | `src/store/` (Redis) | rewritten against PostgreSQL: the same job, none of the same code |
 | `crates/gateway-policy/src/engine.rs` | `src/policy/engine.rs` | rules from a `PolicyStore`; built-in model compiled in; `RwLock` → `Mutex` (evaluation needs `&mut`) |
 | `crates/gateway-policy/src/input.rs` | `src/policy/input.rs` | verbatim |
 | `crates/gateway-policy/src/store.rs` | `src/store/` | reduced to a trait plus an in-memory implementation |
 | `crates/gateway-proxy/src/exact_len_body.rs` | `src/proxy/exact_len_body.rs` | verbatim |
 | `crates/gateway-proxy/src/forwarder.rs` | `src/proxy/forwarder.rs` | the hyper client is built once, not per request |
-| `crates/gateway-proxy/src/s3_resign.rs` | `src/proxy/s3_resign.rs` | backend lookup via `BackendResolver`; local/external paths merged; bucket rewrite fixed (see below); `external-encrypted` refused |
+| `crates/gateway-proxy/src/s3_resign.rs` | `src/proxy/s3_resign.rs` | takes a resolved backend; local/external paths merged; target path constructed rather than rewritten (see below); whole-object checksums stripped from ranged responses; `external-encrypted` refused |
 | `contracts/policy/s3.rego` | `services/swarm-gatekeeper-s3/gatekeeper.yaml` (inline `policy.rego`) | reformatted and commented; the three `allow` branches share a `matches_grant` helper |
 
 ## What was deliberately left behind
@@ -82,7 +82,32 @@ upstream:
    did not start with the bucket name, the source fell back to
    `path.replacen(original, target, 1)` — so a request for `/other/photos/a.jpg` on a
    bucket named `photos` was forwarded as `/other/bkt-1/a.jpg`: a different object,
-   silently. The port leaves a non-matching path alone.
+   silently. The port does not rewrite at all: it builds the target path from the backend
+   bucket and the key, which also makes virtual-host addressing work — there the incoming
+   path carries no bucket to rewrite.
+4. **A header signature never expired** (`signature.rs`). The source checked no timestamp
+   at all on header-authenticated requests, so one captured `Authorization` header stayed
+   replayable for as long as the credential lived. Now bounded to ±15 minutes, as AWS
+   does.
+5. **A presigned URL with no usable `X-Amz-Expires` was eternal** (`signature.rs`). The
+   source read the expiry through a chain of `if let`s and simply skipped the check when
+   any of them failed to parse — so omitting the parameter, or setting it to nonsense,
+   produced a URL that never expired. Missing, unparseable, zero and beyond-seven-days
+   expiries are now all hard failures, and a post-dated URL is refused rather than being
+   allowed to outlive the ceiling.
+
+## Not a port: stage 2's own additions
+
+- `crates/gateway-core/src/s3.rs` — operation classification and addressing. The source
+  derived the policy action from the HTTP method alone, which makes `POST /bucket?delete`
+  — a bulk **delete** — indistinguishable from a write, and forwards every subresource
+  the gateway does not model straight to the engine.
+- `crates/gateway-core/src/xml.rs` — the S3 `<Error>` and `ListAllMyBucketsResult`
+  documents. The source answered failures with `text/plain`, which an AWS SDK reports as
+  an unknown error and may retry.
+- `crates/gateway-proxy/src/provision.rs` — creating an internal bucket in the engine on
+  first use, so that "internal is always available, no registration needed" (ADR-001 §3)
+  is true without a second component reaching into the engine.
 
 ## Hardened, but not a live bug
 

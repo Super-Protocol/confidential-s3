@@ -1,0 +1,124 @@
+/**
+ * Wiring for the end-to-end suite: S3 clients built from the seeded service accounts,
+ * and the handful of helpers the specs share.
+ *
+ * The credentials are derived exactly as the console would derive them — an access key
+ * is the base64 envelope of the service-account id, and the secret is
+ * `HMAC-SHA256(salt, access_key)` — so the SDK signs with a credential nobody special-
+ * cased for the tests.
+ *
+ * `run.sh` supplies the endpoints; these tests are meant to be run through it.
+ */
+
+import { S3Client } from '@aws-sdk/client-s3';
+import { deriveSecretKey, encodeAccessKey } from '@confidential-s3/contracts';
+
+/** Ids seeded by `seed.sql`, repeated here so a spec can name what it is asserting on. */
+export const SEED = {
+  workspace: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+  buckets: {
+    photos: 'a0000000-0000-4000-8000-000000000001',
+    archive: 'a0000000-0000-4000-8000-000000000002',
+    ungranted: 'a0000000-0000-4000-8000-000000000003',
+    otherTenantPhotos: 'b0000000-0000-4000-8000-000000000001',
+  },
+} as const;
+
+/** The seeded service accounts and what each was granted. */
+export const ACCOUNTS = {
+  /** read/write/delete/list on `photos`, read/list on `archive`. */
+  full: { id: '11111111-1111-4111-8111-111111111111', salt: 'salt-full' },
+  /** read/list on `photos` only. */
+  readonly: { id: '22222222-2222-4222-8222-222222222222', salt: 'salt-readonly' },
+  /** A valid credential with no grants at all. */
+  none: { id: '33333333-3333-4333-8333-333333333333', salt: 'salt-none' },
+  /** Another tenant, owning its own bucket that is also called `photos`. */
+  otherTenant: { id: '44444444-4444-4444-8444-444444444444', salt: 'salt-other' },
+  /** Grants in the database, but the account is switched off. */
+  disabled: { id: '55555555-5555-4555-8555-555555555555', salt: 'salt-disabled' },
+} as const;
+
+export const REGION = 'us-east-1';
+
+function endpoint(name: 'E2E_ENDPOINT' | 'E2E_GARAGE_ENDPOINT'): string {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`${name} is not set — run this suite through tests/e2e/run.sh`);
+  }
+  return value;
+}
+
+export const gatewayEndpoint = (): string => endpoint('E2E_ENDPOINT');
+
+export type Credentials = { accessKeyId: string; secretAccessKey: string };
+
+/** The access/secret pair the console would hand a service account's owner. */
+export function credentialsFor(account: { id: string; salt: string }): Credentials {
+  const accessKeyId = encodeAccessKey({ saId: account.id });
+  return { accessKeyId, secretAccessKey: deriveSecretKey(accessKeyId, account.salt) };
+}
+
+/**
+ * An S3 client pointed at the gateway.
+ *
+ * Path style, because the suite reaches the gateway over an IP address and virtual-host
+ * addressing would need wildcard DNS. The gateway understands both; the parsing side of
+ * virtual-host addressing is covered by unit tests.
+ */
+export function clientFor(account: { id: string; salt: string }): S3Client {
+  return new S3Client({
+    region: REGION,
+    endpoint: gatewayEndpoint(),
+    forcePathStyle: true,
+    credentials: credentialsFor(account),
+  });
+}
+
+/** A client talking straight to the storage engine, to check what actually landed. */
+export function engineClient(): S3Client {
+  return new S3Client({
+    region: 'garage',
+    endpoint: endpoint('E2E_GARAGE_ENDPOINT'),
+    forcePathStyle: true,
+    credentials: {
+      accessKeyId: process.env.E2E_ENGINE_ACCESS_KEY ?? '',
+      secretAccessKey: process.env.E2E_ENGINE_SECRET_KEY ?? '',
+    },
+  });
+}
+
+/** What an AWS SDK error turns into once you strip the SDK's wrapping. */
+export type S3Failure = { name: string; code: string | undefined; status: number | undefined };
+
+/** Run `operation`, expecting it to fail, and return the S3 error it failed with. */
+export async function failure(operation: Promise<unknown>): Promise<S3Failure> {
+  try {
+    await operation;
+  } catch (error) {
+    const err = error as { name?: string; $metadata?: { httpStatusCode?: number } };
+    return {
+      name: err.name ?? 'Unknown',
+      code: (error as { Code?: string }).Code ?? err.name,
+      status: err.$metadata?.httpStatusCode,
+    };
+  }
+  throw new Error('expected the operation to be refused, but it succeeded');
+}
+
+/** Collect a streamed S3 body into a Buffer. */
+export async function body(stream: unknown): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream as AsyncIterable<Uint8Array>) {
+    chunks.push(Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks);
+}
+
+/** Deterministic filler, so a range read can be checked against what was written. */
+export function filler(size: number): Buffer {
+  const buffer = Buffer.allocUnsafe(size);
+  for (let i = 0; i < size; i += 1) {
+    buffer[i] = i % 251;
+  }
+  return buffer;
+}

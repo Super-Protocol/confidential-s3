@@ -1,10 +1,28 @@
 //! HTTP surface of the gateway: health probes plus the S3 data path.
 //!
-//! The data path is three steps, and stage 1 exists to prove they compose:
-//! authenticate (SigV4 + evidence) → admit (Rego) → re-sign and stream.
+//! The data path is one ordered pipeline, and the order is the security argument:
+//!
+//! 1. **authenticate** — verify the SigV4 signature and resolve the service account;
+//! 2. **classify** — decide which S3 operation this is, refusing anything outside the
+//!    v1 subset before it can reach the engine;
+//! 3. **resolve** — map the bucket name to a bucket *inside the caller's workspace*;
+//! 4. **authorize** — one Rego evaluation, against the rules the control plane
+//!    materialized for this account;
+//! 5. **proxy** — re-sign for the backend and stream.
+//!
+//! Step 3 is why a credential can never reach another tenant: the workspace comes from
+//! the authenticated account, never from the request.
+//!
+//! Step 4 is one decision, not two. A bucket grant and a confinement policy arrive as
+//! the same kind of rule — a grant is a rule with no `conditions`, a confined grant the
+//! same rule with them — so there is no second authorization mechanism that could drift
+//! out of agreement with the first. No rules at all means no access: the model is
+//! default-deny.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
@@ -12,25 +30,91 @@ use axum::routing::{any, get};
 use axum::Router;
 
 use gateway_auth::evidence::{EvidenceCache, HttpEvidenceClient};
-use gateway_auth::iam::{InMemoryIam, ServiceAccount};
-use gateway_auth::SigV4Authenticator;
-use gateway_core::{Decision, GatewayError};
-use gateway_policy::{InMemoryPolicyStore, PolicyEngine, PolicyStore};
-use gateway_proxy::backend::{BucketMode, InMemoryBackendResolver, ResolvedBackend};
-use gateway_proxy::S3ResignProxy;
+use gateway_auth::iam::{BucketStore, ServiceAccount};
+use gateway_auth::{AuthenticatedRequest, SigV4Authenticator};
+use gateway_core::xml::{list_all_my_buckets, BucketEntry};
+use gateway_core::{
+    classify, Bucket, BucketMode, Decision, GatewayError, NormalizedRequest, Operation,
+};
+use gateway_policy::{PolicyEngine, PolicyStore, S3_POLICY_PACKAGE};
+use gateway_proxy::{
+    proxy_to_backend, BackendResolver, BucketProvisioner, InternalBackendResolver,
+};
+use gateway_store::{PostgresControlPlane, StoreConfig};
 
-use crate::config::Config;
+use crate::config::ResolvedConfig;
+
+/// Bucket names the gateway cannot serve path-style, because the health probes own them.
+///
+/// Enforced by the control-plane schema too; repeated here so the data plane never
+/// depends on that having been applied.
+pub const RESERVED_BUCKET_NAMES: &[&str] = &["healthz", "readyz"];
+
+/// Something the readiness probe can ask whether it is usable.
+#[async_trait]
+pub trait Readiness: Send + Sync {
+    async fn ready(&self) -> Result<(), GatewayError>;
+}
+
+#[async_trait]
+impl Readiness for PostgresControlPlane {
+    async fn ready(&self) -> Result<(), GatewayError> {
+        self.ping().await
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
     authenticator: Arc<SigV4Authenticator>,
+    buckets: Arc<dyn BucketStore>,
     policy: Arc<PolicyEngine>,
     policy_store: Arc<dyn PolicyStore>,
-    proxy: Arc<S3ResignProxy>,
+    backends: Arc<dyn BackendResolver>,
+    provisioner: Arc<BucketProvisioner>,
+    readiness: Arc<dyn Readiness>,
 }
 
-/// Build the router and everything behind it from a config.
-pub fn build(config: &Config) -> Result<Router, GatewayError> {
+/// Everything the data path needs, so tests can assemble it from in-memory stores.
+pub struct AppStateParts {
+    pub authenticator: Arc<SigV4Authenticator>,
+    pub buckets: Arc<dyn BucketStore>,
+    pub policy_store: Arc<dyn PolicyStore>,
+    pub backends: Arc<dyn BackendResolver>,
+    pub provisioner: Arc<BucketProvisioner>,
+    pub readiness: Arc<dyn Readiness>,
+}
+
+impl AppState {
+    pub fn new(parts: AppStateParts) -> Result<Self, GatewayError> {
+        Ok(Self {
+            authenticator: parts.authenticator,
+            buckets: parts.buckets,
+            policy: Arc::new(PolicyEngine::new()?),
+            policy_store: parts.policy_store,
+            backends: parts.backends,
+            provisioner: parts.provisioner,
+            readiness: parts.readiness,
+        })
+    }
+}
+
+/// Build the router and everything behind it from a settled config.
+pub async fn build_resolved(config: &ResolvedConfig) -> Result<Router, GatewayError> {
+    let control_plane = Arc::new(
+        PostgresControlPlane::connect(&StoreConfig {
+            database_url: config.database_url.clone(),
+            max_connections: config.database.max_connections,
+            ttl: std::time::Duration::from_secs(config.database.cache_ttl_seconds),
+            max_entries: config.database.cache_max_entries,
+            connect_timeout: std::time::Duration::from_secs(
+                config.database.connect_timeout_seconds,
+            ),
+        })
+        .await?,
+    );
+    // Fail at startup rather than on a client's first request.
+    control_plane.ping().await?;
+
     let evidence_client = Arc::new(HttpEvidenceClient::new(
         config.evidence.default_url.clone(),
         config.evidence.timeout_seconds,
@@ -41,73 +125,64 @@ pub fn build(config: &Config) -> Result<Router, GatewayError> {
         config.evidence.max_entries,
     ));
 
-    let mut iam = InMemoryIam::new();
-    let mut backends = InMemoryBackendResolver::new();
-    let mut rules = Vec::new();
-
-    if let Some(fixtures) = &config.dev_fixtures {
-        tracing::warn!(
-            "dev_fixtures is set: identities and buckets come from the config file, not from the \
-             control plane. This must not be enabled in a deployment."
-        );
-        for sa in &fixtures.service_accounts {
-            iam = iam.with_service_account(ServiceAccount {
-                id: sa.id.clone(),
-                workspace_id: sa.workspace_id.clone(),
-                salt: sa.salt.clone(),
-                enabled: sa.enabled,
-            });
-        }
-        for bucket in &fixtures.buckets {
-            iam = iam.with_bucket(&bucket.name, &bucket.id);
-            backends = backends.with_backend(
-                &bucket.id,
-                ResolvedBackend {
-                    mode: BucketMode::Internal,
-                    endpoint: bucket.endpoint.clone(),
-                    bucket: bucket
-                        .backend_bucket
-                        .clone()
-                        .unwrap_or_else(|| bucket.id.clone()),
-                    access_key: bucket.access_key.clone(),
-                    secret_key: bucket.secret_key.clone(),
-                    region: bucket.region.clone(),
-                },
-            );
-        }
-        rules = fixtures.policies.clone();
-    }
-
-    let iam = Arc::new(iam);
-    let state = AppState {
+    let state = AppState::new(AppStateParts {
         authenticator: Arc::new(SigV4Authenticator::new(
-            iam.clone(),
-            iam,
+            control_plane.clone(),
             Some(evidence_cache),
+            config.server.s3_domains.clone(),
         )),
-        policy: Arc::new(PolicyEngine::new()?),
-        policy_store: Arc::new(InMemoryPolicyStore::new(rules)),
-        proxy: Arc::new(S3ResignProxy::new(Arc::new(backends))),
-    };
+        buckets: control_plane.clone(),
+        policy_store: control_plane.clone(),
+        backends: Arc::new(InternalBackendResolver::new(config.engine.clone())),
+        provisioner: Arc::new(BucketProvisioner::new(
+            std::time::Duration::from_secs(config.engine_settings.provision_ttl_seconds),
+            config.engine_settings.provision_max_entries,
+        )),
+        readiness: control_plane,
+    })?;
 
-    Ok(Router::new()
+    Ok(router(state))
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
         .route("/healthz", get(healthz))
-        .route("/readyz", get(healthz))
+        .route("/readyz", get(readyz))
         .fallback(any(s3))
-        .with_state(state))
+        .with_state(state)
 }
 
 async fn healthz() -> &'static str {
     "ok"
 }
 
+async fn readyz(State(state): State<AppState>) -> Response {
+    match state.readiness.ready().await {
+        Ok(()) => "ok".into_response(),
+        Err(err) => {
+            tracing::warn!(error = %err, "readiness probe failed");
+            (axum::http::StatusCode::SERVICE_UNAVAILABLE, "not ready").into_response()
+        }
+    }
+}
+
 /// The S3 data path.
 async fn s3(State(state): State<AppState>, request: Request) -> Response {
+    let resource = request.uri().path().to_string();
+    let request_id = next_request_id();
+
     match handle_s3(state, request).await {
-        Ok(response) => response,
+        Ok(mut response) => {
+            if let Ok(value) = axum::http::HeaderValue::from_str(&request_id) {
+                response.headers_mut().insert("x-amz-request-id", value);
+            }
+            response
+        }
         Err(err) => {
-            tracing::info!(error = %err, "request rejected");
-            err.into_response()
+            // Full detail to the log, the S3 code to the client. The two differ on
+            // purpose: `AccessDenied` must not explain which check rejected the caller.
+            tracing::info!(error = %err, %resource, %request_id, "request rejected");
+            err.into_s3_response(&resource, &request_id)
         }
     }
 }
@@ -115,114 +190,601 @@ async fn s3(State(state): State<AppState>, request: Request) -> Response {
 async fn handle_s3(state: AppState, request: Request) -> Result<Response, GatewayError> {
     let (parts, body) = request.into_parts();
 
-    let normalized = state.authenticator.authenticate(&parts).await?;
+    // 1. Who is this, and did they really sign this request?
+    let authed = state.authenticator.authenticate(&parts).await?;
+    let sa = authed.service_account.clone();
 
-    let decision = state
-        .policy
-        .enforce(&normalized, state.policy_store.as_ref())
+    let bucket_name = authed.request.bucket().to_string();
+    let key = authed.request.key().to_string();
+    let query = parts.uri.query().unwrap_or("").to_string();
+
+    // 2. What are they asking for? Anything outside the v1 subset stops here.
+    let operation = classify(&parts.method, &bucket_name, &key, &query, &parts.headers)?;
+
+    // 3. ListBuckets is answered from the control plane, not from the engine: the engine
+    //    holds every tenant's buckets under opaque ids.
+    if operation == Operation::ListBuckets {
+        return list_buckets(&state, &authed).await;
+    }
+
+    if RESERVED_BUCKET_NAMES.contains(&bucket_name.as_str()) {
+        return Err(GatewayError::NoSuchBucket(bucket_name));
+    }
+
+    // 4. The workspace comes from the authenticated account, never from the request, so
+    //    a credential cannot address another tenant's bucket of the same name.
+    let bucket = state
+        .buckets
+        .resolve_bucket(&sa.workspace_id, &bucket_name)
         .await?;
-    if decision == Decision::Deny {
-        return Err(GatewayError::Forbidden(format!(
+
+    // 5. One decision: does this account hold a rule covering this object and action,
+    //    and does this caller satisfy whatever that rule requires of it?
+    let rules = state.policy_store.rules_for_subject(&sa.id).await?;
+    let normalized = normalized_request(&authed, &bucket, &key, operation);
+    if state
+        .policy
+        .enforce_rules(&normalized, S3_POLICY_PACKAGE, &rules)?
+        == Decision::Deny
+    {
+        return Err(GatewayError::Auth(format!(
             "{} on {} is not allowed for {}",
-            normalized.action, normalized.object, normalized.subject
+            normalized.action, normalized.object, sa.id
         )));
     }
 
-    state.proxy.proxy(parts, Body::new(body), &normalized).await
+    // 6. Route, provision if need be, and stream.
+    let backend = state.backends.resolve_backend(&bucket).await?;
+    if bucket.mode == BucketMode::Internal {
+        state.provisioner.ensure(&backend).await?;
+    }
+
+    tracing::info!(
+        subject = %sa.id,
+        workspace = %sa.workspace_id,
+        bucket = %bucket.id,
+        operation = operation.name(),
+        "forwarding"
+    );
+
+    proxy_to_backend(parts, Body::new(body), &backend, &key).await
+}
+
+fn normalized_request(
+    authed: &AuthenticatedRequest,
+    bucket: &Bucket,
+    key: &str,
+    operation: Operation,
+) -> NormalizedRequest {
+    NormalizedRequest {
+        subject: authed.service_account.id.clone(),
+        // The bucket *id*, so renaming a bucket never re-points a policy.
+        object: format!("/s3/{}/{}", bucket.id, key),
+        action: operation.action(),
+        evidence: authed.evidence.clone(),
+        metadata: std::collections::HashMap::from([
+            ("bucket_name".into(), bucket.name.clone()),
+            ("bucket_id".into(), bucket.id.clone()),
+            ("operation".into(), operation.name().to_string()),
+        ]),
+    }
+}
+
+/// `ListBuckets`: the workspace's buckets, narrowed to the ones this credential may
+/// actually list.
+///
+/// Answered here rather than proxied. The engine holds every tenant's buckets under
+/// opaque ids, and the same rules that decide a `ListObjectsV2` decide whether a bucket
+/// belongs in the listing — so the listing never advertises a bucket the very next
+/// request would be refused for.
+async fn list_buckets(
+    state: &AppState,
+    authed: &AuthenticatedRequest,
+) -> Result<Response, GatewayError> {
+    let sa: &Arc<ServiceAccount> = &authed.service_account;
+    let buckets = state.buckets.list_buckets(&sa.workspace_id).await?;
+    let rules = state.policy_store.rules_for_subject(&sa.id).await?;
+
+    let mut entries = Vec::with_capacity(buckets.len());
+    for bucket in buckets {
+        let normalized = normalized_request(authed, &bucket, "", Operation::ListObjects);
+        if state
+            .policy
+            .enforce_rules(&normalized, S3_POLICY_PACKAGE, &rules)?
+            == Decision::Allow
+        {
+            entries.push(BucketEntry {
+                name: bucket.name.clone(),
+                creation_date: bucket.created_at.clone(),
+            });
+        }
+    }
+
+    tracing::info!(subject = %sa.id, buckets = entries.len(), "ListBuckets");
+
+    let body = list_all_my_buckets(&sa.workspace_id, &entries);
+    let mut response = body.into_response();
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/xml"),
+    );
+    Ok(response)
+}
+
+/// A request id unique to this process, for correlating a client's error with a log line.
+fn next_request_id() -> String {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let seed = *SEED.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or_default()
+    });
+    format!(
+        "{:016X}",
+        seed.wrapping_add(COUNTER.fetch_add(1, Ordering::Relaxed))
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use axum::body::Body;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
     use axum::http::StatusCode;
+    use gateway_auth::access_key::AccessKeyPayload;
+    use gateway_auth::iam::InMemoryIam;
+    use gateway_auth::sigv4::signature::{derive_secret_key, sign_s3_request, SigningParams};
+    use gateway_core::BucketMode;
+    use gateway_policy::{InMemoryPolicyStore, PolicyRule};
+    use gateway_proxy::InternalEngine;
+    use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
 
     use super::*;
 
-    fn router(yaml: &str) -> Router {
-        build(&Config::from_yaml(yaml).unwrap()).unwrap()
+    const SALT: &str = "per-service-account-salt";
+    const HOST: &str = "s3.confidential.local";
+
+    /// A stand-in storage engine that records what reached it and always answers 200.
+    struct FakeEngine {
+        endpoint: String,
+        seen: Arc<Mutex<Vec<String>>>,
+        calls: Arc<AtomicUsize>,
     }
 
-    const FIXTURES: &str = r#"
-dev_fixtures:
-  service_accounts:
-    - id: sa-1
-      workspace_id: ws-1
-      salt: s3cr3t
-  buckets:
-    - name: photos
-      id: bkt-1
-      endpoint: http://127.0.0.1:1
-      access_key: k
-      secret_key: v
-  policies:
-    - subject: sa-1
-      object: /s3/bkt-1/*
-      action: read
-      effect: allow
-"#;
+    async fn fake_engine() -> FakeEngine {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (s, c) = (seen.clone(), calls.clone());
 
-    async fn status(router: Router, request: Request<Body>) -> StatusCode {
-        router.oneshot(request).await.unwrap().status()
+        let app = Router::new().fallback(any(move |req: Request| {
+            let s = s.clone();
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                let query = req
+                    .uri()
+                    .query()
+                    .map(|q| format!("?{q}"))
+                    .unwrap_or_default();
+                s.lock()
+                    .unwrap()
+                    .push(format!("{} {}{}", req.method(), req.uri().path(), query));
+                "engine-ok"
+            }
+        }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        FakeEngine {
+            endpoint: format!("http://{}", addr),
+            seen,
+            calls,
+        }
+    }
+
+    struct AlwaysReady;
+
+    #[async_trait]
+    impl Readiness for AlwaysReady {
+        async fn ready(&self) -> Result<(), GatewayError> {
+            Ok(())
+        }
+    }
+
+    fn bucket(workspace: &str, name: &str, id: &str) -> Bucket {
+        Bucket {
+            id: id.into(),
+            name: name.into(),
+            workspace_id: workspace.into(),
+            mode: BucketMode::Internal,
+            back_storage_id: None,
+            backend_bucket: None,
+            created_at: "2026-09-11T12:00:00.000Z".into(),
+        }
+    }
+
+    fn iam() -> InMemoryIam {
+        InMemoryIam::new()
+            .with_service_account(gateway_auth::ServiceAccount {
+                id: "sa-1".into(),
+                workspace_id: "ws-1".into(),
+                salt: SALT.into(),
+                enabled: true,
+            })
+            .with_bucket(bucket("ws-1", "photos", "bkt-1"))
+            .with_bucket(bucket("ws-1", "locked", "bkt-2"))
+            .with_bucket(bucket("ws-2", "theirs", "bkt-3"))
+    }
+
+    /// What the control plane materializes for a service account granted read, write and
+    /// list — but *not* delete — on `photos`, and nothing on `locked`. The grant on
+    /// `theirs` is deliberately present and deliberately useless: it belongs to another
+    /// workspace.
+    fn default_rules() -> Vec<PolicyRule> {
+        ["read", "write", "list"]
+            .iter()
+            .map(|action| PolicyRule::allow("sa-1", "/s3/bkt-1/**", action))
+            .chain(
+                ["read", "write", "delete", "list"]
+                    .iter()
+                    .map(|action| PolicyRule::allow("sa-1", "/s3/bkt-3/**", action)),
+            )
+            .collect()
+    }
+
+    fn state_with(engine: &FakeEngine, rules: Vec<PolicyRule>) -> AppState {
+        let iam = Arc::new(iam());
+        AppState::new(AppStateParts {
+            authenticator: Arc::new(SigV4Authenticator::new(iam.clone(), None, vec![])),
+            buckets: iam,
+            policy_store: Arc::new(InMemoryPolicyStore::new(rules)),
+            backends: Arc::new(InternalBackendResolver::new(InternalEngine {
+                endpoint: engine.endpoint.clone(),
+                access_key: "GK1".into(),
+                secret_key: "SK1".into(),
+                region: "garage".into(),
+            })),
+            provisioner: Arc::new(BucketProvisioner::new(Duration::from_secs(60), 100)),
+            readiness: Arc::new(AlwaysReady),
+        })
+        .unwrap()
+    }
+
+    fn granted(engine: &FakeEngine) -> AppState {
+        state_with(engine, default_rules())
+    }
+
+    /// Build a request signed the way an SDK signs one.
+    fn signed(method: &str, path: &str, query: &str, sa_id: &str) -> Request {
+        let access_key = AccessKeyPayload::plain(sa_id).encode();
+        let secret = derive_secret_key(&access_key, SALT);
+        let signed = sign_s3_request(&SigningParams {
+            method,
+            path,
+            query,
+            host: HOST,
+            access_key: &access_key,
+            secret_key: &secret,
+            region: "us-east-1",
+            payload_hash: "UNSIGNED-PAYLOAD",
+            extra_headers: &[],
+        });
+
+        let uri = if query.is_empty() {
+            path.to_string()
+        } else {
+            format!("{}?{}", path, query)
+        };
+
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", HOST)
+            .header("x-amz-date", &signed.x_amz_date)
+            .header("x-amz-content-sha256", &signed.x_amz_content_sha256)
+            .header("authorization", &signed.authorization)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    async fn send(state: AppState, request: Request) -> (StatusCode, String) {
+        let response = router(state).oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    fn error_code(body: &str) -> String {
+        body.split("<Code>")
+            .nth(1)
+            .and_then(|rest| rest.split("</Code>").next())
+            .unwrap_or("")
+            .to_string()
     }
 
     #[tokio::test]
     async fn health_probes_answer_without_credentials() {
-        let router = router("{}");
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .uri("/healthz")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+        let engine = fake_engine().await;
+        for path in ["/healthz", "/readyz"] {
+            let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+            let (status, body) = send(granted(&engine), request).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(body, "ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsigned_request_gets_an_s3_error_document_not_plain_text() {
+        let engine = fake_engine().await;
+        let request = Request::builder()
+            .uri("/photos/a.jpg")
+            .header("host", HOST)
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = send(granted(&engine), request).await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&body), "AccessDenied");
+        assert!(body.contains("<Resource>/photos/a.jpg</Resource>"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_service_account_is_403_rather_than_404() {
+        // A 404 here would let anyone enumerate service-account ids.
+        let engine = fake_engine().await;
+        let (status, body) = send(
+            granted(&engine),
+            signed("GET", "/photos/a.jpg", "", "sa-nope"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&body), "InvalidAccessKeyId");
+        assert!(!body.contains("sa-nope"));
+    }
+
+    #[tokio::test]
+    async fn a_granted_read_reaches_the_engine_under_the_bucket_id() {
+        let engine = fake_engine().await;
+        let (status, body) = send(
+            granted(&engine),
+            signed("GET", "/photos/2026/a.jpg", "", "sa-1"),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "engine-ok");
+        // The engine is asked for the internal id, never the client-facing name, and the
+        // bucket was created on the way.
+        assert_eq!(
+            engine.seen.lock().unwrap().as_slice(),
+            ["PUT /bkt-1", "GET /bkt-1/2026/a.jpg"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_nested_key_is_covered_by_the_bucket_grant() {
+        // The grant glob is `/s3/<id>/**`. With a single star this would be a 403 while
+        // `/photos/a.jpg` worked — the most confusing possible failure.
+        let engine = fake_engine().await;
+        for path in ["/photos/a.jpg", "/photos/2026/03/a.jpg", "/photos/a/b/c/d"] {
+            let (status, _) = send(granted(&engine), signed("GET", path, "", "sa-1")).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_internal_bucket_is_provisioned_once_across_requests() {
+        let engine = fake_engine().await;
+        let state = granted(&engine);
+        for _ in 0..3 {
+            let (status, _) = send(state.clone(), signed("GET", "/photos/a.jpg", "", "sa-1")).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let seen = engine.seen.lock().unwrap();
+        assert_eq!(seen.iter().filter(|r| *r == "PUT /bkt-1").count(), 1);
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn a_missing_grant_is_refused_before_the_engine_is_touched() {
+        let engine = fake_engine().await;
+        let (status, body) =
+            send(granted(&engine), signed("GET", "/locked/a.jpg", "", "sa-1")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&body), "AccessDenied");
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_account_with_no_rules_at_all_can_do_nothing() {
+        let engine = fake_engine().await;
+        let (status, _) = send(
+            state_with(&engine, vec![]),
+            signed("GET", "/photos/a.jpg", "", "sa-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_needs_the_delete_grant_that_a_writer_does_not_have() {
+        // sa-1 may write to `photos` but not delete. POST /photos?delete would erase
+        // objects, so classifying it as a write would be a hole.
+        let engine = fake_engine().await;
+        let (status, _) = send(
+            granted(&engine),
+            signed("POST", "/photos", "delete=", "sa-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+
+        // …while the write it does have still works.
+        let engine = fake_engine().await;
+        let (status, _) = send(granted(&engine), signed("PUT", "/photos/a.jpg", "", "sa-1")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_single_object_needs_the_same_grant_bulk_delete_does() {
+        let engine = fake_engine().await;
+        let (status, _) = send(
+            granted(&engine),
+            signed("DELETE", "/photos/a.jpg", "", "sa-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_bucket_in_another_workspace_does_not_exist_for_this_credential() {
+        // sa-1 even holds rules for bkt-3, but `theirs` belongs to ws-2 and the workspace
+        // comes from the authenticated account.
+        let engine = fake_engine().await;
+        let (status, body) =
+            send(granted(&engine), signed("GET", "/theirs/a.jpg", "", "sa-1")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error_code(&body), "NoSuchBucket");
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_operation_outside_the_v1_subset_never_reaches_the_engine() {
+        let engine = fake_engine().await;
+        let (status, body) = send(
+            granted(&engine),
+            signed("PUT", "/photos", "versioning=", "sa-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(error_code(&body), "NotImplemented");
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn the_multipart_sequence_is_forwarded_with_its_subresources_intact() {
+        let engine = fake_engine().await;
+        let state = granted(&engine);
+        for (method, path, query) in [
+            ("POST", "/photos/big.bin", "uploads="),
+            ("PUT", "/photos/big.bin", "partNumber=1&uploadId=u1"),
+            ("POST", "/photos/big.bin", "uploadId=u1"),
+        ] {
+            let (status, _) = send(state.clone(), signed(method, path, query, "sa-1")).await;
+            assert_eq!(status, StatusCode::OK, "{method} {path}?{query}");
+        }
+
+        let seen = engine.seen.lock().unwrap();
+        assert!(
+            seen.contains(&"POST /bkt-1/big.bin?uploads=".to_string()),
+            "{seen:?}"
+        );
+        assert!(
+            seen.contains(&"PUT /bkt-1/big.bin?partNumber=1&uploadId=u1".to_string()),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_buckets_shows_only_the_buckets_this_account_may_list() {
+        let engine = fake_engine().await;
+        let (status, body) = send(granted(&engine), signed("GET", "/", "", "sa-1")).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<Name>photos</Name>"), "{body}");
+        // No rules for `locked`; `theirs` is another workspace's.
+        assert!(!body.contains("<Name>locked</Name>"), "{body}");
+        assert!(!body.contains("<Name>theirs</Name>"), "{body}");
+        assert!(body.contains("<CreationDate>2026-09-11T12:00:00.000Z</CreationDate>"));
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn list_buckets_omits_a_bucket_the_account_can_read_but_not_list() {
+        // Otherwise the listing advertises a bucket whose ListObjectsV2 is a 403.
+        let engine = fake_engine().await;
+        let rules = vec![PolicyRule::allow("sa-1", "/s3/bkt-1/**", "read")];
+        let (status, body) = send(state_with(&engine, rules), signed("GET", "/", "", "sa-1")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<Buckets></Buckets>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_reserved_name_cannot_shadow_a_health_probe() {
+        let engine = fake_engine().await;
+        let (status, body) =
+            send(granted(&engine), signed("GET", "/readyz/a.jpg", "", "sa-1")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error_code(&body), "NoSuchBucket");
+    }
+
+    /// A grant carrying `conditions` is a confined grant: the same rule, now requiring
+    /// the caller to have brought matching evidence (ADR-001 §8).
+    fn confined_rules(digest: &str) -> Vec<PolicyRule> {
+        ["read", "list"]
+            .iter()
+            .map(|action| {
+                PolicyRule::allow("sa-1", "/s3/bkt-1/**", action).with_conditions(
+                    serde_json::json!({ "evidenceDigest": { "one_of": [digest] } }),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_confined_grant_refuses_a_caller_that_brought_no_evidence() {
+        let engine = fake_engine().await;
+        let (status, _) = send(
+            state_with(&engine, confined_rules("sha256:abc")),
+            signed("GET", "/photos/a.jpg", "", "sa-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn list_buckets_hides_a_bucket_whose_grant_this_caller_cannot_satisfy() {
+        let engine = fake_engine().await;
+        let (status, body) = send(
+            state_with(&engine, confined_rules("sha256:abc")),
+            signed("GET", "/", "", "sa-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<Buckets></Buckets>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_bucket_level_list_matches_a_bucket_wide_grant() {
+        // `/s3/bkt-1/**` has to cover the empty key ListObjectsV2 produces, or an account
+        // could read objects but never enumerate them.
+        let engine = fake_engine().await;
+        let (status, _) = send(
+            granted(&engine),
+            signed("GET", "/photos", "list-type=2", "sa-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn every_response_carries_a_request_id_for_correlation() {
+        let engine = fake_engine().await;
+        let response = router(granted(&engine))
+            .oneshot(signed("GET", "/photos/a.jpg", "", "sa-1"))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn an_unsigned_s3_request_is_unauthorized() {
-        let request = Request::builder()
-            .uri("/photos/a.jpg")
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            status(router(FIXTURES), request).await,
-            StatusCode::UNAUTHORIZED
-        );
-    }
-
-    #[tokio::test]
-    async fn a_signed_request_for_an_unknown_service_account_is_not_found() {
-        // base64 of ["sa-unknown"] — a well-formed envelope naming an identity we do not have.
-        let request = Request::builder()
-            .uri("/photos/a.jpg")
-            .header(
-                "authorization",
-                "AWS4-HMAC-SHA256 Credential=WyJzYS11bmtub3duIl0=/20260228/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=deadbeef",
-            )
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            status(router(FIXTURES), request).await,
-            StatusCode::NOT_FOUND
-        );
-    }
-
-    #[tokio::test]
-    async fn a_garbled_access_key_is_unauthorized() {
-        let request = Request::builder()
-            .uri("/photos/a.jpg")
-            .header(
-                "authorization",
-                "AWS4-HMAC-SHA256 Credential=not-base64/20260228/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=deadbeef",
-            )
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            status(router(FIXTURES), request).await,
-            StatusCode::UNAUTHORIZED
-        );
+        assert!(response.headers().contains_key("x-amz-request-id"));
     }
 }

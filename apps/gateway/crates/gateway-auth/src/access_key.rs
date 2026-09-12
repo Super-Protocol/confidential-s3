@@ -196,6 +196,30 @@ mod cross_language_vectors {
     }
 
     #[test]
+    fn the_secret_derivation_agrees_with_the_typescript_implementation() {
+        // The credential is unforgeable only if both sides derive the same secret from
+        // the same (salt, access_key); a drift here silently locks every client out.
+        let vectors = vectors();
+        let cases = vectors["secretKeyDerivation"]
+            .as_array()
+            .expect("secretKeyDerivation");
+        assert!(!cases.is_empty());
+
+        for case in cases {
+            let name = case["name"].as_str().unwrap_or("<unnamed>");
+            let derived = crate::sigv4::signature::derive_secret_key(
+                case["accessKey"].as_str().expect("accessKey"),
+                case["salt"].as_str().expect("salt"),
+            );
+            assert_eq!(
+                derived,
+                case["secretKey"].as_str().expect("secretKey"),
+                "derivation mismatch for vector '{name}'"
+            );
+        }
+    }
+
+    #[test]
     fn invalid_vectors_are_rejected() {
         let vectors = vectors();
         for case in vectors["invalid"].as_array().expect("invalid") {

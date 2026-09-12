@@ -13,5 +13,5 @@ pub mod iam;
 pub mod sigv4;
 
 pub use access_key::AccessKeyPayload;
-pub use iam::{BucketResolver, ServiceAccount, ServiceAccountStore};
-pub use sigv4::SigV4Authenticator;
+pub use iam::{BucketStore, InMemoryIam, ServiceAccount, ServiceAccountStore};
+pub use sigv4::{AuthenticatedRequest, SigV4Authenticator};
