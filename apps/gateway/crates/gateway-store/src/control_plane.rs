@@ -7,9 +7,12 @@
 //! same interface standing alone, for tests.
 //!
 //! `gateway_buckets` also carries the registered back storage an external bucket routes
-//! to, credentials still sealed under the app master key. They are opened here and
-//! nowhere else, into a cache separate from the bucket cache — so the bucket records the
-//! rest of the gateway passes around carry no credential at all.
+//! to, credentials still sealed under the app master key, and the wrapped KEK of an
+//! encrypted one. Both are opened here and nowhere else, each into its own cache — so the
+//! bucket records the rest of the gateway passes around carry no key material at all.
+//!
+//! The object index an encrypted bucket is served from lives in [`crate::objects`]. It is
+//! the one relation the data plane writes, and the one it does not cache.
 //!
 //! Every lookup goes through a moka cache whose entries — including "no such thing" —
 //! expire after `ttl`. Caching negatives matters as much as caching hits: without it a
@@ -28,12 +31,13 @@ use sqlx::{PgPool, Row};
 use gateway_auth::iam::{BucketStore, ServiceAccount, ServiceAccountStore};
 use gateway_core::sealed::{open, MasterKey, SealPurpose};
 use gateway_core::{Bucket, BucketMode, GatewayError};
+use gateway_crypto::BucketKek;
 use gateway_policy::{PolicyRule, PolicyStore};
 use gateway_proxy::{BackStorage, BackStorageStore};
 
 /// Postgres rows render their timestamps to exactly the form `ListBuckets` needs, so the
 /// gateway never has to carry a date library.
-const ISO8601: &str = r#"YYYY-MM-DD"T"HH24:MI:SS.MS"Z""#;
+pub(crate) const ISO8601: &str = r#"YYYY-MM-DD"T"HH24:MI:SS.MS"Z""#;
 
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
@@ -49,14 +53,17 @@ pub struct StoreConfig {
 
 /// The gateway's read-only view of the control plane.
 pub struct PostgresControlPlane {
-    pool: PgPool,
-    master_key: MasterKey,
+    pub(crate) pool: PgPool,
+    pub(crate) master_key: MasterKey,
     service_accounts: Cache<String, Option<Arc<ServiceAccount>>>,
     buckets_by_name: Cache<(String, String), Option<Arc<Bucket>>>,
     buckets_by_workspace: Cache<String, Arc<Vec<Arc<Bucket>>>>,
     /// Keyed by bucket id, kept apart from the bucket caches: a credential belongs only
     /// in the one place that needs it, which is the proxy resolving a route.
     back_storages: Cache<String, Arc<BackStorage>>,
+    /// Keyed by bucket id, kept apart for the same reason: only the code sealing or
+    /// opening an object's bytes ever holds a key.
+    pub(crate) bucket_keks: Cache<String, Arc<BucketKek>>,
     policies: Cache<String, Arc<Vec<PolicyRule>>>,
 }
 
@@ -110,6 +117,7 @@ impl PostgresControlPlane {
             buckets_by_name: cache!(),
             buckets_by_workspace: cache!(),
             back_storages: cache!(),
+            bucket_keks: cache!(),
             policies: cache!(),
         }
     }
@@ -364,20 +372,21 @@ fn bucket_from_row(row: PgRow) -> Result<Arc<Bucket>, GatewayError> {
 }
 
 /// Database failures are transport failures: a 503 the client may retry, never a denial.
-fn store_error(err: sqlx::Error) -> GatewayError {
+pub(crate) fn store_error(err: sqlx::Error) -> GatewayError {
     tracing::error!(error = %err, "control-plane query failed");
     GatewayError::Store(err.to_string())
 }
 
 /// moka hands a failed initializer back as an `Arc`, shared by every caller that waited
 /// on it. Rebuild the variant so callers can still match on it.
-fn unwrap_cached(err: Arc<GatewayError>) -> GatewayError {
+pub(crate) fn unwrap_cached(err: Arc<GatewayError>) -> GatewayError {
     match err.as_ref() {
         GatewayError::Store(detail) => GatewayError::Store(detail.clone()),
         GatewayError::Policy(detail) => GatewayError::Policy(detail.clone()),
         GatewayError::Backend(detail) => GatewayError::Backend(detail.clone()),
         GatewayError::Config(detail) => GatewayError::Config(detail.clone()),
         GatewayError::NoSuchBucket(name) => GatewayError::NoSuchBucket(name.clone()),
+        GatewayError::NoSuchUpload(id) => GatewayError::NoSuchUpload(id.clone()),
         other => GatewayError::Store(other.to_string()),
     }
 }

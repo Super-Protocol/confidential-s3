@@ -4,6 +4,7 @@ members = [
     "crates/gateway",
     "crates/gateway-auth",
     "crates/gateway-core",
+    "crates/gateway-crypto",
     "crates/gateway-policy",
     "crates/gateway-proxy",
     "crates/gateway-store",
@@ -18,6 +19,7 @@ publish = false
 [workspace.dependencies]
 gateway-auth = { path = "crates/gateway-auth" }
 gateway-core = { path = "crates/gateway-core" }
+gateway-crypto = { path = "crates/gateway-crypto" }
 gateway-policy = { path = "crates/gateway-policy" }
 gateway-proxy = { path = "crates/gateway-proxy" }
 gateway-store = { path = "crates/gateway-store" }
@@ -37,7 +39,9 @@ hyper = { version = "1", features = ["full"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["webpki-roots", "http1", "http2", "ring"] }
 hyper-util = { version = "0.1", features = ["tokio", "client", "client-legacy", "http1", "http2"] }
 moka = { version = "0.12", features = ["future"] }
+md-5 = "0.10"
 parking_lot = "0.12"
+quick-xml = "0.37"
 regorus = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

@@ -1,0 +1,268 @@
+//! A stand-in S3 backend that actually stores what it is given.
+//!
+//! Under `tests/support/` rather than beside `encrypted.rs`: a file directly in `tests/`
+//! is its own test binary, and this one has no tests in it.
+//!
+//! The re-sign tests only ever needed a backend that *recorded* requests, because in
+//! those modes the bytes are the backend's problem. Encrypted mode has to read back what
+//! it wrote — through the chunk layout, the range arithmetic and the multipart
+//! assembly — so the tests need a backend that keeps bytes and honours `Range`.
+//!
+//! Small on purpose: it implements exactly the operations
+//! `gateway_proxy::encrypted` performs, and nothing else.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Bytes;
+use axum::extract::Request;
+use axum::routing::any;
+use axum::Router;
+use http_body_util::BodyExt as _;
+
+#[derive(Default)]
+struct Contents {
+    objects: BTreeMap<String, Vec<u8>>,
+    /// `upload id` → part number → bytes.
+    uploads: BTreeMap<String, BTreeMap<u32, Vec<u8>>>,
+    next_upload: u64,
+}
+
+/// A backend that stores objects, with a record of every request that reached it.
+pub struct FakeObjectStore {
+    pub endpoint: String,
+    contents: Arc<Mutex<Contents>>,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeObjectStore {
+    /// Every `METHOD /path?query` this backend was asked for, in order.
+    pub fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    /// The keys the backend holds — what its owner would see listing the bucket.
+    pub fn keys(&self) -> Vec<String> {
+        self.contents
+            .lock()
+            .unwrap()
+            .objects
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Every byte the backend holds, concatenated — for asserting that a plaintext
+    /// never reached it.
+    pub fn all_bytes(&self) -> Vec<u8> {
+        self.contents
+            .lock()
+            .unwrap()
+            .objects
+            .values()
+            .flat_map(|bytes| bytes.iter().copied())
+            .collect()
+    }
+
+    pub fn uploads_in_flight(&self) -> usize {
+        self.contents.lock().unwrap().uploads.len()
+    }
+}
+
+pub async fn fake_object_store() -> FakeObjectStore {
+    let contents = Arc::new(Mutex::new(Contents::default()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (c, s) = (contents.clone(), seen.clone());
+
+    let app = Router::new().fallback(any(move |request: Request| {
+        let contents = c.clone();
+        let seen = s.clone();
+        async move { handle(contents, seen, request).await }
+    }));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    FakeObjectStore {
+        endpoint: format!("http://{}", addr),
+        contents,
+        seen,
+    }
+}
+
+async fn handle(
+    contents: Arc<Mutex<Contents>>,
+    seen: Arc<Mutex<Vec<String>>>,
+    request: Request,
+) -> axum::response::Response {
+    let method = request.method().clone();
+    let query: BTreeMap<String, String> = request
+        .uri()
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (name.to_string(), value.to_string())
+        })
+        .collect();
+    // Path style: `/bucket/key…`.
+    let key = request
+        .uri()
+        .path()
+        .trim_start_matches('/')
+        .split_once('/')
+        .map(|(_, key)| key.to_string())
+        .unwrap_or_default();
+    let range = request
+        .headers()
+        .get("range")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+
+    seen.lock().unwrap().push(format!(
+        "{} /{}{}",
+        method,
+        key,
+        request
+            .uri()
+            .query()
+            .map(|q| format!("?{q}"))
+            .unwrap_or_default()
+    ));
+
+    let body = request
+        .into_body()
+        .collect()
+        .await
+        .map(|collected| collected.to_bytes())
+        .unwrap_or_default();
+
+    match (&method, query.get("uploads"), query.get("uploadId")) {
+        (&axum::http::Method::POST, Some(_), _) => start_upload(&contents, &key),
+        (&axum::http::Method::PUT, _, Some(upload)) => {
+            let part: u32 = query.get("partNumber").unwrap().parse().unwrap();
+            contents
+                .lock()
+                .unwrap()
+                .uploads
+                .get_mut(upload)
+                .unwrap()
+                .insert(part, body.to_vec());
+            reply(200, etag(&body), Vec::new())
+        }
+        (&axum::http::Method::POST, _, Some(upload)) => {
+            finish_upload(&contents, &key, upload, &body)
+        }
+        (&axum::http::Method::DELETE, _, Some(upload)) => {
+            contents.lock().unwrap().uploads.remove(upload);
+            reply(204, None, Vec::new())
+        }
+        (&axum::http::Method::PUT, _, None) => {
+            contents.lock().unwrap().objects.insert(key, body.to_vec());
+            reply(200, etag(&body), Vec::new())
+        }
+        (&axum::http::Method::GET, _, None) => read(&contents, &key, range.as_deref()),
+        (&axum::http::Method::DELETE, _, None) => {
+            contents.lock().unwrap().objects.remove(&key);
+            reply(204, None, Vec::new())
+        }
+        _ => reply(405, None, Vec::new()),
+    }
+}
+
+fn start_upload(contents: &Arc<Mutex<Contents>>, _key: &str) -> axum::response::Response {
+    let mut contents = contents.lock().unwrap();
+    contents.next_upload += 1;
+    let id = format!("upload-{}", contents.next_upload);
+    contents.uploads.insert(id.clone(), BTreeMap::new());
+
+    reply(
+        200,
+        None,
+        format!("<InitiateMultipartUploadResult><UploadId>{id}</UploadId></InitiateMultipartUploadResult>")
+            .into_bytes(),
+    )
+}
+
+fn finish_upload(
+    contents: &Arc<Mutex<Contents>>,
+    key: &str,
+    upload: &str,
+    body: &Bytes,
+) -> axum::response::Response {
+    // Only the parts the completion names, in the order it names them — which is what
+    // S3 does, and what makes "complete with a subset of parts" behave.
+    let requested: Vec<u32> = String::from_utf8_lossy(body)
+        .split("<PartNumber>")
+        .skip(1)
+        .filter_map(|rest| rest.split('<').next()?.trim().parse().ok())
+        .collect();
+
+    let mut contents = contents.lock().unwrap();
+    let Some(parts) = contents.uploads.remove(upload) else {
+        return reply(
+            404,
+            None,
+            b"<Error><Code>NoSuchUpload</Code></Error>".to_vec(),
+        );
+    };
+
+    let mut assembled = Vec::new();
+    for number in requested {
+        assembled.extend_from_slice(parts.get(&number).map(Vec::as_slice).unwrap_or_default());
+    }
+    contents.objects.insert(key.to_string(), assembled);
+
+    reply(
+        200,
+        None,
+        b"<CompleteMultipartUploadResult></CompleteMultipartUploadResult>".to_vec(),
+    )
+}
+
+fn read(
+    contents: &Arc<Mutex<Contents>>,
+    key: &str,
+    range: Option<&str>,
+) -> axum::response::Response {
+    let contents = contents.lock().unwrap();
+    let Some(stored) = contents.objects.get(key) else {
+        return reply(404, None, b"<Error><Code>NoSuchKey</Code></Error>".to_vec());
+    };
+
+    match range.and_then(|header| header.strip_prefix("bytes=")) {
+        None => reply(200, etag(stored), stored.clone()),
+        Some(spec) => {
+            let (first, last) = spec.split_once('-').unwrap();
+            let first: usize = first.parse().unwrap();
+            let last: usize = last.parse().unwrap_or(stored.len() - 1);
+            reply(
+                206,
+                None,
+                stored[first..=last.min(stored.len() - 1)].to_vec(),
+            )
+        }
+    }
+}
+
+fn etag(body: &[u8]) -> Option<String> {
+    Some(format!(
+        "\"{:x}\"",
+        md5::Md5::new_with_prefix(body).finalize()
+    ))
+}
+
+use md5::Digest as _;
+
+fn reply(status: u16, etag: Option<String>, body: Vec<u8>) -> axum::response::Response {
+    let mut builder = axum::response::Response::builder().status(status);
+    if let Some(etag) = etag {
+        builder = builder.header("etag", etag);
+    }
+    builder.body(axum::body::Body::from(body)).unwrap()
+}

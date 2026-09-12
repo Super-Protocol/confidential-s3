@@ -51,6 +51,15 @@ export class EncryptedObject {
   @Column({ name: 'chunk_size', type: 'integer' })
   chunkSize: number;
 
+  /**
+   * The chunk map: the object's parts in order, each with the nonce slot it was sealed
+   * in and its plaintext length — `[{ slot, len }, …]`. One entry for a `PutObject`, one
+   * per completed part for a multipart upload. Without it a range GET cannot tell which
+   * ciphertext bytes cover a plaintext offset.
+   */
+  @Column({ type: 'jsonb' })
+  parts: { slot: number; len: number }[];
+
   /** The object's DEK, wrapped by the bucket KEK. */
   @Column({ name: 'wrapped_dek', type: 'text' })
   wrappedDek: string;

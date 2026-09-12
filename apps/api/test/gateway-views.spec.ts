@@ -181,11 +181,22 @@ describe('the views the gateway reads', () => {
    * against a real control plane. That is exactly how `gateway_buckets` shipped without
    * `created_at` and `back_storage_id` — both of which the gateway's bucket query asks
    * for, and one of which `ListBuckets` cannot render a listing without.
+   *
+   * The three `encrypted_*` tables are in the list for the same reason and one more: they
+   * are the only relations the data plane *writes*, so a column it writes and this schema
+   * does not have is not a degraded listing but a failed upload.
    */
   it('exposes exactly the columns the gateway contract fixture declares', async () => {
     const fixture = readFileSync(GATEWAY_CONTRACT, 'utf8');
 
-    for (const relation of ['gateway_buckets', 'gateway_service_accounts', 'gateway_policy_rules']) {
+    for (const relation of [
+      'gateway_buckets',
+      'gateway_service_accounts',
+      'gateway_policy_rules',
+      'encrypted_objects',
+      'encrypted_uploads',
+      'encrypted_upload_parts',
+    ]) {
       const declared = columnsOf(fixture, relation);
       const actual: { column_name: string }[] = await harness.dataSource.query(
         'SELECT column_name FROM information_schema.columns WHERE table_name = $1',

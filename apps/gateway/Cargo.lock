@@ -672,11 +672,13 @@ dependencies = [
  "axum",
  "gateway-auth",
  "gateway-core",
+ "gateway-crypto",
  "gateway-policy",
  "gateway-proxy",
  "gateway-store",
  "http",
  "http-body-util",
+ "md-5",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -684,6 +686,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "urlencoding",
 ]
 
 [[package]]
@@ -718,6 +721,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "gateway-crypto"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "base64",
+ "bytes",
+ "futures-util",
+ "gateway-core",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "gateway-policy"
 version = "0.1.0"
 dependencies = [
@@ -738,19 +755,25 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64",
  "bytes",
+ "futures-util",
  "gateway-auth",
  "gateway-core",
+ "gateway-crypto",
  "http",
  "http-body",
  "http-body-util",
  "hyper-rustls",
  "hyper-util",
+ "md-5",
  "moka",
  "parking_lot",
+ "quick-xml",
  "serde",
  "tokio",
  "tracing",
+ "urlencoding",
 ]
 
 [[package]]
@@ -760,9 +783,11 @@ dependencies = [
  "async-trait",
  "gateway-auth",
  "gateway-core",
+ "gateway-crypto",
  "gateway-policy",
  "gateway-proxy",
  "moka",
+ "serde",
  "serde_json",
  "sqlx",
  "tokio",
@@ -1639,6 +1664,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.37.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "331e97a1af0bf59823e6eadffe373d7b27f485be8748f71471c662c1f269b7fb"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

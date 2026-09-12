@@ -6,8 +6,10 @@ document is that decision and the contract that follows from it.
 
 ## Decision: the gateway reads Postgres directly, through three views
 
-No Redis mirror. The gateway opens its own connection to the same database with a
-read-only role, and reads three views — nothing else.
+No Redis mirror. The gateway opens its own connection to the same database and reads
+three views — nothing else. It is read-only apart from one thing: the object index of an
+external-encrypted bucket, which it owns and writes (see [The object
+index](#the-object-index)).
 
 `swarm-gatekeeper`, which this gateway is ported from, kept its service accounts and
 policies in Redis and invalidated a local cache over pub/sub. That shape made sense
@@ -50,10 +52,10 @@ GRANT CONNECT ON DATABASE confidential_s3 TO confidential_s3_gateway;
 GRANT USAGE ON SCHEMA public TO confidential_s3_gateway;
 GRANT SELECT ON gateway_service_accounts, gateway_buckets, gateway_policy_rules
   TO confidential_s3_gateway;
+GRANT SELECT, INSERT, UPDATE, DELETE
+  ON encrypted_objects, encrypted_uploads, encrypted_upload_parts
+  TO confidential_s3_gateway;
 ```
-
-The encryption stage additionally needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on
-`encrypted_objects` — it writes the object index. That grant lands with that stage.
 
 ### `gateway_service_accounts`
 
@@ -108,6 +110,58 @@ deserializes. Feeds `PolicyStore::rules_for_subject`.
 | `action` | `read` / `write` / `delete` / `list` |
 | `effect` | always `allow`; the model is default-deny |
 | `conditions` | simple-mode conditions, or NULL |
+
+## The object index
+
+Tables, not views, and the one part of the schema the data plane writes.
+
+An external-encrypted bucket's backend holds opaque keys under `__swarm_encrypted/` and
+ciphertext. There is nothing there to ask what the bucket contains, so these rows *are*
+the bucket: `ListObjectsV2` is answered from them, `HeadObject` reports what they say, and
+they hold the wrapped DEK without which the ciphertext is noise. The control plane owns
+the schema and the cascades; the gateway owns the contents.
+
+Two consequences follow, and both are accepted in ADR-001 §5:
+
+- **The index is not cached.** Every other control-plane read the gateway does goes
+  through a short-TTL cache. A listing one TTL stale would report objects a client has
+  already deleted, and a stale upload row would hand out a nonce slot twice — so these
+  queries go to the database every time.
+- **Losing it loses the bucket.** Without this deployment's database *and* its master key
+  the ciphertext on the backend survives and nothing can open it, or even say what it was.
+  That is the price of the backend owner learning nothing, and the listing's backup
+  guidance has to say so.
+
+Unlike the three views, these are addressed by the control plane's own bucket id, cast to
+`uuid` in the query. A view could not hide that: a column that is an expression is not
+writable, so exposing a text-keyed, writable view would mean `INSTEAD OF` triggers for
+every statement. Changing how bucket ids are generated is a cross-component change either
+way, which is what the view boundary was for.
+
+### `encrypted_objects`
+
+| Column | Meaning |
+| --- | --- |
+| `bucket_id`, `object_key` | unique together: the name the client uses |
+| `backend_key` | the opaque key under `__swarm_encrypted/` the ciphertext lives at |
+| `size` | plaintext length — what the client is told, never the ciphertext's |
+| `content_type`, `user_metadata` | what the client sent, returned on every read |
+| `etag` | MD5 of the plaintext, quoted; S3's multipart shape for a completed upload |
+| `chunk_size` | plaintext bytes per AES-256-GCM chunk, fixed when the object was written |
+| `parts` | the chunk map: `[{"slot":…,"len":…}, …]`, in order |
+| `wrapped_dek` | the object's data key, wrapped by the bucket KEK |
+
+`slot` is not the S3 part number. Every `UploadPart` is handed a slot the upload has never
+issued, because S3 lets a client re-upload a part and resealing at the old position would
+reuse an AES-GCM nonce under the object's key.
+
+### `encrypted_uploads`, `encrypted_upload_parts`
+
+A multipart upload in flight. The upload id the client holds is `encrypted_uploads.id`;
+the backend's own id is `backend_upload_id` and never leaves the environment. `next_slot`
+is the slot counter, incremented by the statement that reads it so two concurrent
+`UploadPart` calls can never share one. Both tables are transient — completing or aborting
+an upload leaves nothing behind but, in the completing case, a row in `encrypted_objects`.
 
 Two things about this view are load-bearing:
 

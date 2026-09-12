@@ -50,10 +50,20 @@ evidence:
   max_entries: 10000
   timeout_seconds: 5
 
+encryption:
+  # Plaintext bytes per AES-256-GCM chunk, for external-encrypted buckets (ADR-001 §5).
+  #
+  # Applies to objects written from now on: the size an object was sealed with is
+  # recorded with it, so changing this never makes what is already stored unreadable.
+  # Smaller means a small range GET drags less ciphertext over the wire and costs one
+  # more 16-byte tag per chunk; larger is cheaper for whole-object reads. Between 64 KiB
+  # and 64 MiB.
+  chunk_size: 4194304
+
 # The app master key, hex or base64, 32 bytes. Falls back to MASTER_KEY.
 #
-# The same key the control plane holds: it is what opens a registered back storage's
-# sealed credentials, so an external bucket is unreadable if the two differ. Required
-# even with no external bucket yet — a key that only appears once one is created is a key
-# nobody notices is wrong until then.
+# The same key the control plane holds: it opens a registered back storage's sealed
+# credentials and every encrypted bucket's KEK, so an external bucket is unreadable if the
+# two differ. Required even with no external bucket yet — a key that only appears once one
+# is created is a key nobody notices is wrong until then.
 master_key: null
