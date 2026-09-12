@@ -4,6 +4,10 @@
 //! Changes from the source: renamed `GatekeeperError` → `GatewayError`; dropped the
 //! `Redis` variant (this gateway's control-plane state lives in Postgres, ADR-001 §5)
 //! and replaced it with a transport-agnostic `Store` variant; added `Backend`.
+//!
+//! Stage 2 added the S3 error vocabulary. Every failure a client can observe now carries
+//! an S3 error code and renders as the `<Error>` document the AWS SDKs parse — an SDK
+//! that gets `text/plain` back reports "unknown error" and retries what it should not.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -23,8 +27,24 @@ pub enum GatewayError {
     #[error("store error: {0}")]
     Store(String),
 
-    #[error("authentication error: {0}")]
+    /// The caller is not authenticated, or is authenticated but unauthorized. Both are
+    /// `AccessDenied` on the wire: distinguishing them tells an attacker which half of a
+    /// guess was right.
+    #[error("access denied: {0}")]
     Auth(String),
+
+    /// The `Authorization` header (or the presigned query set) is structurally wrong.
+    /// Distinct from [`GatewayError::Auth`] because it says nothing about any identity.
+    #[error("malformed authorization: {0}")]
+    MalformedAuth(String),
+
+    /// The access-key envelope named a service account that does not exist or is disabled.
+    ///
+    /// Deliberately does not echo the id back, and is the same 403 an existing-but-
+    /// unauthorized account gets, so the data plane cannot be used to enumerate
+    /// service accounts.
+    #[error("the access key id does not exist in our records")]
+    InvalidAccessKey,
 
     #[error("forbidden: {0}")]
     Forbidden(String),
@@ -32,11 +52,30 @@ pub enum GatewayError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    #[error("no such bucket: {0}")]
+    NoSuchBucket(String),
+
+    #[error("no such key: {0}")]
+    NoSuchKey(String),
+
+    /// An S3 operation outside the v1 subset of ADR-001 §6.
+    #[error("not implemented: {0}")]
+    NotImplemented(String),
+
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+
     #[error("policy error: {0}")]
     Policy(String),
 
     #[error("invalid signature")]
     SignatureInvalid,
+
+    #[error("request has expired")]
+    RequestExpired,
+
+    #[error("the difference between the request time and the server's time is too large")]
+    RequestTimeTooSkewed,
 
     #[error("proxy error: {0}")]
     Proxy(String),
@@ -46,28 +85,131 @@ pub enum GatewayError {
     Backend(String),
 }
 
+/// An S3 error as the wire format describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3Error {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+}
+
 impl GatewayError {
     pub fn status(&self) -> StatusCode {
-        match self {
-            GatewayError::Config(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            GatewayError::Server(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            GatewayError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            GatewayError::Store(_) => StatusCode::SERVICE_UNAVAILABLE,
-            GatewayError::Auth(_) => StatusCode::UNAUTHORIZED,
-            GatewayError::Forbidden(_) => StatusCode::FORBIDDEN,
-            GatewayError::NotFound(_) => StatusCode::NOT_FOUND,
-            GatewayError::Policy(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            GatewayError::SignatureInvalid => StatusCode::FORBIDDEN,
-            GatewayError::Proxy(_) => StatusCode::BAD_GATEWAY,
-            GatewayError::Backend(_) => StatusCode::BAD_GATEWAY,
+        self.to_s3_error().status
+    }
+
+    /// The S3 code and status this failure is reported as.
+    ///
+    /// Internal detail stays out of `message` for anything a client could probe: a
+    /// caller learns *that* it was denied, never *why*.
+    pub fn to_s3_error(&self) -> S3Error {
+        let (status, code, message): (StatusCode, &'static str, String) = match self {
+            GatewayError::Config(_) | GatewayError::Server(_) | GatewayError::Io(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalError",
+                "We encountered an internal error. Please try again.".into(),
+            ),
+            GatewayError::Policy(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalError",
+                "The access policy could not be evaluated.".into(),
+            ),
+            GatewayError::Store(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ServiceUnavailable",
+                "Reduce your request rate.".into(),
+            ),
+            GatewayError::Auth(_) | GatewayError::Forbidden(_) => (
+                StatusCode::FORBIDDEN,
+                "AccessDenied",
+                "Access Denied".into(),
+            ),
+            GatewayError::MalformedAuth(detail) => (
+                StatusCode::BAD_REQUEST,
+                "AuthorizationHeaderMalformed",
+                detail.clone(),
+            ),
+            GatewayError::InvalidAccessKey => (
+                StatusCode::FORBIDDEN,
+                "InvalidAccessKeyId",
+                "The AWS Access Key Id you provided does not exist in our records.".into(),
+            ),
+            GatewayError::SignatureInvalid => (
+                StatusCode::FORBIDDEN,
+                "SignatureDoesNotMatch",
+                "The request signature we calculated does not match the signature you provided."
+                    .into(),
+            ),
+            GatewayError::RequestExpired => (
+                StatusCode::FORBIDDEN,
+                "AccessDenied",
+                "Request has expired".into(),
+            ),
+            GatewayError::RequestTimeTooSkewed => (
+                StatusCode::FORBIDDEN,
+                "RequestTimeTooSkewed",
+                "The difference between the request time and the current time is too large.".into(),
+            ),
+            GatewayError::NotFound(_) | GatewayError::NoSuchKey(_) => (
+                StatusCode::NOT_FOUND,
+                "NoSuchKey",
+                "The specified key does not exist.".into(),
+            ),
+            GatewayError::NoSuchBucket(_) => (
+                StatusCode::NOT_FOUND,
+                "NoSuchBucket",
+                "The specified bucket does not exist.".into(),
+            ),
+            GatewayError::NotImplemented(detail) => (
+                StatusCode::NOT_IMPLEMENTED,
+                "NotImplemented",
+                detail.clone(),
+            ),
+            GatewayError::InvalidRequest(detail) => {
+                (StatusCode::BAD_REQUEST, "InvalidRequest", detail.clone())
+            }
+            GatewayError::Proxy(_) | GatewayError::Backend(_) => (
+                StatusCode::BAD_GATEWAY,
+                "InternalError",
+                "The storage backend could not be reached.".into(),
+            ),
+        };
+
+        S3Error {
+            status,
+            code,
+            message,
         }
+    }
+
+    /// Render as the S3 `<Error>` document, with the resource and request id an SDK
+    /// echoes back in its exception.
+    pub fn into_s3_response(self, resource: &str, request_id: &str) -> Response {
+        let S3Error {
+            status,
+            code,
+            message,
+        } = self.to_s3_error();
+        let body = crate::xml::s3_error_document(code, &message, resource, request_id);
+
+        let mut response = (status, body).into_response();
+        response.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/xml"),
+        );
+        if let Ok(value) = axum::http::HeaderValue::from_str(request_id) {
+            response
+                .headers_mut()
+                .insert("x-amz-request-id", value.clone());
+            response.headers_mut().insert("x-amz-id-2", value);
+        }
+        response
     }
 }
 
 impl IntoResponse for GatewayError {
     fn into_response(self) -> Response {
-        let status = self.status();
-        (status, self.to_string()).into_response()
+        self.into_s3_response("/", "-")
     }
 }
 
@@ -76,22 +218,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auth_failures_are_401_and_signature_failures_are_403() {
+    fn authentication_and_authorization_failures_are_the_same_403_access_denied() {
+        // Telling "no such account" apart from "not allowed" turns the data plane into a
+        // service-account oracle; both must look identical to a caller.
+        for err in [
+            GatewayError::Auth("missing Authorization header".into()),
+            GatewayError::Forbidden("no read grant".into()),
+        ] {
+            let s3 = err.to_s3_error();
+            assert_eq!(s3.status, StatusCode::FORBIDDEN);
+            assert_eq!(s3.code, "AccessDenied");
+            assert_eq!(s3.message, "Access Denied");
+        }
+    }
+
+    #[test]
+    fn an_unknown_service_account_never_echoes_the_id_back() {
+        let s3 = GatewayError::InvalidAccessKey.to_s3_error();
+        assert_eq!(s3.status, StatusCode::FORBIDDEN);
+        assert_eq!(s3.code, "InvalidAccessKeyId");
+        assert!(!s3.message.contains("sa-"));
+    }
+
+    #[test]
+    fn signature_expiry_and_skew_have_their_own_codes() {
         assert_eq!(
-            GatewayError::Auth("nope".into()).status(),
-            StatusCode::UNAUTHORIZED
+            GatewayError::SignatureInvalid.to_s3_error().code,
+            "SignatureDoesNotMatch"
         );
         assert_eq!(
-            GatewayError::SignatureInvalid.status(),
-            StatusCode::FORBIDDEN
+            GatewayError::RequestExpired.to_s3_error().message,
+            "Request has expired"
+        );
+        assert_eq!(
+            GatewayError::RequestTimeTooSkewed.to_s3_error().code,
+            "RequestTimeTooSkewed"
         );
     }
 
     #[test]
-    fn store_outage_is_retryable_503() {
+    fn store_outage_is_retryable_503_and_internals_are_not_leaked() {
+        let s3 = GatewayError::Store("connection refused to 10.0.0.5:5432".into()).to_s3_error();
+        assert_eq!(s3.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!s3.message.contains("10.0.0.5"));
+    }
+
+    #[test]
+    fn out_of_subset_operations_are_501_and_say_which() {
+        let s3 = GatewayError::NotImplemented("PutBucketVersioning is not supported".into())
+            .to_s3_error();
+        assert_eq!(s3.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(s3.code, "NotImplemented");
+        assert!(s3.message.contains("PutBucketVersioning"));
+    }
+
+    #[test]
+    fn the_rendered_document_is_the_xml_an_sdk_parses() {
+        let response =
+            GatewayError::NoSuchBucket("photos".into()).into_s3_response("/photos/a.jpg", "req-1");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert_eq!(
-            GatewayError::Store("connection refused".into()).status(),
-            StatusCode::SERVICE_UNAVAILABLE
+            response.headers().get("content-type").unwrap(),
+            "application/xml"
         );
+        assert_eq!(response.headers().get("x-amz-request-id").unwrap(), "req-1");
     }
 }

@@ -39,6 +39,12 @@ describe('secret-key derivation', () => {
     });
   }
 
+  for (const vector of vectors.secretKeyDerivation) {
+    it(`matches the gateway (access_key.rs vectors): ${vector.name}`, () => {
+      expect(deriveSecretKey(vector.accessKey, vector.salt)).toBe(vector.secretKey);
+    });
+  }
+
   it('binds the secret to the envelope: changing the evidence token changes the secret', () => {
     const salt = 'a-salt';
     const plain = buildCredentials({ saId: 'sa-1' }, salt);

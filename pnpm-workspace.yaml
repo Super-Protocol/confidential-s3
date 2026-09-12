@@ -3,6 +3,7 @@ packages:
   - 'contracts'
   - 'apps/console'
   - 'libs/*'
+  - 'tests/e2e'
 autoInstallPeers: true
 strictPeerDependencies: false
 # Packages allowed to run install scripts. Keep this list explicit and short — an

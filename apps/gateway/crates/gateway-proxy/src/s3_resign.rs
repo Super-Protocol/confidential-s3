@@ -1,16 +1,17 @@
 //! Ported from `swarm-cloud/apps/swarm-gatekeeper/src/proxy/s3_resign.rs`
 //! at commit `259044550e80cc04dfbc50ea46290082989e4979`.
 //!
-//! Changes from the source: backend lookup goes through [`BackendResolver`] instead of
-//! Redis, and the local/external split collapses into one path because a
-//! [`ResolvedBackend`] already carries its endpoint and credentials; an
-//! `external-encrypted` bucket is refused here rather than silently proxied as
-//! plaintext; the source had no tests for the URL-rewriting helpers.
+//! Changes from the source: backend lookup happens before this module is reached, so it
+//! takes a [`ResolvedBackend`] rather than talking to Redis; the target path is
+//! *constructed* from the backend bucket and the object key instead of string-replacing
+//! the bucket name inside the incoming path (the source used `replacen`, which turned
+//! `/other/photos/a.jpg` into `/other/bkt-1/a.jpg` — a different object, silently — and
+//! which cannot work at all for virtual-host addressing, where the path carries no
+//! bucket); an `external-encrypted` bucket is refused here rather than proxied as
+//! plaintext; the source had no tests for the URL helpers.
 //!
-//! What it does: strip the caller's signature, rewrite the bucket name in the path,
-//! re-sign with the backend's own credentials, and stream the body through.
-
-use std::sync::Arc;
+//! What it does: strip the caller's signature, point the request at the backend's
+//! bucket, re-sign with the backend's own credentials, and stream the body through.
 
 use axum::body::Body;
 use axum::response::Response;
@@ -18,9 +19,9 @@ use http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
 use http::request::Parts;
 
 use gateway_auth::sigv4::signature::{sign_s3_request, SigningParams};
-use gateway_core::{GatewayError, NormalizedRequest};
+use gateway_core::GatewayError;
 
-use crate::backend::{BackendResolver, ResolvedBackend};
+use crate::backend::ResolvedBackend;
 use crate::forwarder::forward_streaming;
 
 /// Headers that must survive re-signing because they change how the backend decodes the
@@ -31,60 +32,35 @@ const PRESERVED_HEADERS: &[&str] = &[
     "content-encoding",
     "content-md5",
     "expect",
+    "range",
+    "if-match",
+    "if-none-match",
+    "if-modified-since",
+    "if-unmodified-since",
     "x-amz-decoded-content-length",
     "x-amz-sdk-checksum-algorithm",
     "x-amz-trailer",
 ];
 
-/// S3 re-sign proxy.
-pub struct S3ResignProxy {
-    backends: Arc<dyn BackendResolver>,
-}
-
-impl S3ResignProxy {
-    pub fn new(backends: Arc<dyn BackendResolver>) -> Self {
-        Self { backends }
-    }
-
-    /// Forward an admitted request to its bucket's backend.
-    pub async fn proxy(
-        &self,
-        parts: Parts,
-        body: Body,
-        normalized: &NormalizedRequest,
-    ) -> Result<Response, GatewayError> {
-        let bucket_id = normalized
-            .metadata
-            .get("bucket_id")
-            .ok_or_else(|| GatewayError::Proxy("missing bucket_id in metadata".into()))?;
-        let bucket_name = normalized
-            .metadata
-            .get("bucket_name")
-            .ok_or_else(|| GatewayError::Proxy("missing bucket_name in metadata".into()))?;
-
-        let backend = self.backends.resolve_backend(bucket_id).await?;
-
-        if !backend.is_resignable() {
-            return Err(GatewayError::Backend(format!(
-                "bucket {} is external-encrypted; the re-sign path cannot serve it",
-                bucket_name
-            )));
-        }
-
-        resign_and_forward(parts, body, bucket_name, &backend).await
-    }
-}
-
-/// Rewrite the bucket, re-sign with the backend's credentials, forward.
-async fn resign_and_forward(
+/// Forward an admitted request to its bucket's backend.
+///
+/// `key` is the object key exactly as it arrived — still percent-encoded, because that
+/// is the form the backend's own signature must cover.
+pub async fn proxy_to_backend(
     parts: Parts,
     body: Body,
-    original_bucket: &str,
     backend: &ResolvedBackend,
+    key: &str,
 ) -> Result<Response, GatewayError> {
-    let method = parts.method.clone();
+    if !backend.is_resignable() {
+        return Err(GatewayError::NotImplemented(format!(
+            "bucket mode '{}' cannot be served by the re-sign data path",
+            backend.mode
+        )));
+    }
 
-    let new_path = rewrite_bucket_in_path(parts.uri.path(), original_bucket, &backend.bucket);
+    let method = parts.method.clone();
+    let new_path = backend_path(&backend.bucket, key);
 
     // Presigned auth params are dropped: we authenticate to the backend with a header
     // signature, and a backend that sees both rejects the request outright.
@@ -153,7 +129,34 @@ async fn resign_and_forward(
 
     tracing::debug!(target_uri = %target_uri, method = %method, "forwarding to backend");
 
-    forward_streaming(method, target_uri, headers, body).await
+    let mut response = forward_streaming(method, target_uri, headers, body).await?;
+    strip_partial_response_checksums(&mut response);
+    Ok(response)
+}
+
+/// Drop whole-object checksums from a `206 Partial Content` response.
+///
+/// A `x-amz-checksum-*` header covers the *whole* object. Garage returns it on ranged
+/// reads too, and the AWS SDKs then validate the few bytes they received against the
+/// checksum of the entire object and report a corrupt download — so every range GET
+/// fails. S3 itself omits the header unless the range happens to be exactly one part,
+/// which the gateway cannot know; omitting it means the SDK simply does not validate,
+/// which is what it does against S3 for an ordinary ranged read.
+fn strip_partial_response_checksums(response: &mut Response) {
+    if response.status() != http::StatusCode::PARTIAL_CONTENT {
+        return;
+    }
+
+    let checksum_headers: Vec<http::HeaderName> = response
+        .headers()
+        .keys()
+        .filter(|name| name.as_str().starts_with("x-amz-checksum-"))
+        .cloned()
+        .collect();
+
+    for name in checksum_headers {
+        response.headers_mut().remove(&name);
+    }
 }
 
 fn is_aws_chunked(headers: &http::HeaderMap) -> bool {
@@ -186,19 +189,17 @@ fn headers_to_preserve(headers: &http::HeaderMap) -> Vec<(String, String)> {
     out
 }
 
-/// Rewrite the bucket name in the path: `/original/key` → `/target/key`.
-fn rewrite_bucket_in_path(path: &str, original_bucket: &str, target_bucket: &str) -> String {
-    let prefix = format!("/{}/", original_bucket);
-    let prefix_bare = format!("/{}", original_bucket);
-
-    if let Some(rest) = path.strip_prefix(&prefix) {
-        format!("/{}/{}", target_bucket, rest)
-    } else if path == prefix_bare {
-        format!("/{}", target_bucket)
+/// The path the backend is asked for: always path-style, always the backend's own
+/// bucket name.
+///
+/// Building the path rather than rewriting the incoming one is what makes virtual-host
+/// addressing work — there the incoming path is the bare key — and what makes it
+/// impossible for a bucket name occurring inside an object key to be rewritten.
+fn backend_path(backend_bucket: &str, key: &str) -> String {
+    if key.is_empty() {
+        format!("/{}", backend_bucket)
     } else {
-        // Not a path-style URL for this bucket — leave it alone rather than
-        // string-replacing the bucket name out of the middle of an object key.
-        path.to_string()
+        format!("/{}/{}", backend_bucket, key)
     }
 }
 
@@ -237,41 +238,37 @@ fn build_target_uri(endpoint: &str, path: &str, query: &str) -> Result<http::Uri
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
-    use gateway_core::PolicyAction;
-
-    use crate::backend::{BucketMode, InMemoryBackendResolver};
+    use gateway_core::BucketMode;
 
     use super::*;
 
-    #[test]
-    fn rewrites_the_bucket_and_keeps_the_key() {
-        assert_eq!(
-            rewrite_bucket_in_path("/photos/2026/a.jpg", "photos", "bkt-1"),
-            "/bkt-1/2026/a.jpg"
-        );
-        assert_eq!(
-            rewrite_bucket_in_path("/photos", "photos", "bkt-1"),
-            "/bkt-1"
-        );
-        assert_eq!(
-            rewrite_bucket_in_path("/photos/", "photos", "bkt-1"),
-            "/bkt-1/"
-        );
+    fn backend(mode: BucketMode) -> ResolvedBackend {
+        ResolvedBackend {
+            mode,
+            endpoint: "http://garage:3900".into(),
+            bucket: "bkt-1".into(),
+            access_key: "k".into(),
+            secret_key: "s".into(),
+            region: "garage".into(),
+        }
     }
 
     #[test]
-    fn a_bucket_name_inside_an_object_key_is_not_rewritten() {
-        // The source fell back to `replacen`, which turned /other/photos/a.jpg into
-        // /other/bkt-1/a.jpg — the wrong object, silently.
+    fn the_target_path_is_the_backend_bucket_plus_the_key_verbatim() {
+        assert_eq!(backend_path("bkt-1", "2026/a.jpg"), "/bkt-1/2026/a.jpg");
+        assert_eq!(backend_path("bkt-1", ""), "/bkt-1");
+        // Percent-encoding is carried through untouched: re-encoding it would change the
+        // object the backend resolves, and decoding it would change the signature.
+        assert_eq!(backend_path("bkt-1", "a%20b.jpg"), "/bkt-1/a%20b.jpg");
+    }
+
+    #[test]
+    fn a_bucket_name_inside_an_object_key_cannot_be_rewritten() {
+        // The source's `replacen` turned /other/photos/a.jpg into /other/bkt-1/a.jpg.
+        // Constructing the path makes that failure mode unreachable.
         assert_eq!(
-            rewrite_bucket_in_path("/other/photos/a.jpg", "photos", "bkt-1"),
-            "/other/photos/a.jpg"
-        );
-        assert_eq!(
-            rewrite_bucket_in_path("/photos-archive/a.jpg", "photos", "bkt-1"),
-            "/photos-archive/a.jpg"
+            backend_path("bkt-1", "other/photos/a.jpg"),
+            "/bkt-1/other/photos/a.jpg"
         );
     }
 
@@ -315,6 +312,7 @@ mod tests {
     fn only_body_affecting_headers_are_carried_into_the_new_signature() {
         let headers = http::Request::builder()
             .header("content-type", "image/jpeg")
+            .header("range", "bytes=0-1023")
             .header("x-amz-checksum-crc32", "abc=")
             .header("authorization", "AWS4-HMAC-SHA256 Credential=client/...")
             .header("x-amz-date", "20260228T153000Z")
@@ -330,6 +328,8 @@ mod tests {
 
         assert!(names.contains(&"content-type"));
         assert!(names.contains(&"x-amz-checksum-crc32"));
+        // Range GET only works if the range survives re-signing (ADR-001 §6).
+        assert!(names.contains(&"range"));
         // The client's own credential must never be replayed to the backend.
         assert!(!names.contains(&"authorization"));
         assert!(!names.contains(&"x-amz-date"));
@@ -358,19 +358,6 @@ mod tests {
         assert!(!is_aws_chunked(&http::HeaderMap::new()));
     }
 
-    fn normalized(bucket_name: &str, bucket_id: &str) -> NormalizedRequest {
-        NormalizedRequest {
-            subject: "sa-1".into(),
-            object: format!("/s3/{}/a.jpg", bucket_id),
-            action: PolicyAction::Read,
-            evidence: None,
-            metadata: HashMap::from([
-                ("bucket_name".into(), bucket_name.to_string()),
-                ("bucket_id".into(), bucket_id.to_string()),
-            ]),
-        }
-    }
-
     fn parts() -> Parts {
         http::Request::builder()
             .method("GET")
@@ -381,36 +368,47 @@ mod tests {
             .0
     }
 
-    #[tokio::test]
-    async fn an_external_encrypted_bucket_is_refused_rather_than_leaked_in_plaintext() {
-        let proxy = S3ResignProxy::new(Arc::new(InMemoryBackendResolver::new().with_backend(
-            "bkt-1",
-            ResolvedBackend {
-                mode: BucketMode::ExternalEncrypted,
-                endpoint: "https://s3.example.com".into(),
-                bucket: "real".into(),
-                access_key: "k".into(),
-                secret_key: "s".into(),
-                region: "us-east-1".into(),
-            },
-        )));
+    fn response_with(status: http::StatusCode) -> Response {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = status;
+        response
+            .headers_mut()
+            .insert("x-amz-checksum-crc32", "f6pQ0w==".parse().unwrap());
+        response
+            .headers_mut()
+            .insert("content-range", "bytes 0-99/4096".parse().unwrap());
+        response
+    }
 
-        let err = proxy
-            .proxy(parts(), Body::empty(), &normalized("photos", "bkt-1"))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, GatewayError::Backend(_)), "got {err:?}");
+    #[test]
+    fn a_ranged_response_loses_the_whole_object_checksum() {
+        let mut partial = response_with(http::StatusCode::PARTIAL_CONTENT);
+        strip_partial_response_checksums(&mut partial);
+        assert!(partial.headers().get("x-amz-checksum-crc32").is_none());
+        // Everything else the backend said still stands.
+        assert!(partial.headers().get("content-range").is_some());
+    }
+
+    #[test]
+    fn a_whole_object_response_keeps_its_checksum() {
+        let mut whole = response_with(http::StatusCode::OK);
+        strip_partial_response_checksums(&mut whole);
+        assert_eq!(
+            whole.headers().get("x-amz-checksum-crc32").unwrap(),
+            "f6pQ0w=="
+        );
     }
 
     #[tokio::test]
-    async fn a_request_without_routing_metadata_is_a_proxy_error() {
-        let proxy = S3ResignProxy::new(Arc::new(InMemoryBackendResolver::new()));
-        let mut normalized = normalized("photos", "bkt-1");
-        normalized.metadata.remove("bucket_id");
-
-        assert!(matches!(
-            proxy.proxy(parts(), Body::empty(), &normalized).await,
-            Err(GatewayError::Proxy(_))
-        ));
+    async fn an_external_encrypted_bucket_is_refused_rather_than_leaked_in_plaintext() {
+        let err = proxy_to_backend(
+            parts(),
+            Body::empty(),
+            &backend(BucketMode::ExternalEncrypted),
+            "a.jpg",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, GatewayError::NotImplemented(_)), "{err:?}");
     }
 }

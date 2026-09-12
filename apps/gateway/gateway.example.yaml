@@ -1,11 +1,44 @@
 # Example gateway configuration.
 #
-# Copy, adjust, and pass as the first argument (or set GATEWAY_CONFIG).
-# Every section is optional; the defaults below are what you get without a file.
+# Copy, adjust, and pass as the first argument (or set GATEWAY_CONFIG). Every key below
+# has a default; the four values with none — the database URL and the engine credential —
+# may be given here or through the environment, which is how they arrive from a
+# Kubernetes Secret. See apps/gateway/README.md.
 
 server:
   host: "0.0.0.0"
   port: 9100
+  # Endpoint domains this deployment answers on. Listing one enables virtual-host
+  # addressing (bucket.s3.my-app.example.com), which is what the AWS SDKs use unless told
+  # otherwise. Leave empty for path style only: an unlisted domain must never have its
+  # first host label read as a bucket name.
+  s3_domains: []
+  #  - s3.my-app.example.com
+
+database:
+  # Falls back to DATABASE_URL. The gateway reads three views and nothing else; the
+  # control plane owns the schema.
+  url: null
+  max_connections: 16
+  connect_timeout_seconds: 10
+  # How long a control-plane read stays cached, negative answers included. Also how long
+  # a console change takes to reach the data plane — there is no invalidation channel.
+  cache_ttl_seconds: 5
+  cache_max_entries: 10000
+
+# The built-in engine backing every internal bucket (ADR-001 §4). Its S3 port is never
+# exposed: the gateway is the only thing that speaks to it.
+internal_engine:
+  # Fall back to INTERNAL_ENGINE_ENDPOINT / _ACCESS_KEY / _SECRET_KEY.
+  endpoint: null
+  access_key: null
+  secret_key: null
+  region: garage
+  # How long the gateway remembers that a bucket exists in the engine. Internal buckets
+  # are created on the first request that touches them, so this is a cache of "yes, it is
+  # there", not a schedule.
+  provision_ttl_seconds: 3600
+  provision_max_entries: 10000
 
 evidence:
   # Fallback evidence service, used only when a caller's access key names none of its
@@ -16,33 +49,3 @@ evidence:
   ttl_seconds: 300
   max_entries: 10000
   timeout_seconds: 5
-
-# Identities and buckets for running without a control plane. NEVER set this in a
-# deployment — the gateway logs a warning at startup when it is present.
-#
-# dev_fixtures:
-#   service_accounts:
-#     - id: sa-1
-#       workspace_id: ws-1
-#       # secret_key = HMAC-SHA256(salt, access_key)
-#       salt: replace-me
-#   buckets:
-#     - name: photos          # what the client asks for
-#       id: bkt-1             # internal id, and the policy object path
-#       endpoint: http://garage:3900
-#       access_key: garage-key
-#       secret_key: garage-secret
-#   policies:
-#     # Unconfined: behaves like ordinary S3.
-#     - subject: sa-1
-#       object: /s3/bkt-1/*
-#       action: read
-#       effect: allow
-#     # Confined to callers whose evidence carries one of these digests.
-#     - subject: sa-1
-#       object: /s3/bkt-1/*
-#       action: write
-#       effect: allow
-#       conditions:
-#         evidenceDigest:
-#           one_of: ["sha256:..."]

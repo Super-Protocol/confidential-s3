@@ -1,0 +1,21 @@
+# Single-node Garage for the end-to-end suite. Not a deployment configuration: one
+# replica, in-memory volumes, and a fixed RPC secret that only ever exists here.
+
+metadata_dir = "/var/lib/garage/meta"
+data_dir = "/var/lib/garage/data"
+db_engine = "sqlite"
+
+replication_factor = 1
+
+rpc_bind_addr = "[::]:3901"
+rpc_public_addr = "127.0.0.1:3901"
+rpc_secret = "1799bccfd7d21815c1eef4c68f1a0d30f6f3e8b0e6b5c9ee5a2a6dc3d0d7d5ea"
+
+[s3_api]
+s3_region = "garage"
+api_bind_addr = "[::]:3900"
+root_domain = ".s3.garage.localhost"
+
+[admin]
+api_bind_addr = "[::]:3903"
+admin_token = "e2e-admin-token"

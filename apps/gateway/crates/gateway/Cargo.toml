@@ -15,8 +15,10 @@ gateway-auth.workspace = true
 gateway-core.workspace = true
 gateway-policy.workspace = true
 gateway-proxy.workspace = true
+gateway-store.workspace = true
 
 anyhow.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_yaml.workspace = true
@@ -25,7 +27,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+gateway-policy = { workspace = true }
+http = { workspace = true }
 http-body-util = { workspace = true }
+serde_json = { workspace = true }
 tower = "0.5"
 
 [lints]

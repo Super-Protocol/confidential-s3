@@ -3,78 +3,124 @@
 //! Derived from the Redis `backend:<bucket_id>` lookup in
 //! `swarm-cloud/apps/swarm-gatekeeper/src/proxy/s3_resign.rs` at commit
 //! `259044550e80cc04dfbc50ea46290082989e4979`. Confidential S3 keeps bucket records in
-//! Postgres (ADR-001 §1), so resolution is a trait; the proxy only needs the answer.
-
-use std::collections::HashMap;
+//! Postgres (ADR-001 §1), so what arrives here is already a resolved [`Bucket`] and the
+//! only question left is which endpoint and credentials serve it.
 
 use async_trait::async_trait;
 
-use gateway_core::GatewayError;
+use gateway_core::{Bucket, BucketMode, GatewayError};
 
-/// Bucket mode, per ADR-001 §3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BucketMode {
-    /// Bytes live in the built-in engine (Garage), never leaving the environment.
-    Internal,
-    /// Bytes are proxied as-is to a registered external backend.
-    External,
-    /// Bytes are envelope-encrypted before they reach the external backend.
-    ///
-    /// Not served by the re-sign path: it needs the object index and the chunked
-    /// AES-256-GCM layer, which are not part of this stage.
-    ExternalEncrypted,
+/// The built-in engine (Garage) that backs every internal bucket.
+///
+/// One engine, one credential, all internal buckets. Its S3 port is never exposed
+/// outside the environment (ADR-001 §4) — the gateway is the only thing that speaks to
+/// it, which is why a single deployment-wide key is enough: tenant isolation is enforced
+/// here, before a request ever reaches it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InternalEngine {
+    /// Base URL, e.g. `http://garage:3900`.
+    pub endpoint: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub region: String,
+}
+
+impl std::fmt::Debug for InternalEngine {
+    /// Redacted: this struct ends up in config dumps and error contexts, and the engine
+    /// credential is the one thing that reads every tenant's bytes.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InternalEngine")
+            .field("endpoint", &self.endpoint)
+            .field("access_key", &"<redacted>")
+            .field("secret_key", &"<redacted>")
+            .field("region", &self.region)
+            .finish()
+    }
 }
 
 /// Everything the proxy needs to talk to a bucket's backend.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedBackend {
     pub mode: BucketMode,
     /// Base URL of the backend, e.g. `http://garage:3900`.
     pub endpoint: String,
-    /// Bucket name on the backend — not necessarily the name the client used.
+    /// Bucket name on the backend — not the name the client used.
     pub bucket: String,
     pub access_key: String,
     pub secret_key: String,
     pub region: String,
 }
 
+impl std::fmt::Debug for ResolvedBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedBackend")
+            .field("mode", &self.mode)
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("access_key", &"<redacted>")
+            .field("secret_key", &"<redacted>")
+            .field("region", &self.region)
+            .finish()
+    }
+}
+
 impl ResolvedBackend {
     /// True when the re-sign data path can serve this bucket as-is.
+    ///
+    /// `external_encrypted` cannot: its bytes and object names are ciphertext, which
+    /// needs the object index and the chunked AES-256-GCM layer.
     pub fn is_resignable(&self) -> bool {
         matches!(self.mode, BucketMode::Internal | BucketMode::External)
     }
 }
 
-/// Resolves an internal bucket id to its backend.
+/// Resolves a bucket to its backend.
 #[async_trait]
 pub trait BackendResolver: Send + Sync {
-    async fn resolve_backend(&self, bucket_id: &str) -> Result<ResolvedBackend, GatewayError>;
+    async fn resolve_backend(&self, bucket: &Bucket) -> Result<ResolvedBackend, GatewayError>;
 }
 
-/// In-memory resolver for tests and local development.
-#[derive(Debug, Default, Clone)]
-pub struct InMemoryBackendResolver {
-    backends: HashMap<String, ResolvedBackend>,
+/// The stage-2 resolver: internal buckets only.
+///
+/// External modes route to a workspace-registered back storage whose credentials are
+/// held encrypted by the control plane; that is stage 3 (SUP-120/SUP-121). Until then
+/// they are refused explicitly rather than falling through to the internal engine, which
+/// would silently write one tenant's external bucket into shared internal storage.
+#[derive(Debug, Clone)]
+pub struct InternalBackendResolver {
+    engine: InternalEngine,
 }
 
-impl InMemoryBackendResolver {
-    pub fn new() -> Self {
-        Self::default()
+impl InternalBackendResolver {
+    pub fn new(engine: InternalEngine) -> Self {
+        Self { engine }
     }
 
-    pub fn with_backend(mut self, bucket_id: impl Into<String>, backend: ResolvedBackend) -> Self {
-        self.backends.insert(bucket_id.into(), backend);
-        self
+    /// The backend a given internal bucket maps to.
+    pub fn backend_for(&self, bucket_id: &str) -> ResolvedBackend {
+        ResolvedBackend {
+            mode: BucketMode::Internal,
+            endpoint: self.engine.endpoint.clone(),
+            // The internal id, not the client-facing name: two workspaces may both call
+            // a bucket `photos`, and they must not collide in the engine.
+            bucket: bucket_id.to_string(),
+            access_key: self.engine.access_key.clone(),
+            secret_key: self.engine.secret_key.clone(),
+            region: self.engine.region.clone(),
+        }
     }
 }
 
 #[async_trait]
-impl BackendResolver for InMemoryBackendResolver {
-    async fn resolve_backend(&self, bucket_id: &str) -> Result<ResolvedBackend, GatewayError> {
-        self.backends
-            .get(bucket_id)
-            .cloned()
-            .ok_or_else(|| GatewayError::Backend(format!("no backend for bucket {}", bucket_id)))
+impl BackendResolver for InternalBackendResolver {
+    async fn resolve_backend(&self, bucket: &Bucket) -> Result<ResolvedBackend, GatewayError> {
+        match bucket.mode {
+            BucketMode::Internal => Ok(self.backend_for(&bucket.id)),
+            mode => Err(GatewayError::NotImplemented(format!(
+                "bucket mode '{}' is not served yet",
+                mode
+            ))),
+        }
     }
 }
 
@@ -82,40 +128,69 @@ impl BackendResolver for InMemoryBackendResolver {
 mod tests {
     use super::*;
 
-    fn backend(mode: BucketMode) -> ResolvedBackend {
-        ResolvedBackend {
-            mode,
+    fn engine() -> InternalEngine {
+        InternalEngine {
             endpoint: "http://garage:3900".into(),
-            bucket: "bkt-1".into(),
-            access_key: "key".into(),
-            secret_key: "secret".into(),
-            region: "us-east-1".into(),
+            access_key: "GK0000".into(),
+            secret_key: "super-secret".into(),
+            region: "garage".into(),
+        }
+    }
+
+    fn bucket(mode: BucketMode) -> Bucket {
+        Bucket {
+            id: "bkt-1".into(),
+            name: "photos".into(),
+            workspace_id: "ws-1".into(),
+            mode,
+            back_storage_id: None,
+            backend_bucket: None,
+            created_at: "2026-09-11T12:00:00.000Z".into(),
         }
     }
 
     #[tokio::test]
-    async fn an_unregistered_bucket_is_a_backend_error() {
-        let resolver = InMemoryBackendResolver::new();
-        assert!(matches!(
-            resolver.resolve_backend("bkt-1").await,
-            Err(GatewayError::Backend(_))
-        ));
+    async fn an_internal_bucket_is_addressed_by_its_id_in_the_engine() {
+        let resolver = InternalBackendResolver::new(engine());
+        let backend = resolver
+            .resolve_backend(&bucket(BucketMode::Internal))
+            .await
+            .unwrap();
+        // Not "photos": another workspace may have a bucket of the same name.
+        assert_eq!(backend.bucket, "bkt-1");
+        assert_eq!(backend.endpoint, "http://garage:3900");
+        assert!(backend.is_resignable());
     }
 
     #[tokio::test]
-    async fn a_registered_bucket_resolves() {
-        let resolver =
-            InMemoryBackendResolver::new().with_backend("bkt-1", backend(BucketMode::Internal));
-        assert_eq!(
-            resolver.resolve_backend("bkt-1").await.unwrap(),
-            backend(BucketMode::Internal)
-        );
+    async fn external_modes_are_refused_rather_than_served_from_internal_storage() {
+        let resolver = InternalBackendResolver::new(engine());
+        for mode in [BucketMode::External, BucketMode::ExternalEncrypted] {
+            let err = resolver.resolve_backend(&bucket(mode)).await.unwrap_err();
+            assert!(matches!(err, GatewayError::NotImplemented(_)), "{err:?}");
+        }
     }
 
     #[test]
     fn only_the_unencrypted_modes_are_resignable() {
-        assert!(backend(BucketMode::Internal).is_resignable());
-        assert!(backend(BucketMode::External).is_resignable());
-        assert!(!backend(BucketMode::ExternalEncrypted).is_resignable());
+        let resolver = InternalBackendResolver::new(engine());
+        let mut backend = resolver.backend_for("bkt-1");
+        assert!(backend.is_resignable());
+        backend.mode = BucketMode::External;
+        assert!(backend.is_resignable());
+        backend.mode = BucketMode::ExternalEncrypted;
+        assert!(!backend.is_resignable());
+    }
+
+    #[test]
+    fn backend_credentials_never_reach_a_debug_log() {
+        let rendered = format!(
+            "{:?}",
+            InternalBackendResolver::new(engine()).backend_for("b")
+        );
+        assert!(!rendered.contains("super-secret"), "{rendered}");
+        assert!(!rendered.contains("GK0000"), "{rendered}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!format!("{:?}", engine()).contains("super-secret"));
     }
 }

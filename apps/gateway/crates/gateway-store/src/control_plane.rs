@@ -1,0 +1,291 @@
+//! Reads of the control-plane read interface, cached.
+//!
+//! The gateway sees three relations and nothing else — `gateway_service_accounts`,
+//! `gateway_buckets`, `gateway_policy_rules` — which the control plane exposes as views
+//! over its own tables. These queries are the whole of the data plane's coupling to the
+//! control-plane schema. `apps/gateway/tests/fixtures/control-plane-contract.sql` is the
+//! same interface standing alone, for tests.
+//!
+//! Every lookup goes through a moka cache whose entries — including "no such thing" —
+//! expire after `ttl`. Caching negatives matters as much as caching hits: without it a
+//! client looping on a revoked credential turns every retry into a database round trip.
+//!
+//! The TTL is also how long a console change takes to reach the data plane.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use moka::future::Cache;
+use sqlx::postgres::{PgPoolOptions, PgRow};
+use sqlx::{PgPool, Row};
+
+use gateway_auth::iam::{BucketStore, ServiceAccount, ServiceAccountStore};
+use gateway_core::{Bucket, BucketMode, GatewayError};
+use gateway_policy::{PolicyRule, PolicyStore};
+
+/// Postgres rows render their timestamps to exactly the form `ListBuckets` needs, so the
+/// gateway never has to carry a date library.
+const ISO8601: &str = r#"YYYY-MM-DD"T"HH24:MI:SS.MS"Z""#;
+
+#[derive(Debug, Clone)]
+pub struct StoreConfig {
+    pub database_url: String,
+    pub max_connections: u32,
+    pub ttl: Duration,
+    pub max_entries: u64,
+    pub connect_timeout: Duration,
+}
+
+/// The gateway's read-only view of the control plane.
+pub struct PostgresControlPlane {
+    pool: PgPool,
+    service_accounts: Cache<String, Option<Arc<ServiceAccount>>>,
+    buckets_by_name: Cache<(String, String), Option<Arc<Bucket>>>,
+    buckets_by_workspace: Cache<String, Arc<Vec<Arc<Bucket>>>>,
+    policies: Cache<String, Arc<Vec<PolicyRule>>>,
+}
+
+impl std::fmt::Debug for PostgresControlPlane {
+    /// The connection string carries the database password; it must never be printable.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresControlPlane")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PostgresControlPlane {
+    pub async fn connect(config: &StoreConfig) -> Result<Self, GatewayError> {
+        let pool = PgPoolOptions::new()
+            .max_connections(config.max_connections)
+            .acquire_timeout(config.connect_timeout)
+            .connect(&config.database_url)
+            .await
+            .map_err(|e| {
+                // The URL is not interpolated: it holds the database password.
+                GatewayError::Config(format!(
+                    "cannot connect to the control-plane database: {}",
+                    e
+                ))
+            })?;
+
+        Ok(Self::with_pool(pool, config.ttl, config.max_entries))
+    }
+
+    pub fn with_pool(pool: PgPool, ttl: Duration, max_entries: u64) -> Self {
+        // A closure cannot be generic over the cache's value type, so the builder is
+        // spelled out once per cache.
+        macro_rules! cache {
+            () => {
+                Cache::builder()
+                    .time_to_live(ttl)
+                    .max_capacity(max_entries)
+                    .build()
+            };
+        }
+        Self {
+            pool,
+            service_accounts: cache!(),
+            buckets_by_name: cache!(),
+            buckets_by_workspace: cache!(),
+            policies: cache!(),
+        }
+    }
+
+    /// Fail fast at startup rather than on the first client request.
+    pub async fn ping(&self) -> Result<(), GatewayError> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(store_error)
+    }
+
+    async fn load_service_account(
+        &self,
+        sa_id: &str,
+    ) -> Result<Option<Arc<ServiceAccount>>, GatewayError> {
+        let row = sqlx::query(
+            "SELECT id, workspace_id, salt, enabled FROM gateway_service_accounts WHERE id = $1",
+        )
+        .bind(sa_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(store_error)?;
+
+        Ok(row.map(|row| {
+            Arc::new(ServiceAccount {
+                id: row.get("id"),
+                workspace_id: row.get("workspace_id"),
+                salt: row.get("salt"),
+                enabled: row.get("enabled"),
+            })
+        }))
+    }
+
+    async fn load_bucket(
+        &self,
+        workspace_id: &str,
+        name: &str,
+    ) -> Result<Option<Arc<Bucket>>, GatewayError> {
+        let row = sqlx::query(&format!(
+            "SELECT id, name, workspace_id, mode, back_storage_id, backend_bucket, \
+                    to_char(created_at AT TIME ZONE 'UTC', '{ISO8601}') AS created_at \
+             FROM gateway_buckets WHERE workspace_id = $1 AND name = $2"
+        ))
+        .bind(workspace_id)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(store_error)?;
+
+        row.map(bucket_from_row).transpose()
+    }
+
+    async fn load_workspace_buckets(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Arc<Vec<Arc<Bucket>>>, GatewayError> {
+        let rows = sqlx::query(&format!(
+            "SELECT id, name, workspace_id, mode, back_storage_id, backend_bucket, \
+                    to_char(created_at AT TIME ZONE 'UTC', '{ISO8601}') AS created_at \
+             FROM gateway_buckets WHERE workspace_id = $1 ORDER BY name"
+        ))
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store_error)?;
+
+        rows.into_iter()
+            .map(bucket_from_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Arc::new)
+    }
+
+    async fn load_policies(&self, sa_id: &str) -> Result<Arc<Vec<PolicyRule>>, GatewayError> {
+        let rows = sqlx::query(
+            "SELECT subject, object, action, effect, conditions::text AS conditions \
+             FROM gateway_policy_rules WHERE subject = $1",
+        )
+        .bind(sa_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store_error)?;
+
+        let rules = rows
+            .into_iter()
+            .map(|row| {
+                let conditions: Option<String> = row.get("conditions");
+                let conditions = conditions
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|e| {
+                        GatewayError::Policy(format!("unreadable policy conditions: {}", e))
+                    })?;
+                Ok(PolicyRule {
+                    subject: row.get("subject"),
+                    object: row.get("object"),
+                    action: row.get("action"),
+                    effect: row.get("effect"),
+                    conditions,
+                })
+            })
+            .collect::<Result<Vec<_>, GatewayError>>()?;
+
+        Ok(Arc::new(rules))
+    }
+}
+
+#[async_trait]
+impl ServiceAccountStore for PostgresControlPlane {
+    async fn resolve_sa(&self, sa_id: &str) -> Result<Arc<ServiceAccount>, GatewayError> {
+        let key = sa_id.to_string();
+        let found = self
+            .service_accounts
+            .try_get_with(key, self.load_service_account(sa_id))
+            .await
+            .map_err(unwrap_cached)?;
+
+        match found {
+            // A disabled account is refused here, with the same error an unknown one
+            // gets, so the data plane cannot be used to tell them apart.
+            Some(sa) if sa.enabled => Ok(sa),
+            _ => Err(GatewayError::InvalidAccessKey),
+        }
+    }
+}
+
+#[async_trait]
+impl BucketStore for PostgresControlPlane {
+    async fn resolve_bucket(
+        &self,
+        workspace_id: &str,
+        name: &str,
+    ) -> Result<Arc<Bucket>, GatewayError> {
+        let key = (workspace_id.to_string(), name.to_string());
+        self.buckets_by_name
+            .try_get_with(key, self.load_bucket(workspace_id, name))
+            .await
+            .map_err(unwrap_cached)?
+            .ok_or_else(|| GatewayError::NoSuchBucket(name.to_string()))
+    }
+
+    async fn list_buckets(&self, workspace_id: &str) -> Result<Vec<Arc<Bucket>>, GatewayError> {
+        let buckets = self
+            .buckets_by_workspace
+            .try_get_with(
+                workspace_id.to_string(),
+                self.load_workspace_buckets(workspace_id),
+            )
+            .await
+            .map_err(unwrap_cached)?;
+        Ok(buckets.as_ref().clone())
+    }
+}
+
+#[async_trait]
+impl PolicyStore for PostgresControlPlane {
+    async fn rules_for_subject(&self, subject: &str) -> Result<Vec<PolicyRule>, GatewayError> {
+        let rules = self
+            .policies
+            .try_get_with(subject.to_string(), self.load_policies(subject))
+            .await
+            .map_err(unwrap_cached)?;
+        Ok(rules.as_ref().clone())
+    }
+}
+
+fn bucket_from_row(row: PgRow) -> Result<Arc<Bucket>, GatewayError> {
+    let mode: String = row.get("mode");
+    let mode = BucketMode::parse(&mode).ok_or_else(|| {
+        // A mode the gateway does not know is not a mode it can serve safely.
+        GatewayError::Store(format!("unknown bucket mode '{}'", mode))
+    })?;
+
+    Ok(Arc::new(Bucket {
+        id: row.get("id"),
+        name: row.get("name"),
+        workspace_id: row.get("workspace_id"),
+        mode,
+        back_storage_id: row.get("back_storage_id"),
+        backend_bucket: row.get("backend_bucket"),
+        created_at: row.get("created_at"),
+    }))
+}
+
+/// Database failures are transport failures: a 503 the client may retry, never a denial.
+fn store_error(err: sqlx::Error) -> GatewayError {
+    tracing::error!(error = %err, "control-plane query failed");
+    GatewayError::Store(err.to_string())
+}
+
+/// moka hands a failed initializer back as an `Arc`, shared by every caller that waited
+/// on it. Rebuild the variant so callers can still match on it.
+fn unwrap_cached(err: Arc<GatewayError>) -> GatewayError {
+    match err.as_ref() {
+        GatewayError::Store(detail) => GatewayError::Store(detail.clone()),
+        GatewayError::Policy(detail) => GatewayError::Policy(detail.clone()),
+        other => GatewayError::Store(other.to_string()),
+    }
+}

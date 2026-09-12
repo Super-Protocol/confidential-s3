@@ -7,7 +7,7 @@ use std::env;
 
 use tracing_subscriber::EnvFilter;
 
-use crate::config::Config;
+use crate::config::{process_env, Config};
 
 const DEFAULT_CONFIG_PATH: &str = "gateway.yaml";
 
@@ -22,17 +22,20 @@ async fn main() -> anyhow::Result<()> {
         .or_else(|| env::var("GATEWAY_CONFIG").ok())
         .unwrap_or_else(|| DEFAULT_CONFIG_PATH.to_string());
 
+    // Running with no file at all is legitimate: every required value can come from the
+    // environment, which is how the Helm chart supplies them.
     let config = match Config::load(&path) {
         Ok(config) => config,
         Err(err) if !std::path::Path::new(&path).exists() => {
-            tracing::warn!(%err, "no config file at {path}; starting with defaults");
-            Config::from_yaml("{}")?
+            tracing::info!(%err, "no config file at {path}; taking everything from defaults and the environment");
+            Config::default()
         }
         Err(err) => return Err(err.into()),
     };
 
-    let addr = config.server.bind_addr();
-    let app = server::build(&config)?;
+    let resolved = config.resolve(&process_env)?;
+    let addr = resolved.server.bind_addr();
+    let app = server::build_resolved(&resolved).await?;
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("gateway listening on {addr}");
