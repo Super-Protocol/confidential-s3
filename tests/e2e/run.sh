@@ -64,6 +64,17 @@ wait_for() {
   return 1
 }
 
+# A gateway left over from another run — this repository has more than one worktree, and
+# the port below is fixed because the config file names it — answers here and passes the
+# readiness check, leaving the suite driving someone else's engine credential. Refuse
+# instead of failing later with an unrecognizable error.
+if (exec 3<>"/dev/tcp/127.0.0.1/${E2E_GATEWAY_PORT}") 2>/dev/null; then
+  exec 3<&- 3>&-
+  echo "port ${E2E_GATEWAY_PORT} is already in use; another gateway is running there." >&2
+  echo "stop it before running this suite." >&2
+  exit 1
+fi
+
 log 'starting postgres and garage'
 "${COMPOSE[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
 "${COMPOSE[@]}" up -d
@@ -100,6 +111,12 @@ garage_cli key allow --create-bucket "${ENGINE_ACCESS_KEY}"
 log 'applying the control-plane contract and seed'
 psql_cli < "${REPO_ROOT}/apps/gateway/tests/fixtures/control-plane-contract.sql"
 psql_cli < "${E2E_DIR}/seed.sql"
+
+# The suite imports `@confidential-s3/contracts`, which resolves to its compiled `dist`.
+# A fresh clone — and every CI run of this job — has none, so building it is part of the
+# bring-up rather than something the caller is expected to have remembered.
+log 'building the contracts package'
+pnpm --dir "${REPO_ROOT}" --filter @confidential-s3/contracts build
 
 log 'building the gateway'
 cargo build --manifest-path "${REPO_ROOT}/apps/gateway/Cargo.toml" -p gateway
