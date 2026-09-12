@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { open, SealedValueError, seal } from './sealed-value';
+import vectors from '../fixtures/sealed-value-vectors.json' with { type: 'json' };
+import { open, SealedValueError, type SealPurpose, seal } from './sealed-value';
 
 const key = randomBytes(32);
 
@@ -54,5 +55,34 @@ describe('sealed values', () => {
     expect(() => open(key, 'bucket.kek', 'nonsense')).toThrow(SealedValueError);
     expect(() => open(key, 'bucket.kek', 'v2:bucket.kek:abcd')).toThrow(/unsupported sealed-value version/);
     expect(() => open(key, 'bucket.kek', 'v1:bucket.kek:AAAA')).toThrow(/truncated/);
+  });
+});
+
+/**
+ * The same file the gateway's Rust implementation is tested against. Every ciphertext
+ * here was produced by this implementation, so a change that breaks the format breaks
+ * this suite first and the gateway's second — rather than in production, on a bucket
+ * nobody can read any more.
+ */
+describe('the cross-language vectors', () => {
+  const masterKey = Buffer.from(vectors.masterKey, 'hex');
+
+  for (const vector of vectors.open) {
+    it(`opens: ${vector.name}`, () => {
+      expect(open(masterKey, vector.purpose as SealPurpose, vector.sealed)).toBe(vector.plaintext);
+    });
+  }
+
+  for (const vector of vectors.reject) {
+    it(`refuses: ${vector.name} — ${vector.why}`, () => {
+      expect(() => open(masterKey, vector.purpose as SealPurpose, vector.sealed)).toThrow(SealedValueError);
+    });
+  }
+
+  it('seals into something this implementation can open again', () => {
+    for (const vector of vectors.open) {
+      const resealed = seal(masterKey, vector.purpose as SealPurpose, vector.plaintext);
+      expect(open(masterKey, vector.purpose as SealPurpose, resealed)).toBe(vector.plaintext);
+    }
   });
 });

@@ -10,8 +10,10 @@ directory rather than keeping private copies that drift.
 | `policy/rule.schema.json` | One grant, as stored and as handed to the engine | Control plane validation, `src/policy.ts` types |
 | `policy/conditions.schema.json` | Declarative confinement, ADR-001 §8 simple mode | Console policy editor, control plane validation |
 | `fixtures/access-key-vectors.json` | Access-key envelope and secret-key vectors | Rust *and* TypeScript unit tests |
+| `fixtures/sealed-value-vectors.json` | Sealed-value envelope vectors | Rust *and* TypeScript unit tests |
 | `src/access-key.ts` | Envelope encode/decode, secret-key derivation | Control plane, console |
 | `src/policy.ts` | Rule and condition types, object-path helper | Control plane, console |
+| `src/sealed-value.ts` | At-rest envelope for back-storage credentials and bucket KEKs | Control plane; the gateway reimplements it in Rust |
 
 ## Why the vectors matter
 
@@ -22,6 +24,13 @@ There is no way to make that one implementation, so instead both are tested agai
 envelope, `secretKeys` for `HMAC-SHA256(salt, access_key)`. Change the format on one side
 only and the other side's test suite fails, which is the cheapest possible version of a
 cross-language contract test.
+
+The same goes for sealed values (`docs/contracts/control-plane-state.md`): the control
+plane seals a back storage's credentials, the gateway opens them to reach the backend.
+`fixtures/sealed-value-vectors.json` carries ciphertexts this side produced and the
+gateway must decrypt, plus the malformed ones both sides must refuse. The failure this
+prevents is the expensive kind — a deployment that starts cleanly and cannot read a
+single external bucket.
 
 ## This package is built, not consumed as source
 

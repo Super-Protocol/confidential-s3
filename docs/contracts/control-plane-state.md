@@ -39,6 +39,11 @@ The gateway's role is granted `SELECT` on these three views and on nothing else.
 cannot read `users.password_hash`, and it cannot read a back-storage row except through
 `gateway_buckets`.
 
+Keeping the two sides in step is a test, not a convention: the control plane's
+`gateway-views` integration suite asserts the real views' column set against
+`apps/gateway/tests/fixtures/control-plane-contract.sql`, the standalone copy the
+gateway's own tests run on.
+
 ```sql
 CREATE ROLE confidential_s3_gateway LOGIN PASSWORD :'gateway_password';
 GRANT CONNECT ON DATABASE confidential_s3 TO confidential_s3_gateway;
@@ -77,6 +82,18 @@ backend. Feeds `BucketResolver::resolve_bucket` and the routing that follows it.
 | `wrapped_kek` | bucket KEK sealed under the master key; set only for `external_encrypted` |
 | `endpoint`, `region`, `force_path_style` | the registered backend; NULL for `internal` |
 | `access_key_id_enc`, `secret_access_key_enc` | sealed backend credentials (below) |
+| `back_storage_id` | text; which registered storage, NULL for `internal` |
+| `created_at` | what `ListBuckets` renders as `<CreationDate>` |
+
+`force_path_style` decides how the gateway addresses the backend: `true` keeps the
+bucket in the path (MinIO, Garage, most S3-compatible services), `false` makes it the
+first label of the host (`https://<bucket>.<endpoint host>/<key>`, which AWS S3 prefers).
+It is independent of how the *client* addressed the gateway.
+
+The gateway's view of a bucket and its view of that bucket's credentials are two
+separate reads with two separate caches: the `Bucket` record the rest of the data plane
+passes around carries no credential at all, and only the proxy resolving a route ever
+holds one.
 
 ### `gateway_policy_rules`
 
@@ -131,10 +148,13 @@ v1:<purpose>:<base64url(iv ‖ tag ‖ ciphertext)>        iv 12 bytes, tag 16 b
 `confidential-s3/v1/<purpose>`. Both halves matter: a ciphertext lifted from one column
 into another fails to authenticate instead of decrypting into the wrong meaning.
 
-The reference implementation is `apps/api/src/crypto/sealed-value.ts`. The gateway needs
-to open these to reach an external backend; when it does, that implementation belongs
-beside this document with vectors both sides test against, the way
-`fixtures/access-key-vectors.json` pins the credential format.
+There are two implementations — `contracts/src/sealed-value.ts` for the control plane and
+`apps/gateway/crates/gateway-core/src/sealed.rs` for the gateway — and both are tested
+against `contracts/fixtures/sealed-value-vectors.json`, the way
+`fixtures/access-key-vectors.json` pins the credential format. The gateway takes the same
+master key the control plane holds, from `MASTER_KEY`; a deployment where the two differ
+starts cleanly and then cannot open a single external bucket, so the gateway requires the
+key at startup rather than on the first external request.
 
 ## Open
 

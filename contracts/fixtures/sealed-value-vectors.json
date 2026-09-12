@@ -1,0 +1,75 @@
+{
+  "$comment": "Cross-language test vectors for the sealed-value envelope of docs/contracts/control-plane-state.md. Both the control plane's TypeScript implementation (contracts/src/sealed-value.ts) and the gateway's Rust one (apps/gateway/crates/gateway-core/src/sealed.rs) are tested against this file, so the two cannot drift. Wire format: v1:<purpose>:<base64url(iv[12] || tag[16] || ciphertext)>, AES-256-GCM under the master key with 'confidential-s3/v1/<purpose>' as additional authenticated data. masterKey is hex; it is test material and seals nothing real. The ciphertexts in 'open' were produced by the TypeScript implementation; both sides must decrypt them to the given plaintext, and both must refuse every entry in 'reject'.",
+  "masterKey": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "aadPrefix": "confidential-s3/v1/",
+  "open": [
+    {
+      "name": "a backend access key id",
+      "purpose": "back_storage.access_key_id",
+      "plaintext": "AKIAIOSFODNN7EXAMPLE",
+      "sealed": "v1:back_storage.access_key_id:FnZzjUtG9SQRA0bnXbccb8F4VN3-RTDGOKxBn_47qEr4Wo4ZwJuAFqfX-mKhCsop"
+    },
+    {
+      "name": "a backend secret access key",
+      "purpose": "back_storage.secret_access_key",
+      "plaintext": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      "sealed": "v1:back_storage.secret_access_key:G72aKECmjPQ9bZqzDXLmuv3XtmA4kFN9SjjVU8-sYaraTK3i8Whi5-lDZmrw1AZqdmOKwjyrxFfWl-BykKNzIirlh-I"
+    },
+    {
+      "name": "an empty value",
+      "purpose": "back_storage.access_key_id",
+      "plaintext": "",
+      "sealed": "v1:back_storage.access_key_id:BrVSW5vDvF5y5JNRyJCpwo8u5zHbvxOwUEehLw"
+    },
+    {
+      "name": "a bucket kek",
+      "purpose": "bucket.kek",
+      "plaintext": "DbFqi7+m2u1xJ1nnfmwlxV1tcSlkqi/LopcXS5lyLuY=",
+      "sealed": "v1:bucket.kek:CZYE6caqq5cu7s7wZq9gritonNisFpRiOSNMXG90VJoTZ-oKQibmHogkSiVRnyPPWxE_ZTY7c_eQbLygSo8G1AJePUZ1PKQS"
+    },
+    {
+      "name": "a non-ASCII value",
+      "purpose": "bucket.kek",
+      "plaintext": "ключ-é✓",
+      "sealed": "v1:bucket.kek:_blbG5WZFCf9Hii2sAoxS-U7fOqeTz_0-Y6MtN9T6Hik8adEkVPXiIeh"
+    }
+  ],
+  "reject": [
+    {
+      "name": "sealed for another purpose",
+      "purpose": "back_storage.secret_access_key",
+      "sealed": "v1:back_storage.access_key_id:clWgI4-wWcgzPjnIXyIysX4KsrWqbORQPAfB8lnEDmmDHcqcGGf_8iY3n5DMztVZ",
+      "why": "the visible purpose label does not match the one asked for"
+    },
+    {
+      "name": "purpose label edited to match",
+      "purpose": "back_storage.secret_access_key",
+      "sealed": "v1:back_storage.secret_access_key:clWgI4-wWcgzPjnIXyIysX4KsrWqbORQPAfB8lnEDmmDHcqcGGf_8iY3n5DMztVZ",
+      "why": "the purpose is also the AAD, so relabelling breaks authentication"
+    },
+    {
+      "name": "ciphertext tampered with",
+      "purpose": "bucket.kek",
+      "sealed": "v1:bucket.kek:cP7rKzW1rEdSiTT7m4kA1tXGhNHR4XsYhu4IukvcVg",
+      "why": "the GCM tag no longer covers the ciphertext"
+    },
+    {
+      "name": "unknown version",
+      "purpose": "bucket.kek",
+      "sealed": "v2:bucket.kek:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "why": "only v1 exists"
+    },
+    {
+      "name": "not three fields",
+      "purpose": "bucket.kek",
+      "sealed": "v1:bucket.kek",
+      "why": "malformed"
+    },
+    {
+      "name": "shorter than an iv and a tag",
+      "purpose": "bucket.kek",
+      "sealed": "v1:bucket.kek:AAAA",
+      "why": "truncated"
+    }
+  ]
+}

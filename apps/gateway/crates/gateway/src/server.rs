@@ -38,7 +38,7 @@ use gateway_core::{
 };
 use gateway_policy::{PolicyEngine, PolicyStore, S3_POLICY_PACKAGE};
 use gateway_proxy::{
-    proxy_to_backend, BackendResolver, BucketProvisioner, InternalBackendResolver,
+    proxy_to_backend, BackendResolver, BucketProvisioner, ControlPlaneBackendResolver,
 };
 use gateway_store::{PostgresControlPlane, StoreConfig};
 
@@ -109,6 +109,7 @@ pub async fn build_resolved(config: &ResolvedConfig) -> Result<Router, GatewayEr
             connect_timeout: std::time::Duration::from_secs(
                 config.database.connect_timeout_seconds,
             ),
+            master_key: config.master_key.clone(),
         })
         .await?,
     );
@@ -133,7 +134,10 @@ pub async fn build_resolved(config: &ResolvedConfig) -> Result<Router, GatewayEr
         )),
         buckets: control_plane.clone(),
         policy_store: control_plane.clone(),
-        backends: Arc::new(InternalBackendResolver::new(config.engine.clone())),
+        backends: Arc::new(ControlPlaneBackendResolver::new(
+            config.engine.clone(),
+            control_plane.clone(),
+        )),
         provisioner: Arc::new(BucketProvisioner::new(
             std::time::Duration::from_secs(config.engine_settings.provision_ttl_seconds),
             config.engine_settings.provision_max_entries,
@@ -340,7 +344,7 @@ mod tests {
     use gateway_auth::sigv4::signature::{derive_secret_key, sign_s3_request, SigningParams};
     use gateway_core::BucketMode;
     use gateway_policy::{InMemoryPolicyStore, PolicyRule};
-    use gateway_proxy::InternalEngine;
+    use gateway_proxy::{BackStorage, InMemoryBackStorages, InternalEngine};
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
 
@@ -349,20 +353,39 @@ mod tests {
     const SALT: &str = "per-service-account-salt";
     const HOST: &str = "s3.confidential.local";
 
-    /// A stand-in storage engine that records what reached it and always answers 200.
+    /// A stand-in storage backend that records what reached it and always answers 200.
+    ///
+    /// Stands in for the internal engine and, in the external-mode tests, for a
+    /// registered back storage — the gateway talks to both the same way.
     struct FakeEngine {
         endpoint: String,
         seen: Arc<Mutex<Vec<String>>>,
+        /// The access key id of the credential each request was signed with. Which key
+        /// reached which backend is the whole question in external mode.
+        signers: Arc<Mutex<Vec<String>>>,
         calls: Arc<AtomicUsize>,
+    }
+
+    /// `AWS4-HMAC-SHA256 Credential=GK1/20260911/…` → `GK1`.
+    fn signer_of(headers: &axum::http::HeaderMap) -> String {
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|value| value.split("Credential=").nth(1))
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or("<unsigned>")
+            .to_string()
     }
 
     async fn fake_engine() -> FakeEngine {
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let signers = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::new(AtomicUsize::new(0));
-        let (s, c) = (seen.clone(), calls.clone());
+        let (s, k, c) = (seen.clone(), signers.clone(), calls.clone());
 
         let app = Router::new().fallback(any(move |req: Request| {
             let s = s.clone();
+            let k = k.clone();
             let c = c.clone();
             async move {
                 c.fetch_add(1, Ordering::SeqCst);
@@ -374,6 +397,7 @@ mod tests {
                 s.lock()
                     .unwrap()
                     .push(format!("{} {}{}", req.method(), req.uri().path(), query));
+                k.lock().unwrap().push(signer_of(req.headers()));
                 "engine-ok"
             }
         }));
@@ -387,6 +411,7 @@ mod tests {
         FakeEngine {
             endpoint: format!("http://{}", addr),
             seen,
+            signers,
             calls,
         }
     }
@@ -412,6 +437,32 @@ mod tests {
         }
     }
 
+    /// A bucket in external mode: the bytes live on a registered back storage, under a
+    /// name the backend chose and the gateway did not.
+    fn external_bucket(workspace: &str, name: &str, id: &str) -> Bucket {
+        Bucket {
+            mode: BucketMode::External,
+            back_storage_id: Some("bs-1".into()),
+            backend_bucket: Some(BACKEND_BUCKET.into()),
+            ..bucket(workspace, name, id)
+        }
+    }
+
+    /// What the workspace admin registered, as the control plane hands it over: the
+    /// backend's endpoint and its own credential, already unsealed.
+    const BACKEND_BUCKET: &str = "their-bucket";
+    const BACKEND_ACCESS_KEY: &str = "AKIAEXTERNAL";
+
+    fn back_storage(endpoint: &str) -> BackStorage {
+        BackStorage {
+            endpoint: endpoint.to_string(),
+            region: "eu-central-1".into(),
+            force_path_style: true,
+            access_key_id: BACKEND_ACCESS_KEY.into(),
+            secret_access_key: "external-secret".into(),
+        }
+    }
+
     fn iam() -> InMemoryIam {
         InMemoryIam::new()
             .with_service_account(gateway_auth::ServiceAccount {
@@ -423,6 +474,7 @@ mod tests {
             .with_bucket(bucket("ws-1", "photos", "bkt-1"))
             .with_bucket(bucket("ws-1", "locked", "bkt-2"))
             .with_bucket(bucket("ws-2", "theirs", "bkt-3"))
+            .with_bucket(external_bucket("ws-1", "outsourced", "bkt-4"))
     }
 
     /// What the control plane materializes for a service account granted read, write and
@@ -438,25 +490,48 @@ mod tests {
                     .iter()
                     .map(|action| PolicyRule::allow("sa-1", "/s3/bkt-3/**", action)),
             )
+            .chain(
+                ["read", "write", "delete", "list"]
+                    .iter()
+                    .map(|action| PolicyRule::allow("sa-1", "/s3/bkt-4/**", action)),
+            )
             .collect()
     }
 
-    fn state_with(engine: &FakeEngine, rules: Vec<PolicyRule>) -> AppState {
+    const ENGINE_ACCESS_KEY: &str = "GK1";
+
+    /// The gateway with its internal engine and the external bucket's back storage on
+    /// two different servers, so a request landing on the wrong one is visible.
+    fn state_with_external(
+        engine: &FakeEngine,
+        external: &FakeEngine,
+        rules: Vec<PolicyRule>,
+    ) -> AppState {
         let iam = Arc::new(iam());
         AppState::new(AppStateParts {
             authenticator: Arc::new(SigV4Authenticator::new(iam.clone(), None, vec![])),
             buckets: iam,
             policy_store: Arc::new(InMemoryPolicyStore::new(rules)),
-            backends: Arc::new(InternalBackendResolver::new(InternalEngine {
-                endpoint: engine.endpoint.clone(),
-                access_key: "GK1".into(),
-                secret_key: "SK1".into(),
-                region: "garage".into(),
-            })),
+            backends: Arc::new(ControlPlaneBackendResolver::new(
+                InternalEngine {
+                    endpoint: engine.endpoint.clone(),
+                    access_key: ENGINE_ACCESS_KEY.into(),
+                    secret_key: "SK1".into(),
+                    region: "garage".into(),
+                },
+                Arc::new(
+                    InMemoryBackStorages::new()
+                        .with_bucket("bkt-4", back_storage(&external.endpoint)),
+                ),
+            )),
             provisioner: Arc::new(BucketProvisioner::new(Duration::from_secs(60), 100)),
             readiness: Arc::new(AlwaysReady),
         })
         .unwrap()
+    }
+
+    fn state_with(engine: &FakeEngine, rules: Vec<PolicyRule>) -> AppState {
+        state_with_external(engine, engine, rules)
     }
 
     fn granted(engine: &FakeEngine) -> AppState {
@@ -568,6 +643,95 @@ mod tests {
             engine.seen.lock().unwrap().as_slice(),
             ["PUT /bkt-1", "GET /bkt-1/2026/a.jpg"]
         );
+    }
+
+    #[tokio::test]
+    async fn an_external_bucket_is_served_from_its_registered_backend_not_the_engine() {
+        let engine = fake_engine().await;
+        let external = fake_engine().await;
+        let state = state_with_external(&engine, &external, default_rules());
+
+        let (status, body) = send(state, signed("GET", "/outsourced/2026/a.jpg", "", "sa-1")).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "engine-ok");
+        // The backend's own name for the bucket, not the client's name and not the
+        // gateway's id: external mode exists to serve content that is already there.
+        assert_eq!(
+            external.seen.lock().unwrap().as_slice(),
+            ["GET /their-bucket/2026/a.jpg"]
+        );
+        // The internal engine never hears about it — including no CreateBucket. The
+        // backend belongs to the tenant; the gateway does not create buckets in it.
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_external_request_is_signed_with_the_backends_credential_not_the_engines() {
+        let engine = fake_engine().await;
+        let external = fake_engine().await;
+        let state = state_with_external(&engine, &external, default_rules());
+
+        send(
+            state.clone(),
+            signed("GET", "/outsourced/a.jpg", "", "sa-1"),
+        )
+        .await;
+        send(state, signed("GET", "/photos/a.jpg", "", "sa-1")).await;
+
+        assert_eq!(
+            external.signers.lock().unwrap().as_slice(),
+            [BACKEND_ACCESS_KEY]
+        );
+        // The caller's own key reaches neither: it is stripped and the request re-signed.
+        assert!(engine
+            .signers
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|signer| signer == ENGINE_ACCESS_KEY));
+    }
+
+    #[tokio::test]
+    async fn the_multipart_sequence_survives_the_trip_to_an_external_backend() {
+        let engine = fake_engine().await;
+        let external = fake_engine().await;
+        let state = state_with_external(&engine, &external, default_rules());
+
+        for (method, path, query) in [
+            ("POST", "/outsourced/big.bin", "uploads="),
+            ("PUT", "/outsourced/big.bin", "partNumber=1&uploadId=u1"),
+            ("POST", "/outsourced/big.bin", "uploadId=u1"),
+        ] {
+            let (status, _) = send(state.clone(), signed(method, path, query, "sa-1")).await;
+            assert_eq!(status, StatusCode::OK, "{method} {path}?{query}");
+        }
+
+        let seen = external.seen.lock().unwrap();
+        assert_eq!(
+            seen.as_slice(),
+            [
+                "POST /their-bucket/big.bin?uploads=",
+                "PUT /their-bucket/big.bin?partNumber=1&uploadId=u1",
+                "POST /their-bucket/big.bin?uploadId=u1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_external_bucket_is_authorized_exactly_like_an_internal_one() {
+        // Routing changes where the bytes go, never who may reach them.
+        let engine = fake_engine().await;
+        let external = fake_engine().await;
+        let (status, body) = send(
+            state_with_external(&engine, &external, vec![]),
+            signed("GET", "/outsourced/a.jpg", "", "sa-1"),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&body), "AccessDenied");
+        assert_eq!(external.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

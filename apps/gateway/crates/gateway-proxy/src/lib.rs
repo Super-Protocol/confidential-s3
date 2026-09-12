@@ -4,9 +4,9 @@
 //! Ported from `swarm-cloud/apps/swarm-gatekeeper/src/proxy/` at commit
 //! `259044550e80cc04dfbc50ea46290082989e4979`.
 //!
-//! Stage 2 carries the **internal** bucket mode of ADR-001 §3. **external** is stage 3,
-//! and **external-encrypted** needs the object index and the chunked AES-256-GCM layer,
-//! so it lands with them.
+//! Carries the **internal** and **external** bucket modes of ADR-001 §3.
+//! **external-encrypted** needs the object index and the chunked AES-256-GCM layer, so
+//! it lands with them.
 
 pub mod backend;
 mod exact_len_body;
@@ -14,6 +14,9 @@ pub mod forwarder;
 pub mod provision;
 pub mod s3_resign;
 
-pub use backend::{BackendResolver, InternalBackendResolver, InternalEngine, ResolvedBackend};
+pub use backend::{
+    BackStorage, BackStorageStore, BackendResolver, ControlPlaneBackendResolver,
+    InMemoryBackStorages, InternalEngine, ResolvedBackend,
+};
 pub use provision::BucketProvisioner;
 pub use s3_resign::proxy_to_backend;

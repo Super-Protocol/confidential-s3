@@ -5,7 +5,13 @@
     "moduleResolution": "bundler",
     "noEmit": true,
     "resolveJsonModule": true,
+    "allowJs": true,
     "types": ["node", "vitest/globals"]
   },
-  "include": ["src/**/*.ts", "vitest.config.mts"]
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.mjs",
+    "vitest.config.mts",
+    "bootstrap-external.mjs"
+  ]
 }

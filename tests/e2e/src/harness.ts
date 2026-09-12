@@ -12,6 +12,7 @@
 
 import { S3Client } from '@aws-sdk/client-s3';
 import { deriveSecretKey, encodeAccessKey } from '@confidential-s3/contracts';
+import { EXTERNAL_BUCKETS } from './external-fixture.mjs';
 
 /** Ids seeded by `seed.sql`, repeated here so a spec can name what it is asserting on. */
 export const SEED = {
@@ -23,6 +24,25 @@ export const SEED = {
     otherTenantPhotos: 'b0000000-0000-4000-8000-000000000001',
   },
 } as const;
+
+/** The external buckets, seeded by `bootstrap-external.mjs` from the shared fixture. */
+export const EXTERNAL = Object.fromEntries(EXTERNAL_BUCKETS.map((bucket) => [bucket.name, bucket])) as Record<
+  'outsourced' | 'adopted' | 'sealed',
+  (typeof EXTERNAL_BUCKETS)[number]
+>;
+
+/**
+ * The buckets the object API is exercised against, one per mode that serves it.
+ *
+ * Everything in the v1 subset has to behave identically whichever it is: routing decides
+ * where the bytes land, and nothing else (ADR-001 §3). So the CRUD, multipart and
+ * presigned suites run twice, over this list, rather than testing external mode
+ * separately and hoping the two stayed in agreement.
+ */
+export const SERVED_BUCKETS = [
+  { mode: 'internal', bucket: 'photos' },
+  { mode: 'external', bucket: EXTERNAL.outsourced.name },
+] as const;
 
 /** The seeded service accounts and what each was granted. */
 export const ACCOUNTS = {
@@ -40,7 +60,7 @@ export const ACCOUNTS = {
 
 export const REGION = 'us-east-1';
 
-function endpoint(name: 'E2E_ENDPOINT' | 'E2E_GARAGE_ENDPOINT'): string {
+function endpoint(name: 'E2E_ENDPOINT' | 'E2E_GARAGE_ENDPOINT' | 'E2E_MINIO_ENDPOINT'): string {
   const value = process.env[name];
   if (!value) {
     throw new Error(`${name} is not set — run this suite through tests/e2e/run.sh`);
@@ -83,6 +103,25 @@ export function engineClient(): S3Client {
     credentials: {
       accessKeyId: process.env.E2E_ENGINE_ACCESS_KEY ?? '',
       secretAccessKey: process.env.E2E_ENGINE_SECRET_KEY ?? '',
+    },
+  });
+}
+
+/**
+ * A client talking straight to the external backend, as its owner would.
+ *
+ * This is the tenant's own view of their S3: it is how the suite puts content there
+ * before Confidential S3 has seen it, and how it checks that what went through the
+ * gateway really landed on the backend and not in the internal engine.
+ */
+export function backendClient(): S3Client {
+  return new S3Client({
+    region: 'us-east-1',
+    endpoint: endpoint('E2E_MINIO_ENDPOINT'),
+    forcePathStyle: true,
+    credentials: {
+      accessKeyId: process.env.E2E_MINIO_ACCESS_KEY ?? '',
+      secretAccessKey: process.env.E2E_MINIO_SECRET_KEY ?? '',
     },
   });
 }

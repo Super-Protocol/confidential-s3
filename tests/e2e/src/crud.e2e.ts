@@ -2,8 +2,12 @@
  * The v1 object API of ADR-001 §6, driven by the AWS SDK against the real gateway.
  *
  * Everything here goes through SigV4 verification, the policy decision and the re-sign
- * proxy, and lands in a real Garage — including the bucket itself, which does not exist
- * in the engine until the first request touches it.
+ * proxy, and lands in real storage — a real Garage for an internal bucket (including the
+ * bucket itself, which does not exist in the engine until the first request touches it),
+ * and a real MinIO standing in for somebody else's S3 for an external one.
+ *
+ * The whole file runs once per served bucket mode. That is the claim external mode has
+ * to meet: the same suite, the same assertions, a different backend.
  */
 
 import {
@@ -15,15 +19,16 @@ import {
   ListObjectsV2Command,
   PutObjectCommand,
 } from '@aws-sdk/client-s3';
-import { ACCOUNTS, body, clientFor, failure, filler } from './harness';
+import { ACCOUNTS, body, clientFor, failure, filler, SERVED_BUCKETS } from './harness';
 
 const s3 = clientFor(ACCOUNTS.full);
-const BUCKET = 'photos';
 
-describe('object CRUD against an internal bucket', () => {
-  it('creates the bucket in the engine on first use and stores an object', async () => {
-    // Nothing provisioned `photos` in Garage: internal buckets are "always available,
-    // no registration needed" (ADR-001 §3), so the gateway creates it on the way past.
+describe.each(SERVED_BUCKETS)('object CRUD against a $mode bucket', ({ bucket: BUCKET }) => {
+  it('stores an object and reads it back', async () => {
+    // For an internal bucket nothing provisioned it in Garage first: internal buckets
+    // are "always available, no registration needed" (ADR-001 §3), so the gateway
+    // creates it on the way past. For an external one the bucket is the tenant's and
+    // already exists — the gateway must not have created it.
     await s3.send(
       new PutObjectCommand({
         Bucket: BUCKET,
