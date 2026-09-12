@@ -10,6 +10,7 @@ import { AppConfigModule } from './config/config.module';
 import { CryptoModule } from './crypto/crypto.module';
 import { DbModule } from './db/db.module';
 import { HealthController } from './health/health.controller';
+import { ObjectsModule } from './objects/objects.module';
 import { ServiceAccountsModule } from './service-accounts/service-accounts.module';
 import { UsersModule } from './users/users.module';
 import { WorkspacesModule } from './workspaces/workspaces.module';
@@ -32,6 +33,7 @@ import { WorkspacesModule } from './workspaces/workspaces.module';
     UsersModule,
     BackStoragesModule,
     BucketsModule,
+    ObjectsModule,
     ServiceAccountsModule,
   ],
   controllers: [HealthController],

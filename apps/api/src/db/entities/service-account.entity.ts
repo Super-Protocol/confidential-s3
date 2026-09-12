@@ -44,6 +44,13 @@ export class ServiceAccount {
   @Column({ type: 'boolean' })
   enabled: boolean;
 
+  /**
+   * The console's own credential, created on demand so the file browser can reach the
+   * data plane. Hidden from the service-account API: it is the console's, not a user's.
+   */
+  @Column({ type: 'boolean', default: false })
+  system: boolean;
+
   @Column({ name: 'key_issued_at', type: 'timestamptz' })
   keyIssuedAt: Date;
 
