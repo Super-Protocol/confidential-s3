@@ -51,7 +51,8 @@ use gateway_crypto::{
 
 use crate::backend::ResolvedBackend;
 
-use aws_chunked::{declared_length, decode_aws_chunked, framing_of, BodyFraming};
+use aws_chunked::{declared_length, decode_aws_chunked, framing_of};
+use gateway_auth::sigv4::chunked::PayloadFraming;
 use index::{IndexedObject, IndexedPart, IndexedUpload, ListCursor, ListQuery, ObjectIndex};
 use keys::BucketKeyStore;
 use origin::{body_stream, collect, send, send_for_document, send_ok, OriginRequest};
@@ -667,8 +668,16 @@ impl EncryptedGateway {
 
         let raw = body_stream(body);
         let plaintext: gateway_crypto::ByteStream = match framing {
-            BodyFraming::Plain => raw,
-            BodyFraming::AwsChunked => Box::pin(decode_aws_chunked(raw)),
+            PayloadFraming::Plain => raw,
+            PayloadFraming::Unsigned => Box::pin(decode_aws_chunked(raw)),
+            // `framing_of` refuses this above. Matched explicitly rather than folded
+            // into the branch that decodes, so relaxing that refusal cannot silently
+            // start sealing bodies whose chunk chain nobody checked.
+            PayloadFraming::Signed { .. } => {
+                return Err(GatewayError::NotImplemented(
+                    "a signed aws-chunked body cannot be sealed unverified".into(),
+                ))
+            }
         };
 
         // The digest accumulates as the body goes past, so the ETag costs no buffering.

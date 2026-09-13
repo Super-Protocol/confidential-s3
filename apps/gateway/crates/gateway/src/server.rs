@@ -290,7 +290,14 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
             .await;
     }
 
-    proxy_to_backend(parts, Body::new(body), &backend, &key).await
+    proxy_to_backend(
+        parts,
+        Body::new(body),
+        &backend,
+        &key,
+        authed.signed_chunks.as_ref(),
+    )
+    .await
 }
 
 /// The object key as the client means it, out of the percent-encoded form it arrived in.

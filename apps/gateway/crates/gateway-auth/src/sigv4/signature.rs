@@ -425,12 +425,13 @@ fn build_presigned_canonical_query(query: &str) -> String {
     pairs.join("&")
 }
 
-/// Derive the signing key:
+/// Derive the signing key a signature is computed under.
+///
 /// DateKey = HMAC-SHA256("AWS4" + secret, date)
 /// DateRegionKey = HMAC-SHA256(DateKey, region)
 /// DateRegionServiceKey = HMAC-SHA256(DateRegionKey, service)
 /// SigningKey = HMAC-SHA256(DateRegionServiceKey, "aws4_request")
-fn derive_signing_key(secret: &str, date: &str, region: &str, service: &str) -> Vec<u8> {
+pub fn derive_signing_key(secret: &str, date: &str, region: &str, service: &str) -> Vec<u8> {
     let k_secret = format!("AWS4{}", secret);
     let k_date = hmac_sha256_bytes(k_secret.as_bytes(), date.as_bytes());
     let k_region = hmac_sha256_bytes(&k_date, region.as_bytes());
@@ -444,17 +445,19 @@ fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+/// `HMAC-SHA256(key, data)`, hex-encoded — the shape every SigV4 signature has,
+/// including the per-chunk signatures of [`super::chunked`].
+pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
     hex_encode(hmac_sha256_bytes(key, data))
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
     hex_encode(hasher.finalize())
 }
 
-fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
+pub(crate) fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
     use std::fmt::Write as _;
     bytes.as_ref().iter().fold(
         String::with_capacity(bytes.as_ref().len() * 2),
@@ -467,7 +470,7 @@ fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
 
 /// Compare two byte strings without an early return, so verification time does not
 /// depend on how many leading bytes of a forged signature happen to be correct.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
