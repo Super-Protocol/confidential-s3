@@ -1,6 +1,7 @@
 import '@confidential-router/ui/styles/globals.css';
 
-import { accentScript } from '@confidential-router/ui/components/theme-provider';
+import { Toaster } from '@confidential-router/ui/components/sonner';
+import { accentScript, ThemeProvider } from '@confidential-router/ui/components/theme-provider';
 import type { Metadata, Viewport } from 'next';
 
 export const metadata: Metadata = {
@@ -29,7 +30,14 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         {/* biome-ignore lint/security/noDangerouslySetInnerHtml: a static, self-authored blocking script is the only way to set the accent before first paint */}
         <script dangerouslySetInnerHTML={{ __html: accentScript }} />
       </head>
-      <body className="font-sans antialiased">{children}</body>
+      <body className="font-sans antialiased">
+        <ThemeProvider>
+          {children}
+          {/* One toast surface for the whole console: every screen reports the outcome
+              of a mutation the same way, and none of them owns a notifier. */}
+          <Toaster />
+        </ThemeProvider>
+      </body>
     </html>
   );
 }

@@ -35,6 +35,8 @@ by hand against a built `dist`.
 | `SESSION_TTL_HOURS` | no | `12` | Session token lifetime |
 | `PORT` | no | `3000` | |
 | `DB_RUN_MIGRATIONS` | no | `true` | Set false when something else owns the schema |
+| `GATEWAY_S3_ENDPOINT` | no | — | The S3 data plane, as the control plane reaches it in the cluster. Without it the console's file browser answers 503 and everything else works |
+| `GATEWAY_S3_REGION` | no | `us-east-1` | The region the control plane signs with. Any value works — the gateway takes the region from the request's own credential scope |
 
 Validation is fail-fast: a 16-byte "master key" or a missing admin address stops the
 process at startup rather than surfacing later as a request failure.
@@ -101,6 +103,24 @@ readiness checks the database, liveness does not.
 | GET | `/service-accounts/:id/grants` | any | |
 | PUT/DELETE | `/service-accounts/:id/grants/:bucketId` | any | PUT is an upsert |
 | GET/PUT/DELETE | `/service-accounts/:id/policy` | any | 404 while unconfined, which is the default |
+| GET | `/buckets/:id/objects?prefix=` | any | folder listing, served through the gateway |
+| PUT | `/buckets/:id/objects?key=` | any | body is the object's bytes, streamed; multipart above a part |
+| GET | `/buckets/:id/objects/download?key=` | any | streamed back, always as an attachment |
+| POST | `/buckets/:id/objects/delete` | any | `{ keys }`; per-key outcomes come back in the body |
+
+### Objects, and the console's own credential
+
+The object routes exist so the console can browse a bucket **through** the S3 data plane
+rather than around it: whatever the gateway does for a bucket — pass-through, re-signing
+to an external backend, decryption — the browser gets for free, and this service never
+grows a second, subtly different implementation of listing or reading an object.
+
+The gateway authenticates service accounts and nothing else, so each workspace gets one
+of its own, created on first use and marked `system`: hidden from `/service-accounts`,
+and unreachable by id, so a user cannot rotate or delete the credential their file
+browser depends on. It is granted a bucket the first time that bucket is browsed. That is
+not an escalation — every member can already create a service account and grant it every
+bucket — and the routes above check the session's workspace before they sign anything.
 
 Two secrets are shown exactly once and cannot be retrieved again, because they are not
 stored: a service account's `secretKey` (only its salt is kept — ADR-001 §2) and a
@@ -125,3 +145,8 @@ docker run -d --name cs3-pg -e POSTGRES_PASSWORD=postgres -e POSTGRES_USER=postg
 ```
 
 is what the default `TEST_DATABASE_URL` expects.
+
+`test/gateway-views.spec.ts` runs the gateway's own select lists against this schema. That
+is not belt-and-braces: the data plane's Rust suite seeds a standalone copy of the three
+views, so a column this service forgets to expose is invisible on both sides until a
+deployment answers 503 — which is exactly what happened to `gateway_buckets`.
