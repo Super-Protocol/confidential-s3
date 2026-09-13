@@ -164,6 +164,54 @@ this deployment's database *and* its master key. The ciphertext on the backend s
 losing either, but nothing can open it or even say what it was. Backup guidance ships with
 the listing; there is no recovery path here to document because there is none.
 
+### Payload signing modes
+
+`x-amz-content-sha256` tells the gateway how the body is presented, and there are four
+answers an SDK can give. Three of them describe bytes the backend can be handed
+unchanged:
+
+| `x-amz-content-sha256` | Who sends it | What the gateway does |
+| --- | --- | --- |
+| a hex SHA-256 | boto3, aws CLI | forwards the body and the hash |
+| `UNSIGNED-PAYLOAD` | presigned URLs | forwards the body |
+| `STREAMING-UNSIGNED-PAYLOAD-TRAILER` | JS SDK v3 with flexible checksums | forwards the framing; the backend decodes it |
+| `STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-TRAILER]` | **AWS Java SDK**, some Go setups, anything over plain HTTP with chunked signing on | decodes the framing here |
+
+The last one cannot be forwarded. Its body is `aws-chunked`-framed, and every chunk
+carries a signature chained from the caller's *seed* signature under the caller's own
+signing key — which re-signing for the backend replaces, so the backend would recompute
+different chunk signatures and refuse a request the gateway had already admitted. So the
+gateway terminates that framing itself: it verifies the chain with the caller's key (the
+same integrity check the backend would have done), strips the framing, and forwards the
+payload at its decoded length with the framing headers removed.
+
+Two consequences worth knowing:
+
+- The outbound request is `UNSIGNED-PAYLOAD`. A hash cannot be stated for bytes that have
+  not arrived yet, and an object is not buffered to compute one; the payload is
+  authenticated by the chunk chain instead, and the hop to the backend is the
+  deployment's own.
+- A trailing checksum is verified here and then dropped, because its value arrives after
+  the outbound headers are long gone. The bytes are no less verified for it — the
+  trailer's signature is the last link of the chain — but the backend records no checksum
+  of its own for such an upload.
+
+Verification is streaming: a chunk's bytes leave before that chunk's signature has been
+checked. What keeps that safe is the **held-back byte** — until the chain has verified to
+its end, the gateway keeps one decoded byte to itself, so the outbound body stays one byte
+short of the `Content-Length` the backend was promised. A backend therefore never holds a
+complete body, and so can never commit an object, whose chain has not verified; a failure
+leaves it with a short body and nothing stored, and the caller gets
+`SignatureDoesNotMatch` rather than a transport error.
+
+Without that byte the invariant has an end-of-stream hole, and the peer picks where it
+opens: flush the last payload byte without the CRLF that closes its chunk, and the object
+is committed while the signature that rejects it is still in flight. The same trick hides
+a bad final chunk or a bad trailer. `crates/gateway/src/signed_chunked.rs` splits a stream
+at exactly that boundary and asserts the 403 with nothing stored;
+`tests/e2e/src/signed-chunked.e2e.ts` does it again, in two writes, against a real
+Garage.
+
 ## Build and test
 
 ```bash

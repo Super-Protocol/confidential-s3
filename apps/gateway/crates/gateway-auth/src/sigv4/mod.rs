@@ -15,6 +15,7 @@
 //! depends on its query string, so both belong after authentication rather than inside
 //! it. [`AuthenticatedRequest`] is what the two steps hand over.
 
+pub mod chunked;
 pub mod parser;
 pub mod signature;
 
@@ -28,6 +29,7 @@ use crate::access_key::AccessKeyPayload;
 use crate::evidence::EvidenceCache;
 use crate::iam::{ServiceAccount, ServiceAccountStore};
 
+use self::chunked::SignedChunkedPayload;
 use self::parser::S3Request;
 use self::signature::derive_secret_key;
 
@@ -48,6 +50,11 @@ pub struct AuthenticatedRequest {
     pub evidence_error: Option<String>,
     /// Bucket, key and how they were addressed.
     pub request: S3Request,
+    /// The chunk chain's root, for a body sent as signed `aws-chunked`.
+    ///
+    /// Only this step can produce it — it is keyed on the caller's signing key, and the
+    /// data path never sees a secret.
+    pub signed_chunks: Option<SignedChunkedPayload>,
 }
 
 impl AuthenticatedRequest {
@@ -106,6 +113,7 @@ impl SigV4Authenticator {
             service_account: sa,
             evidence,
             evidence_error,
+            signed_chunks: SignedChunkedPayload::detect(parts, &s3_req, &secret_key),
             request: s3_req,
         })
     }

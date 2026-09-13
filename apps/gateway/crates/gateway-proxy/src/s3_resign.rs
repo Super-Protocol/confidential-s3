@@ -9,22 +9,25 @@
 //! which cannot work at all for virtual-host addressing, where the path carries no
 //! bucket); an `external-encrypted` bucket is refused here rather than proxied as
 //! plaintext; a backend that wants virtual-host addressing gets it (the source was
-//! path-style only, which AWS S3 no longer prefers); the source had no tests for the URL
-//! helpers.
+//! path-style only, which AWS S3 no longer prefers); a signed `aws-chunked` body is
+//! decoded here rather than forwarded into a signature error (SUP-125); the source had
+//! no tests for the URL helpers.
 //!
 //! What it does: strip the caller's signature, point the request at the backend's
 //! bucket, re-sign with the backend's own credentials, and stream the body through.
 
 use axum::body::Body;
 use axum::response::Response;
-use http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
+use http::header::CONTENT_LENGTH;
 use http::request::Parts;
 
+use gateway_auth::sigv4::chunked::{PayloadMode, SignedChunkedPayload};
 use gateway_auth::sigv4::signature::{sign_s3_request, SigningParams};
 use gateway_core::GatewayError;
 
 use crate::addressing::{address, build_target_uri, Address};
 use crate::backend::ResolvedBackend;
+use crate::chunked_body::{decode_signed_chunks, VerificationOutcome};
 use crate::forwarder::forward_streaming;
 
 /// Headers that must survive re-signing because they change how the backend decodes the
@@ -49,11 +52,15 @@ const PRESERVED_HEADERS: &[&str] = &[
 ///
 /// `key` is the object key exactly as it arrived — still percent-encoded, because that
 /// is the form the backend's own signature must cover.
+///
+/// `chunked` is the chunk chain the authenticator extracted, present only for a body
+/// the caller sent as signed `aws-chunked`.
 pub async fn proxy_to_backend(
     parts: Parts,
     body: Body,
     backend: &ResolvedBackend,
     key: &str,
+    chunked: Option<&SignedChunkedPayload>,
 ) -> Result<Response, GatewayError> {
     if !backend.is_resignable() {
         return Err(GatewayError::NotImplemented(format!(
@@ -78,13 +85,11 @@ pub async fn proxy_to_backend(
         .map(|a| a.as_str())
         .unwrap_or("localhost");
 
-    let payload_hash = parts
-        .headers
-        .get("x-amz-content-sha256")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("UNSIGNED-PAYLOAD");
+    // How the caller's payload reaches the backend: as it arrived, or decoded out of
+    // its signed aws-chunked framing.
+    let payload = Payload::prepare(&parts.headers, body, chunked)?;
 
-    let extra_headers = headers_to_preserve(&parts.headers);
+    let extra_headers = headers_to_preserve(&parts.headers, payload.decoded);
 
     let signed = sign_s3_request(&SigningParams {
         method: method.as_str(),
@@ -94,7 +99,7 @@ pub async fn proxy_to_backend(
         access_key: &backend.access_key,
         secret_key: &backend.secret_key,
         region: &backend.region,
-        payload_hash,
+        payload_hash: &payload.hash,
         extra_headers: &extra_headers,
     });
 
@@ -120,24 +125,123 @@ pub async fn proxy_to_backend(
         }
     }
 
-    // Content-Length handling:
-    // - keep the original when the client sent one;
-    // - otherwise fall back to the decoded length, but only for payloads that are not
-    //   aws-chunked — for those the wire length is larger than the decoded length.
-    if let Some(cl) = parts.headers.get(CONTENT_LENGTH) {
-        headers.insert(CONTENT_LENGTH, cl.clone());
-    } else if let Some(decoded_len) = parts.headers.get("x-amz-decoded-content-length") {
-        if !is_aws_chunked(&parts.headers) {
-            headers.insert(CONTENT_LENGTH, decoded_len.clone());
-            headers.remove(TRANSFER_ENCODING);
-        }
+    // `Content-Length` is the one header the backend needs that the caller's own may not
+    // supply: a decoded body is shorter than the framing it arrived in. Transfer-Encoding
+    // never survives into `headers`, and `forward_streaming` keeps the two exclusive.
+    if let Some(length) = &payload.length {
+        headers.insert(CONTENT_LENGTH, length.clone());
     }
 
     tracing::debug!(target_uri = %target_uri, method = %method, "forwarding to backend");
 
-    let mut response = forward_streaming(method, target_uri, headers, body).await?;
+    let Payload {
+        body, verification, ..
+    } = payload;
+    // A chunk chain that fails verification aborts the outbound body, which the
+    // transport reports as a broken request. The caller must hear what actually
+    // happened rather than a bad gateway. Reading the outcome after a successful
+    // response is not a race: the body withholds its last byte until the whole chain has
+    // verified, so a response to a *complete* body cannot arrive before that.
+    let failed = |outcome: &Option<VerificationOutcome>| outcome.as_ref().and_then(|o| o.take());
+    let mut response = match forward_streaming(method, target_uri, headers, body).await {
+        Ok(response) => response,
+        Err(error) => return Err(failed(&verification).unwrap_or(error)),
+    };
+    if let Some(error) = failed(&verification) {
+        return Err(error);
+    }
+
     strip_partial_response_checksums(&mut response);
     Ok(response)
+}
+
+/// The body as the backend will receive it, and what the backend must be told about it.
+struct Payload {
+    body: Body,
+    /// The `x-amz-content-sha256` the backend's signature covers.
+    hash: String,
+    /// `Content-Length` for the outbound request, when it is known exactly.
+    length: Option<http::HeaderValue>,
+    /// Whether the aws-chunked framing was terminated here rather than forwarded.
+    decoded: bool,
+    /// Set when the body verifies a chunk chain as it streams.
+    verification: Option<VerificationOutcome>,
+}
+
+impl Payload {
+    fn prepare(
+        headers: &http::HeaderMap,
+        body: Body,
+        chunked: Option<&SignedChunkedPayload>,
+    ) -> Result<Self, GatewayError> {
+        match (PayloadMode::from_headers(headers), chunked) {
+            // Signed aws-chunked: each chunk's signature is chained from the caller's
+            // seed signature, which re-signing replaces — so the framing has to end
+            // here. What the backend gets is the payload, at its decoded length, with
+            // the chunk chain already verified on the way past.
+            (PayloadMode::SignedChunked { .. }, Some(chain)) => {
+                let length = decoded_content_length(headers)?;
+                let (body, outcome) = decode_signed_chunks(chain, length, body);
+                Ok(Self {
+                    body,
+                    // The gateway cannot state a payload hash it has not seen yet, and
+                    // will not buffer an object to compute one. Unsigned is what a
+                    // presigned PUT already forwards; the bytes are authenticated by the
+                    // chunk chain and the hop to the backend is the deployment's own.
+                    hash: "UNSIGNED-PAYLOAD".into(),
+                    length: Some(length.into()),
+                    decoded: true,
+                    verification: Some(outcome),
+                })
+            }
+            // Signed aws-chunked with no chain to verify it against: only a presigned
+            // request can get here, and AWS roots no chunk chain in a presigned
+            // signature. Refuse it in terms the caller can act on.
+            (PayloadMode::SignedChunked { .. }, None) => Err(GatewayError::NotImplemented(
+                "a signed aws-chunked payload (x-amz-content-sha256: \
+                 STREAMING-AWS4-HMAC-SHA256-PAYLOAD) needs an Authorization header to \
+                 chain its chunk signatures from; a presigned request must send its \
+                 payload unsigned"
+                    .into(),
+            )),
+            // Everything else is already the bytes the backend should see, or framing
+            // the backend decodes itself: a full-payload hash, UNSIGNED-PAYLOAD, or
+            // STREAMING-UNSIGNED-PAYLOAD-TRAILER.
+            (PayloadMode::AsSent, _) => Ok(Self {
+                body,
+                hash: headers
+                    .get("x-amz-content-sha256")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("UNSIGNED-PAYLOAD")
+                    .to_string(),
+                // Keep the original when the client sent one; otherwise fall back to the
+                // decoded length, but only for payloads that are not aws-chunked — for
+                // those the wire length is larger than the decoded length.
+                length: headers.get(CONTENT_LENGTH).cloned().or_else(|| {
+                    (!is_aws_chunked(headers))
+                        .then(|| headers.get("x-amz-decoded-content-length").cloned())
+                        .flatten()
+                }),
+                decoded: false,
+                verification: None,
+            }),
+        }
+    }
+}
+
+/// The payload length a signed aws-chunked body declared, which its own signature
+/// covers.
+fn decoded_content_length(headers: &http::HeaderMap) -> Result<u64, GatewayError> {
+    headers
+        .get("x-amz-decoded-content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .ok_or_else(|| {
+            GatewayError::InvalidRequest(
+                "a signed aws-chunked payload must carry a valid x-amz-decoded-content-length"
+                    .into(),
+            )
+        })
 }
 
 /// Drop whole-object checksums from a `206 Partial Content` response.
@@ -165,6 +269,21 @@ fn strip_partial_response_checksums(response: &mut Response) {
     }
 }
 
+/// `Content-Encoding` with the `aws-chunked` token removed, or `None` if that was the
+/// only encoding.
+///
+/// A client may combine the two — `aws-chunked,gzip` means gzipped content inside
+/// aws-chunked framing — and the gzip still applies to the bytes we forward.
+fn without_aws_chunked(value: &str) -> Option<String> {
+    let rest: Vec<&str> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty() && !token.eq_ignore_ascii_case("aws-chunked"))
+        .collect();
+
+    (!rest.is_empty()).then(|| rest.join(","))
+}
+
 fn is_aws_chunked(headers: &http::HeaderMap) -> bool {
     headers
         .get("content-encoding")
@@ -173,12 +292,29 @@ fn is_aws_chunked(headers: &http::HeaderMap) -> bool {
 }
 
 /// Collect the headers that must be re-signed and forwarded verbatim.
-fn headers_to_preserve(headers: &http::HeaderMap) -> Vec<(String, String)> {
+///
+/// `decoded` drops the ones that described framing this gateway has already removed:
+/// forwarding them would describe a body the backend is not going to receive.
+fn headers_to_preserve(headers: &http::HeaderMap, decoded: bool) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
+    // A checksum whose value travelled in a trailer we consumed: announcing the
+    // algorithm without ever sending the value is what a backend rejects. The bytes are
+    // no less verified for it — the trailer's signature was checked as part of the chain.
+    let trailer_consumed = decoded && headers.contains_key("x-amz-trailer");
 
     for name in PRESERVED_HEADERS {
-        if let Some(value) = headers.get(*name).and_then(|v| v.to_str().ok()) {
-            out.push(((*name).to_string(), value.to_string()));
+        let Some(value) = headers.get(*name).and_then(|v| v.to_str().ok()) else {
+            continue;
+        };
+        match *name {
+            "x-amz-decoded-content-length" | "x-amz-trailer" if decoded => continue,
+            "x-amz-sdk-checksum-algorithm" if trailer_consumed => continue,
+            "content-encoding" if decoded => {
+                if let Some(rest) = without_aws_chunked(value) {
+                    out.push(((*name).to_string(), rest));
+                }
+            }
+            _ => out.push(((*name).to_string(), value.to_string())),
         }
     }
 
@@ -267,7 +403,7 @@ mod tests {
             .0
             .headers;
 
-        let preserved = headers_to_preserve(&headers);
+        let preserved = headers_to_preserve(&headers, false);
         let names: Vec<&str> = preserved.iter().map(|(k, _)| k.as_str()).collect();
 
         assert!(names.contains(&"content-type"));
@@ -350,9 +486,185 @@ mod tests {
             Body::empty(),
             &backend(BucketMode::ExternalEncrypted),
             "a.jpg",
+            None,
         )
         .await
         .unwrap_err();
         assert!(matches!(err, GatewayError::NotImplemented(_)), "{err:?}");
+    }
+
+    /// A chunk chain root, built the way the authenticator builds one.
+    fn chain() -> SignedChunkedPayload {
+        use gateway_auth::sigv4::parser::S3Request;
+        use gateway_auth::sigv4::signature::{derive_secret_key, sign_s3_request, SigningParams};
+
+        let access_key = gateway_auth::AccessKeyPayload::plain("sa-1").encode();
+        let secret = derive_secret_key(&access_key, "salt");
+        let signed = sign_s3_request(&SigningParams {
+            method: "PUT",
+            path: "/photos/a.jpg",
+            query: "",
+            host: "s3.confidential.local",
+            access_key: &access_key,
+            secret_key: &secret,
+            region: "us-east-1",
+            payload_hash: "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+            extra_headers: &[],
+        });
+        let parts = http::Request::builder()
+            .method("PUT")
+            .uri("/photos/a.jpg")
+            .header("host", "s3.confidential.local")
+            .header("x-amz-date", &signed.x_amz_date)
+            .header("x-amz-content-sha256", &signed.x_amz_content_sha256)
+            .header("authorization", &signed.authorization)
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+
+        SignedChunkedPayload::detect(&parts, &S3Request::parse(&parts, &[]).unwrap(), &secret)
+            .expect("a signed chunked payload")
+    }
+
+    /// The headers a signed aws-chunked `PutObject` arrives with.
+    fn chunked_headers(trailer: bool) -> http::HeaderMap {
+        let mut builder = http::Request::builder()
+            .header("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+            .header("content-encoding", "aws-chunked")
+            .header("content-length", "4096")
+            .header("x-amz-decoded-content-length", "3000")
+            .header("content-type", "image/jpeg");
+        if trailer {
+            builder = builder
+                .header("x-amz-trailer", "x-amz-checksum-crc32")
+                .header("x-amz-sdk-checksum-algorithm", "CRC32");
+        }
+        builder.body(()).unwrap().into_parts().0.headers
+    }
+
+    #[test]
+    fn decoding_a_body_drops_the_headers_that_described_its_framing() {
+        let headers = chunked_headers(false);
+        let names = |decoded| -> Vec<String> {
+            headers_to_preserve(&headers, decoded)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+
+        // Forwarded as sent, the framing headers are exactly what the backend needs.
+        assert!(names(false).contains(&"x-amz-decoded-content-length".to_string()));
+
+        // Decoded here, they describe a body the backend will never see: the decoded
+        // length would contradict Content-Length, and `aws-chunked` would have it look
+        // for framing that is gone.
+        let decoded = headers_to_preserve(&headers, true);
+        let names: Vec<&str> = decoded.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(!names.contains(&"x-amz-decoded-content-length"));
+        assert!(!names.contains(&"content-encoding"));
+        // Anything that describes the payload itself still stands.
+        assert!(names.contains(&"content-type"));
+    }
+
+    #[test]
+    fn a_checksum_that_travelled_in_a_consumed_trailer_is_not_announced_to_the_backend() {
+        let decoded = headers_to_preserve(&chunked_headers(true), true);
+        let names: Vec<&str> = decoded.iter().map(|(name, _)| name.as_str()).collect();
+
+        assert!(!names.contains(&"x-amz-trailer"));
+        assert!(!names.contains(&"x-amz-sdk-checksum-algorithm"));
+    }
+
+    #[test]
+    fn a_checksum_the_client_sent_as_a_header_survives_decoding() {
+        // No trailer: the checksum covers the decoded payload and arrived up front, so
+        // the backend can still verify it.
+        let mut headers = chunked_headers(false);
+        headers.insert("x-amz-checksum-crc32", "wdBDMA==".parse().unwrap());
+        headers.insert("x-amz-sdk-checksum-algorithm", "CRC32".parse().unwrap());
+
+        let decoded = headers_to_preserve(&headers, true);
+        let names: Vec<&str> = decoded.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(names.contains(&"x-amz-checksum-crc32"));
+        assert!(names.contains(&"x-amz-sdk-checksum-algorithm"));
+    }
+
+    #[test]
+    fn an_encoding_that_is_not_just_framing_survives_decoding() {
+        assert_eq!(without_aws_chunked("aws-chunked"), None);
+        // gzip applies to the payload inside the framing, so it still applies to the
+        // bytes the backend receives.
+        assert_eq!(
+            without_aws_chunked("aws-chunked,gzip").as_deref(),
+            Some("gzip")
+        );
+        assert_eq!(
+            without_aws_chunked("gzip, AWS-CHUNKED").as_deref(),
+            Some("gzip")
+        );
+    }
+
+    #[test]
+    fn a_decoded_payload_is_forwarded_at_its_decoded_length_and_unsigned() {
+        // The gateway has not seen the bytes yet, so it cannot state their hash; what it
+        // can state exactly is how many of them there are.
+        let payload = Payload::prepare(&chunked_headers(false), Body::empty(), Some(&chain()))
+            .expect("a decodable payload");
+
+        assert!(payload.decoded);
+        assert_eq!(payload.hash, "UNSIGNED-PAYLOAD");
+        assert_eq!(payload.length.unwrap(), "3000");
+        assert!(payload.verification.is_some());
+    }
+
+    #[test]
+    fn a_payload_sent_as_it_stands_is_forwarded_with_the_client_s_own_hash() {
+        let headers = http::Request::builder()
+            .header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+            .header("content-encoding", "aws-chunked")
+            .header("x-amz-decoded-content-length", "3000")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0
+            .headers;
+
+        let payload = Payload::prepare(&headers, Body::empty(), None).unwrap();
+
+        assert!(!payload.decoded);
+        assert_eq!(payload.hash, "STREAMING-UNSIGNED-PAYLOAD-TRAILER");
+        // Unsigned aws-chunked is framing the backend decodes itself, so the length on
+        // the wire is the framed one — which only the client knows.
+        assert!(payload.length.is_none());
+        assert!(payload.verification.is_none());
+    }
+
+    #[test]
+    fn a_signed_chunked_payload_with_no_chain_to_verify_it_is_refused_deliberately() {
+        // Only a presigned request reaches this: its signature lives in the query
+        // string and roots no chunk chain. Before SUP-125 the body went to the backend
+        // and came back as the backend's own opaque signature error.
+        let Err(err) = Payload::prepare(&chunked_headers(false), Body::empty(), None) else {
+            panic!("a signed chunked payload with no chain must not be forwarded");
+        };
+
+        assert!(matches!(err, GatewayError::NotImplemented(_)), "{err:?}");
+        let message = err.to_s3_error().message;
+        assert!(
+            message.contains("STREAMING-AWS4-HMAC-SHA256-PAYLOAD"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_signed_chunked_payload_that_will_not_say_how_long_it_is_cannot_be_decoded() {
+        let mut headers = chunked_headers(false);
+        headers.remove("x-amz-decoded-content-length");
+
+        let Err(err) = Payload::prepare(&headers, Body::empty(), Some(&chain())) else {
+            panic!("a body of unknown decoded length must not be forwarded");
+        };
+        assert!(matches!(err, GatewayError::InvalidRequest(_)), "{err:?}");
     }
 }

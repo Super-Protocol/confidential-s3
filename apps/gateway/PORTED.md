@@ -41,7 +41,7 @@ so a file read on its own still says where it came from.
 | `crates/gateway-policy/src/store.rs` | `src/store/` | reduced to a trait plus an in-memory implementation |
 | `crates/gateway-proxy/src/exact_len_body.rs` | `src/proxy/exact_len_body.rs` | verbatim |
 | `crates/gateway-proxy/src/forwarder.rs` | `src/proxy/forwarder.rs` | the hyper client is built once, not per request |
-| `crates/gateway-proxy/src/s3_resign.rs` | `src/proxy/s3_resign.rs` | takes a resolved backend; local/external paths merged; target path constructed rather than rewritten (see below); the backend's own addressing style honoured; whole-object checksums stripped from ranged responses; `external-encrypted` refused |
+| `crates/gateway-proxy/src/s3_resign.rs` | `src/proxy/s3_resign.rs` | takes a resolved backend; local/external paths merged; target path constructed rather than rewritten (see below); the backend's own addressing style honoured; whole-object checksums stripped from ranged responses; `external-encrypted` refused; a signed `aws-chunked` body decoded rather than forwarded into a signature error |
 | `contracts/policy/s3.rego` | `services/swarm-gatekeeper-s3/gatekeeper.yaml` (inline `policy.rego`) | reformatted and commented; the three `allow` branches share a `matches_grant` helper |
 
 ## What was deliberately left behind
@@ -133,6 +133,21 @@ upstream:
 - `crates/gateway-proxy/src/provision.rs` — creating an internal bucket in the engine on
   first use, so that "internal is always available, no registration needed" (ADR-001 §3)
   is true without a second component reaching into the engine.
+
+## Not a port: stage 3's own additions
+
+- `crates/gateway-auth/src/sigv4/chunked.rs` — the signed `aws-chunked` chunk chain
+  (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`), verified and decoded as it streams. The source
+  forwarded the client's framing verbatim after re-signing the headers, which cannot work:
+  the chunk signatures chain from a seed signature that re-signing replaced, so the
+  backend refused the body with its own opaque signature error — for a request that had
+  already been authenticated and authorized. That is the default `PutObject` mode of the
+  AWS Java SDK over plain HTTP. Terminating the framing at the gateway is the only place
+  the caller's signing key exists to check it with. The same hazard is still in the
+  source. See the payload-modes table in [`README.md`](./README.md).
+- `crates/gateway-proxy/src/chunked_body.rs` — the streaming body that does the decoding,
+  and carries a mid-stream verification failure back to the handler so the caller is told
+  about its signature rather than about the storage backend.
 
 ## Hardened, but not a live bug
 
