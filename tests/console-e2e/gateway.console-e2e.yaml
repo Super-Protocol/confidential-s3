@@ -1,0 +1,14 @@
+# Gateway configuration for the console end-to-end suite. Secrets — the database URL and
+# the engine credential — come from the environment, as they do in a deployment.
+
+server:
+  host: '127.0.0.1'
+  port: 59110
+
+database:
+  # No caching: the console creates a bucket and immediately browses it, and a stale
+  # answer here would be a flake rather than a finding.
+  cache_ttl_seconds: 0
+
+internal_engine:
+  region: garage

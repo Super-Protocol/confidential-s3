@@ -122,6 +122,49 @@ jobs:
       - name: End-to-end
         run: ./tests/e2e/run.sh
 
+  console-e2e:
+    name: console end-to-end
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/gateway
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright's browser
+        run: pnpm --filter @confidential-s3/console-e2e exec playwright install --with-deps chromium
+
+      # Brings up PostgreSQL and Garage, builds and starts the control plane, the gateway
+      # and the console, and drives the console with a real browser. This is the only job
+      # that runs the two halves of the schema contract against one database.
+      - name: Console end-to-end
+        run: ./tests/console-e2e/run.sh
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: console-e2e-output
+          path: |
+            tests/console-e2e/test-output
+            tests/console-e2e/logs
+          retention-days: 7
+
   api-integration:
     name: api integration (Postgres)
     runs-on: ubuntu-latest

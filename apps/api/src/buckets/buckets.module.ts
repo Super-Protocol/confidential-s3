@@ -8,5 +8,8 @@ import { BucketsService } from './buckets.service';
   imports: [TypeOrmModule.forFeature([Bucket, BackStorage, EncryptedObject])],
   controllers: [BucketsController],
   providers: [BucketsService],
+  // The objects module resolves a bucket in the caller's workspace before it touches
+  // the data plane, and uses this service to do it.
+  exports: [BucketsService],
 })
 export class BucketsModule {}
