@@ -104,13 +104,15 @@ presigned URLs (GET/PUT). Out of scope for v1: versioning, tagging, object lock,
 configuration, bucket policies (AWS JSON), website hosting, `CopyObject` across encrypted buckets
 (plain `CopyObject` within a non-encrypted bucket may land in v1 if cheap).
 
-**Payload signing.** All four `x-amz-content-sha256` modes an SDK can use are in scope for v1:
-a full-payload hash, `UNSIGNED-PAYLOAD`, `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, and signed
-`aws-chunked` (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, with or without trailing headers). The last
-is the AWS Java SDK's default `PutObject` mode over plain HTTP and cannot be forwarded through the
-re-sign path — its chunk signatures chain from the caller's seed signature — so the gateway
-verifies the chunk chain with the caller's key and forwards the decoded payload
-(SUP-125; `apps/gateway/README.md` has the table).
+**Payload signing.** All four `x-amz-content-sha256` modes an SDK can use are in scope for v1 on
+the internal and external bucket modes: a full-payload hash, `UNSIGNED-PAYLOAD`,
+`STREAMING-UNSIGNED-PAYLOAD-TRAILER`, and signed `aws-chunked`
+(`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, with or without trailing headers). The last is the AWS Java
+SDK's default `PutObject` mode over plain HTTP and cannot be forwarded through the re-sign path —
+its chunk signatures chain from the caller's seed signature — so the gateway verifies the chunk
+chain with the caller's key and forwards the decoded payload. An **external-encrypted** bucket
+still refuses that one mode: its write is committed to the backend and the object index before a
+late link in the chain could fail it. (SUP-125; `apps/gateway/README.md` has the table.)
 
 ### 7. Tenancy and roles
 

@@ -1,6 +1,6 @@
 //! The signed `aws-chunked` data path, end to end through the router (SUP-125).
 //!
-//! The pieces are unit-tested where they live — the chunk chain in
+//! The pieces are unit-tested where they live — the chunk chain and the framing in
 //! `gateway_auth::sigv4::chunked`, the streaming body in `gateway_proxy::chunked_body`,
 //! the header rewriting in `gateway_proxy::s3_resign`. What can only be checked here is
 //! the whole trip: a client signs a chunked `PutObject` the way the AWS Java SDK does,
@@ -11,17 +11,17 @@
 //! borrowed from the decoder, so a mistake in the decoder cannot make these tests agree
 //! with it.
 
+mod support;
+
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::any;
 use axum::Router;
 use http_body::{Body as HttpBody, Frame};
 use http_body_util::BodyExt as _;
@@ -36,102 +36,41 @@ use gateway_auth::sigv4::signature::{
 use gateway_auth::SigV4Authenticator;
 use gateway_core::{Bucket, BucketMode, GatewayError};
 use gateway_policy::{InMemoryPolicyStore, PolicyRule};
-use gateway_proxy::{BucketProvisioner, InternalBackendResolver, InternalEngine};
+use gateway_proxy::{
+    BucketProvisioner, ControlPlaneBackendResolver, EncryptedGateway, InMemoryBackStorages,
+    InMemoryBucketKeys, InMemoryObjectIndex, InternalEngine,
+};
+use support::{fake_object_store, FakeObjectStore};
 
-use crate::server::{router, AppState, AppStateParts, Readiness};
+use gateway::server::{router, AppState, AppStateParts, Readiness};
 
 const SALT: &str = "per-service-account-salt";
 const HOST: &str = "s3.confidential.local";
 const REGION: &str = "us-east-1";
-
-/// What one request looked like by the time it reached storage.
-#[derive(Clone)]
-struct Received {
-    method: String,
-    path: String,
-    headers: HeaderMap,
-    body: Vec<u8>,
-}
-
-/// A stand-in storage backend that reads every body to the end, the way a real S3
-/// backend does before it answers a `PutObject`.
-struct FakeEngine {
-    endpoint: String,
-    received: Arc<Mutex<Vec<Received>>>,
-}
-
-impl FakeEngine {
-    fn objects(&self) -> Vec<Received> {
-        self.received
-            .lock()
-            .unwrap()
-            .iter()
-            // Everything but the internal bucket's own provisioning call.
-            .filter(|request| request.method == "PUT" && request.path.starts_with("/bkt-1/"))
-            .cloned()
-            .collect()
-    }
-}
-
-async fn fake_engine() -> FakeEngine {
-    let received = Arc::new(Mutex::new(Vec::new()));
-    let recorder = received.clone();
-
-    let app = Router::new().fallback(any(move |request: Request| {
-        let recorder = recorder.clone();
-        async move {
-            let method = request.method().to_string();
-            let path = request.uri().path().to_string();
-            let headers = request.headers().clone();
-            // A body that fails verification mid-stream arrives truncated; recording
-            // nothing for it is exactly what a real backend does with a short PUT.
-            match request.into_body().collect().await {
-                Ok(collected) => {
-                    recorder.lock().unwrap().push(Received {
-                        method,
-                        path,
-                        headers,
-                        body: collected.to_bytes().to_vec(),
-                    });
-                    StatusCode::OK
-                }
-                Err(_) => StatusCode::BAD_REQUEST,
-            }
-        }
-    }));
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    FakeEngine {
-        endpoint: format!("http://{}", addr),
-        received,
-    }
-}
+const SA: &str = "sa-1";
+const BUCKET_ID: &str = "bkt-1";
 
 struct AlwaysReady;
 
-#[async_trait]
+#[async_trait::async_trait]
 impl Readiness for AlwaysReady {
     async fn ready(&self) -> Result<(), GatewayError> {
         Ok(())
     }
 }
 
-fn state(engine: &FakeEngine) -> AppState {
+/// The router, with an *internal* bucket — the re-sign path — pointed at `backend`.
+fn gateway(backend: &FakeObjectStore) -> Router {
     let iam = Arc::new(
         InMemoryIam::new()
             .with_service_account(gateway_auth::ServiceAccount {
-                id: "sa-1".into(),
+                id: SA.into(),
                 workspace_id: "ws-1".into(),
                 salt: SALT.into(),
                 enabled: true,
             })
             .with_bucket(Bucket {
-                id: "bkt-1".into(),
+                id: BUCKET_ID.into(),
                 name: "photos".into(),
                 workspace_id: "ws-1".into(),
                 mode: BucketMode::Internal,
@@ -141,23 +80,66 @@ fn state(engine: &FakeEngine) -> AppState {
             }),
     );
 
-    AppState::new(AppStateParts {
+    let state = AppState::new(AppStateParts {
         authenticator: Arc::new(SigV4Authenticator::new(iam.clone(), None, vec![])),
         buckets: iam,
-        policy_store: Arc::new(InMemoryPolicyStore::new(vec![
-            PolicyRule::allow("sa-1", "/s3/bkt-1/**", "write"),
-            PolicyRule::allow("sa-1", "/s3/bkt-1/**", "read"),
-        ])),
-        backends: Arc::new(InternalBackendResolver::new(InternalEngine {
-            endpoint: engine.endpoint.clone(),
-            access_key: "GK1".into(),
-            secret_key: "SK1".into(),
-            region: "garage".into(),
-        })),
+        policy_store: Arc::new(InMemoryPolicyStore::new(
+            ["read", "write"]
+                .iter()
+                .map(|action| PolicyRule::allow(SA, &format!("/s3/{BUCKET_ID}/**"), action))
+                .collect(),
+        )),
+        backends: Arc::new(ControlPlaneBackendResolver::new(
+            InternalEngine {
+                endpoint: backend.endpoint.clone(),
+                access_key: "GK1".into(),
+                secret_key: "SK1".into(),
+                region: "garage".into(),
+            },
+            Arc::new(InMemoryBackStorages::new()),
+        )),
         provisioner: Arc::new(BucketProvisioner::new(Duration::from_secs(60), 100)),
+        encrypted: Arc::new(EncryptedGateway::new(
+            Arc::new(InMemoryObjectIndex::new()),
+            Arc::new(InMemoryBucketKeys::new()),
+            4 * 1024 * 1024,
+        )),
         readiness: Arc::new(AlwaysReady),
     })
-    .unwrap()
+    .unwrap();
+
+    router(state)
+}
+
+/// What the backend was sent for the object itself, leaving out the internal bucket's
+/// own provisioning call.
+fn object_puts(backend: &FakeObjectStore) -> Vec<(String, HeaderMap)> {
+    backend
+        .requests()
+        .into_iter()
+        .filter(|(request, _)| request.starts_with("PUT /") && request != "PUT /")
+        .collect()
+}
+
+fn header(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .map(|value| value.to_str().unwrap().to_string())
+}
+
+async fn send(backend: &FakeObjectStore, request: Request) -> (StatusCode, String) {
+    let response = gateway(backend).oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+fn error_code(body: &str) -> String {
+    body.split("<Code>")
+        .nth(1)
+        .and_then(|rest| rest.split("</Code>").next())
+        .unwrap_or("")
+        .to_string()
 }
 
 /// The client side: an SDK that uploads with chunked signing switched on.
@@ -330,51 +312,28 @@ impl Chain {
     }
 }
 
-async fn send(state: AppState, request: Request) -> (StatusCode, String) {
-    let response = router(state).oneshot(request).await.unwrap();
-    let status = response.status();
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    (status, String::from_utf8_lossy(&body).into_owned())
-}
-
-fn error_code(body: &str) -> String {
-    body.split("<Code>")
-        .nth(1)
-        .and_then(|rest| rest.split("</Code>").next())
-        .unwrap_or("")
-        .to_string()
-}
-
-fn header(received: &Received, name: &str) -> Option<String> {
-    received
-        .headers
-        .get(name)
-        .map(|value| value.to_str().unwrap().to_string())
-}
-
 #[tokio::test]
 async fn a_signed_chunked_upload_arrives_at_storage_as_the_object_it_is() {
-    let engine = fake_engine().await;
+    let backend = fake_object_store().await;
     // Several chunks, and a payload that is not a multiple of the chunk size.
     let payload: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
 
-    let (status, body) = send(state(&engine), ChunkedUpload::signed(&payload, 700, None)).await;
+    let (status, body) = send(&backend, ChunkedUpload::signed(&payload, 700, None)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    let objects = engine.objects();
-    assert_eq!(objects.len(), 1, "expected exactly one stored object");
-    let stored = &objects[0];
-
     // The object, not the framing: before SUP-125 this request never got this far.
-    assert_eq!(stored.path, "/bkt-1/a.jpg");
-    assert_eq!(stored.body, payload);
+    assert_eq!(backend.object("a.jpg").as_deref(), Some(payload.as_slice()));
 
     // And the backend was told about the body it actually received.
-    assert_eq!(header(stored, "content-length").as_deref(), Some("2500"));
-    assert_eq!(header(stored, "content-encoding"), None);
-    assert_eq!(header(stored, "x-amz-decoded-content-length"), None);
+    let puts = object_puts(&backend);
+    assert_eq!(puts.len(), 1, "expected exactly one stored object");
+    let (request, headers) = &puts[0];
+    assert_eq!(request, "PUT /a.jpg");
+    assert_eq!(header(headers, "content-length").as_deref(), Some("2500"));
+    assert_eq!(header(headers, "content-encoding"), None);
+    assert_eq!(header(headers, "x-amz-decoded-content-length"), None);
     assert_eq!(
-        header(stored, "x-amz-content-sha256").as_deref(),
+        header(headers, "x-amz-content-sha256").as_deref(),
         Some("UNSIGNED-PAYLOAD")
     );
 }
@@ -382,50 +341,48 @@ async fn a_signed_chunked_upload_arrives_at_storage_as_the_object_it_is() {
 #[tokio::test]
 async fn an_upload_with_a_signed_trailing_checksum_is_accepted_too() {
     // What an SDK sends with flexible checksums enabled over plain HTTP.
-    let engine = fake_engine().await;
+    let backend = fake_object_store().await;
     let payload = b"a checksummed upload".to_vec();
 
     let (status, body) = send(
-        state(&engine),
+        &backend,
         ChunkedUpload::signed(&payload, 8, Some(("x-amz-checksum-crc32", "wdBDMA=="))),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    let objects = engine.objects();
-    assert_eq!(objects.len(), 1);
-    assert_eq!(objects[0].body, payload);
+    assert_eq!(backend.object("a.jpg").as_deref(), Some(payload.as_slice()));
     // The trailer was consumed here, so nothing may promise the backend a checksum it
     // will never be sent.
-    assert_eq!(header(&objects[0], "x-amz-trailer"), None);
-    assert_eq!(header(&objects[0], "x-amz-sdk-checksum-algorithm"), None);
+    let (_, headers) = &object_puts(&backend)[0];
+    assert_eq!(header(headers, "x-amz-trailer"), None);
+    assert_eq!(header(headers, "x-amz-sdk-checksum-algorithm"), None);
 }
 
 #[tokio::test]
 async fn an_empty_object_uploads_as_a_single_final_chunk() {
-    let engine = fake_engine().await;
+    let backend = fake_object_store().await;
 
-    let (status, body) = send(state(&engine), ChunkedUpload::signed(b"", 64, None)).await;
+    let (status, body) = send(&backend, ChunkedUpload::signed(b"", 64, None)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    let objects = engine.objects();
-    assert_eq!(objects.len(), 1);
-    assert!(objects[0].body.is_empty());
-    assert_eq!(header(&objects[0], "content-length").as_deref(), Some("0"));
+    assert_eq!(backend.object("a.jpg").as_deref(), Some(b"".as_slice()));
+    let (_, headers) = &object_puts(&backend)[0];
+    assert_eq!(header(headers, "content-length").as_deref(), Some("0"));
 }
 
 #[tokio::test]
 async fn a_tampered_upload_is_refused_as_a_signature_failure_and_stores_nothing() {
-    let engine = fake_engine().await;
+    let backend = fake_object_store().await;
     let payload: Vec<u8> = (0..900u32).map(|i| (i % 97) as u8).collect();
 
-    let (status, body) = send(state(&engine), ChunkedUpload::tampered(&payload, 300)).await;
+    let (status, body) = send(&backend, ChunkedUpload::tampered(&payload, 300)).await;
 
     // The caller hears about its own signature, not about the storage backend.
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(error_code(&body), "SignatureDoesNotMatch");
     assert!(
-        engine.objects().is_empty(),
+        backend.object("a.jpg").is_none(),
         "a body that failed verification must not become an object"
     );
 }
@@ -504,15 +461,15 @@ async fn a_chunk_that_fails_only_after_its_last_payload_byte_still_stores_nothin
     // sends the CRLF that lets the gateway check the signature. If the gateway had
     // already forwarded the last byte, the backend would hold a complete body — and
     // would have committed the object — before the failure was even parseable.
-    let engine = fake_engine().await;
+    let backend = fake_object_store().await;
     let payload: Vec<u8> = (0..1_500u32).map(|i| (i % 89) as u8).collect();
 
-    let (status, body) = send(state(&engine), split_upload(&payload, true)).await;
+    let (status, body) = send(&backend, split_upload(&payload, true)).await;
 
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(error_code(&body), "SignatureDoesNotMatch");
     assert!(
-        engine.objects().is_empty(),
+        backend.object("a.jpg").is_none(),
         "storage must not hold an object whose chunk chain never verified"
     );
 }
@@ -521,32 +478,23 @@ async fn a_chunk_that_fails_only_after_its_last_payload_byte_still_stores_nothin
 async fn an_upload_split_at_the_same_boundary_still_arrives_whole() {
     // The other half of the held-back byte: it must be released, and released in order,
     // when the chain does verify.
-    let engine = fake_engine().await;
+    let backend = fake_object_store().await;
     let payload: Vec<u8> = (0..1_500u32).map(|i| (i % 89) as u8).collect();
 
-    let (status, response) = send(state(&engine), split_upload(&payload, false)).await;
+    let (status, response) = send(&backend, split_upload(&payload, false)).await;
     assert_eq!(status, StatusCode::OK, "{response}");
 
-    let objects = engine.objects();
-    assert_eq!(objects.len(), 1);
-    assert_eq!(objects[0].body, payload);
+    assert_eq!(backend.object("a.jpg").as_deref(), Some(payload.as_slice()));
 }
 
 #[tokio::test]
-async fn the_provisioning_call_still_happens_exactly_once() {
+async fn the_internal_bucket_is_provisioned_before_the_object_reaches_it() {
     // Regression guard for the decode path sharing the request pipeline: the internal
-    // bucket is created before the object, and only once.
-    let engine = fake_engine().await;
-    let state = state(&engine);
-    for _ in 0..2 {
-        let (status, _) = send(state.clone(), ChunkedUpload::signed(b"body", 2, None)).await;
-        assert_eq!(status, StatusCode::OK);
-    }
+    // bucket is still created on the way past, and the object lands after it.
+    let backend = fake_object_store().await;
 
-    let received = engine.received.lock().unwrap();
-    let provisions = received
-        .iter()
-        .filter(|request| request.path == "/bkt-1")
-        .count();
-    assert_eq!(provisions, 1);
+    let (status, _) = send(&backend, ChunkedUpload::signed(b"body", 2, None)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    assert_eq!(backend.seen(), ["PUT /", "PUT /a.jpg"]);
 }

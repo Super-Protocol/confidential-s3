@@ -32,7 +32,7 @@ use axum::body::Body;
 use bytes::Bytes;
 use http_body::{Body as HttpBody, Frame};
 
-use gateway_auth::sigv4::chunked::{SignedChunkDecoder, SignedChunkedPayload};
+use gateway_auth::sigv4::chunked::{ChunkedDecoder, SignedChunkedPayload};
 use gateway_core::GatewayError;
 
 /// Somewhere for a mid-stream verification failure to be recorded, so the handler can
@@ -75,7 +75,7 @@ pub(crate) fn decode_signed_chunks(
 
 struct DecodedBody {
     inner: Body,
-    decoder: SignedChunkDecoder,
+    decoder: ChunkedDecoder,
     outcome: VerificationOutcome,
     /// The last decoded byte, withheld until the chain has verified to its end so that
     /// the backend cannot see — and therefore cannot store — a complete body first.

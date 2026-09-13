@@ -120,6 +120,26 @@ upstream:
   backend path-style. That works for Garage and MinIO but not for every S3-compatible
   service, so an external backend is addressed however its `force_path_style` says. It is
   independent of how the client addressed the gateway.
+- `crates/gateway-auth/src/sigv4/chunked.rs` — `aws-chunked` framing, and the chunk chain
+  that signs it (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`), verified and decoded as it
+  streams. The source forwarded the client's framing verbatim after re-signing the
+  headers, which cannot work: the chunk signatures chain from a seed signature that
+  re-signing replaced, so the backend refused the body with its own opaque signature
+  error — for a request that had already been authenticated and authorized. That is the
+  default `PutObject` mode of the AWS Java SDK over plain HTTP, and terminating the
+  framing at the gateway is the only place the caller's signing key exists to check it
+  with. The same hazard is still in the source.
+
+  **One decoder, both data paths.** The encrypted path has to reach the plaintext it
+  seals, so it decodes the unsigned framing too — the same parser, constructed with no
+  chain (`ChunkedDecoder::unsigned`). Two implementations of chunk framing would be two
+  places for a divergence to become a security bug. `encrypted/aws_chunked.rs` keeps only
+  that mode's policy: which framings it accepts, and where the plaintext length comes
+  from. See the payload-modes table in [`README.md`](./README.md).
+- `crates/gateway-proxy/src/chunked_body.rs` — the streaming body that does the decoding
+  for the re-sign path, holds its last byte back until the chain has verified to its end,
+  and carries a mid-stream verification failure to the handler so the caller is told
+  about its signature rather than about the storage backend.
 
 ## Not a port: stage 2's own additions
 
@@ -133,21 +153,6 @@ upstream:
 - `crates/gateway-proxy/src/provision.rs` — creating an internal bucket in the engine on
   first use, so that "internal is always available, no registration needed" (ADR-001 §3)
   is true without a second component reaching into the engine.
-
-## Not a port: stage 3's own additions
-
-- `crates/gateway-auth/src/sigv4/chunked.rs` — the signed `aws-chunked` chunk chain
-  (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`), verified and decoded as it streams. The source
-  forwarded the client's framing verbatim after re-signing the headers, which cannot work:
-  the chunk signatures chain from a seed signature that re-signing replaced, so the
-  backend refused the body with its own opaque signature error — for a request that had
-  already been authenticated and authorized. That is the default `PutObject` mode of the
-  AWS Java SDK over plain HTTP. Terminating the framing at the gateway is the only place
-  the caller's signing key exists to check it with. The same hazard is still in the
-  source. See the payload-modes table in [`README.md`](./README.md).
-- `crates/gateway-proxy/src/chunked_body.rs` — the streaming body that does the decoding,
-  and carries a mid-stream verification failure back to the handler so the caller is told
-  about its signature rather than about the storage backend.
 
 ## Hardened, but not a live bug
 

@@ -21,7 +21,7 @@ use axum::response::Response;
 use http::header::CONTENT_LENGTH;
 use http::request::Parts;
 
-use gateway_auth::sigv4::chunked::{PayloadMode, SignedChunkedPayload};
+use gateway_auth::sigv4::chunked::{PayloadFraming, SignedChunkedPayload};
 use gateway_auth::sigv4::signature::{sign_s3_request, SigningParams};
 use gateway_core::GatewayError;
 
@@ -174,12 +174,12 @@ impl Payload {
         body: Body,
         chunked: Option<&SignedChunkedPayload>,
     ) -> Result<Self, GatewayError> {
-        match (PayloadMode::from_headers(headers), chunked) {
+        match (PayloadFraming::from_headers(headers), chunked) {
             // Signed aws-chunked: each chunk's signature is chained from the caller's
             // seed signature, which re-signing replaces — so the framing has to end
             // here. What the backend gets is the payload, at its decoded length, with
             // the chunk chain already verified on the way past.
-            (PayloadMode::SignedChunked { .. }, Some(chain)) => {
+            (PayloadFraming::Signed { .. }, Some(chain)) => {
                 let length = decoded_content_length(headers)?;
                 let (body, outcome) = decode_signed_chunks(chain, length, body);
                 Ok(Self {
@@ -197,7 +197,7 @@ impl Payload {
             // Signed aws-chunked with no chain to verify it against: only a presigned
             // request can get here, and AWS roots no chunk chain in a presigned
             // signature. Refuse it in terms the caller can act on.
-            (PayloadMode::SignedChunked { .. }, None) => Err(GatewayError::NotImplemented(
+            (PayloadFraming::Signed { .. }, None) => Err(GatewayError::NotImplemented(
                 "a signed aws-chunked payload (x-amz-content-sha256: \
                  STREAMING-AWS4-HMAC-SHA256-PAYLOAD) needs an Authorization header to \
                  chain its chunk signatures from; a presigned request must send its \
@@ -207,7 +207,7 @@ impl Payload {
             // Everything else is already the bytes the backend should see, or framing
             // the backend decodes itself: a full-payload hash, UNSIGNED-PAYLOAD, or
             // STREAMING-UNSIGNED-PAYLOAD-TRAILER.
-            (PayloadMode::AsSent, _) => Ok(Self {
+            (PayloadFraming::Plain | PayloadFraming::Unsigned, _) => Ok(Self {
                 body,
                 hash: headers
                     .get("x-amz-content-sha256")
