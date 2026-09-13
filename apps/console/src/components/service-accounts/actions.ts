@@ -1,10 +1,12 @@
 'use server';
 
+import { digestConditions, parseDigestList } from '@confidential-s3/contracts';
 import { revalidatePath } from 'next/cache';
 import { redirect } from 'next/navigation';
 import { ApiError, api } from '../../lib/api';
 import { type FormState, failed, succeeded } from '../../lib/form';
-import type { Credentials, PolicyAction, ServiceAccount } from '../../lib/types';
+import type { Confinement, Credentials, PolicyAction, ServiceAccount } from '../../lib/types';
+import { hasUnfilledPlaceholder } from './confinement';
 
 /**
  * Create an account. The response carries the only copy of the secret key there will
@@ -99,6 +101,66 @@ export async function setGrantAction(previous: FormState, formData: FormData): P
     }
   } catch (error) {
     return failed(previous, error, 'The grant could not be saved.');
+  }
+
+  revalidatePath(`/service-accounts/${id}`);
+  return succeeded(previous);
+}
+
+/**
+ * Confine the key to attested callers, in either mode of ADR-001 §8.
+ *
+ * Simple mode sends conditions the console generates from pasted digests — the user
+ * never writes a policy language. Advanced mode sends the module as typed; the control
+ * plane checks it declares a package, and the gateway is what compiles it, so a module
+ * that does not is refused here rather than at the first request it denies.
+ */
+export async function setConfinementAction(previous: FormState, formData: FormData): Promise<FormState> {
+  const id = String(formData.get('accountId') ?? '');
+  const mode = String(formData.get('mode') ?? '');
+
+  let body: { mode: string; conditions?: unknown; rego?: string };
+  if (mode === 'advanced') {
+    const rego = String(formData.get('rego') ?? '').trim();
+    if (!rego) return failed(previous, null, 'Write a Rego module, or use the simple mode.');
+    if (hasUnfilledPlaceholder(rego)) {
+      // The template is valid Rego that admits nobody. Saved unchanged it would lock the
+      // key out of every bucket and say "saved" while doing it.
+      return failed(previous, null, 'Replace the placeholder digest in the template before saving.');
+    }
+    body = { mode, rego };
+  } else {
+    const digests = parseDigestList(String(formData.get('digests') ?? ''));
+    if (digests.length === 0) {
+      // An empty `one_of` admits nobody: saving it would look like removing confinement
+      // and do the opposite.
+      return failed(previous, null, 'Paste at least one evidence digest, or remove the confinement.');
+    }
+    body = { mode: 'simple', conditions: digestConditions(digests) };
+  }
+
+  try {
+    await api<Confinement>(`/service-accounts/${id}/policy`, { method: 'PUT', body });
+  } catch (error) {
+    return failed(previous, error, 'The confinement policy could not be saved.');
+  }
+
+  revalidatePath(`/service-accounts/${id}`);
+  return succeeded(previous);
+}
+
+/** Remove confinement: the key admits any client again, which is the default. */
+export async function removeConfinementAction(previous: FormState, formData: FormData): Promise<FormState> {
+  const id = String(formData.get('accountId') ?? '');
+
+  try {
+    await api<void>(`/service-accounts/${id}/policy`, { method: 'DELETE' }).catch((error) => {
+      // Already unconfined is the state the caller asked for.
+      if (error instanceof ApiError && error.status === 404) return;
+      throw error;
+    });
+  } catch (error) {
+    return failed(previous, error, 'The confinement policy could not be removed.');
   }
 
   revalidatePath(`/service-accounts/${id}`);

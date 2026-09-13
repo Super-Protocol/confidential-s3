@@ -1,0 +1,77 @@
+/**
+ * A stand-in attestation service, shared by the two confinement suites — the data
+ * plane's (`tests/e2e`) and the console's (`tests/console-e2e`).
+ *
+ * In a real deployment this is whatever the caller's environment offers: the gateway
+ * dereferences the `evidence_token` from the access-key envelope against the
+ * `evidence_source` URL the same envelope carries, and treats the JSON it gets back as
+ * the caller's evidence (ADR-001 §2). Nothing about the document's shape is the
+ * gateway's business, so a handful of canned tokens is a faithful stand-in.
+ *
+ * Bound to 127.0.0.1 on an ephemeral port: the gateway under test runs on the host, and
+ * the URL travels inside the credential rather than through any configuration — so
+ * neither suite needs a service started for it by its `run.sh`.
+ */
+
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+/** Tokens this service knows, and the document each dereferences to. */
+export const TOKENS = {
+  /** Matches the digest every confined account in `seed.sql` expects. */
+  matching: 'tok-matching',
+  /** A well-formed document naming a digest no policy names. */
+  impostor: 'tok-impostor',
+  /** Unknown to the service: a revoked or expired token, answered 404. */
+  unknown: 'tok-unknown',
+};
+
+const DOCUMENTS: Record<string, Record<string, unknown>> = {
+  [TOKENS.matching]: { evidenceDigest: 'sha256:9f2c4e1a', tcbStatus: 'UpToDate' },
+  [TOKENS.impostor]: { evidenceDigest: 'sha256:impostor', tcbStatus: 'UpToDate' },
+};
+
+/**
+ * Start the service. Returns the `{token}` URL template to put in an access key, a
+ * counter of how many documents it has actually served, and a `close`.
+ */
+export type EvidenceService = {
+  /** The `{token}` URL template that goes into an access key's `evidence_source`. */
+  source: string;
+  /** How many documents the gateway has actually fetched — the cache's witness. */
+  servedCount: () => number;
+  close: () => Promise<void>;
+};
+
+export async function startEvidenceService(): Promise<EvidenceService> {
+  let served = 0;
+
+  const server = createServer((request, response) => {
+    const token = decodeURIComponent((request.url ?? '').split('/').pop() ?? '');
+    const document = DOCUMENTS[token];
+
+    if (!document) {
+      response.writeHead(404, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: 'no such evidence token' }));
+      return;
+    }
+
+    served += 1;
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(document));
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const { port } = server.address() as AddressInfo;
+
+  return {
+    source: `http://127.0.0.1:${port}/evidence/{token}`,
+    servedCount: () => served,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }),
+  };
+}

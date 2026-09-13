@@ -36,7 +36,7 @@ so a file read on its own still says where it came from.
 | `crates/gateway-auth/src/evidence/cache.rs` | `src/auth/evidence/cache.rs` | Redis L2 tier removed |
 | `crates/gateway-auth/src/iam.rs` | `src/iam/` | reduced to two traits plus an in-memory implementation |
 | `crates/gateway-store/` | `src/store/` (Redis) | rewritten against PostgreSQL: the same job, none of the same code |
-| `crates/gateway-policy/src/engine.rs` | `src/policy/engine.rs` | rules from a `PolicyStore`; built-in model compiled in; `RwLock` → `Mutex` (evaluation needs `&mut`) |
+| `crates/gateway-policy/src/engine.rs` | `src/policy/engine.rs` | rules from a `PolicyStore`; built-in model compiled in; `RwLock` → `Mutex` (evaluation needs `&mut`); an evaluation failure is a denial rather than an error (see below); advanced-mode tenant modules compiled per policy |
 | `crates/gateway-policy/src/input.rs` | `src/policy/input.rs` | verbatim |
 | `crates/gateway-policy/src/store.rs` | `src/store/` | reduced to a trait plus an in-memory implementation |
 | `crates/gateway-proxy/src/exact_len_body.rs` | `src/proxy/exact_len_body.rs` | verbatim |
@@ -59,7 +59,7 @@ so a file read on its own still says where it came from.
 
 ## Bugs fixed in the port
 
-Three, all found by writing tests the source did not have. They are worth reporting
+Seven, all found by writing tests the source did not have. They are worth reporting
 upstream:
 
 1. **Percent-decoding mangled non-ASCII object keys** (`parser.rs`). The source decoded
@@ -96,6 +96,20 @@ upstream:
    expiries are now all hard failures, and a post-dated URL is refused rather than being
    allowed to outlive the ceiling.
 
+## Not a port: stage 4's own additions
+
+- **Advanced-mode confinement** (`policy/engine.rs`). The source had one built-in model
+  and no way for a tenant to supply their own. A module is compiled into *its own*
+  Regorus engine and its `allow` is ANDed with the built-in model's, so it can narrow the
+  grants and never widen them — and a module that happened to declare `package s3` cannot
+  merge into the model that reads them. Compiled modules are cached by a digest of their
+  source, failures included.
+- **Deny on evidence-fetch failure** (`gateway/src/server.rs`, `auth/sigv4/mod.rs`). The
+  source raised an unreachable evidence service as an authentication error, which took
+  down unconfined accounts that carry a token but ask nothing of it. Resolution failure
+  is now reported alongside the identity and refused only where ADR-001 §8 calls for it:
+  when the account is confined.
+
 ## Not a port: stage 3's own additions
 
 - `crates/gateway-core/src/sealed.rs` — opening the back-storage credentials the control
@@ -131,15 +145,35 @@ names, so neither was broken — but nothing said so. The port lowercases at ins
 `extra_headers_are_signed_under_their_lowercased_name` fails if that is undone. The same
 latent hazard is still in the source.
 
+6. **An unevaluable policy answered 500 instead of denying** (`policy/engine.rs`). Every
+   Regorus failure was returned to the caller and rendered as `500 InternalError`. The
+   reachable case is `glob.match` in regorus being backed by `wax`, which **rejects `:`
+   inside a pattern**: `{"glob": "sha256:*"}` — the shape a user reaches for when
+   matching a digest — cannot compile, so evaluating the rule fails. An authorization
+   decision became a gateway fault, which clients retry and operators page on; and
+   because one rule set is evaluated as a whole, one bad condition revoked every other
+   grant the account held.
+
+   The port cannot report a policy failure as a server error at all: `PolicyEngine::
+   decide` does not return a `Result`. A rule that cannot be evaluated grants nothing,
+   and the rules are re-evaluated one at a time on failure so that a broken rule denies
+   only itself. Pinned by `a_condition_the_engine_cannot_evaluate_denies_instead_of_
+   failing`, `an_unevaluable_rule_denies_only_itself`, the same case at the HTTP boundary
+   in `gateway`'s suite, and end to end in `tests/e2e/src/confinement.e2e.ts`. **Still
+   live upstream**, and the reason this list exists.
+
+7. **An unconfined grant refused an attested caller** (`policy.rego`). The first `allow`
+   branch required `input.evidence == null`, so a client that presented an evidence token
+   — which a TEE-resident client does on every request — was denied by a grant that asked
+   nothing of it. ADR-001 §8 says an account with no policy admits *any* client. The
+   branch now checks only the grant.
+
 ## Behaviour worth knowing about
 
-`glob.match` in regorus is backed by `wax`, which **rejects `:` inside a pattern**. A
-condition like `{"glob": "sha256:*"}` is not a usable glob, and a pattern the engine
-cannot compile makes the evaluation error out — fail-closed, but as a 500 rather than a
-denial. Use `one_of` (what the console's simple mode generates) or `prefix` for
-digest-shaped values. Pinned by
-`gateway-policy`'s `a_glob_pattern_regorus_cannot_compile_fails_closed`, documented in
-`contracts/README.md`.
+`glob.match` in regorus is backed by `wax`, which **rejects `:` inside a pattern**, so
+`{"glob": "sha256:*"}` is not a usable glob. It denies rather than erroring (above), and
+`contracts/policy/conditions.schema.json` refuses to save one — but use `one_of` (what
+the console's simple mode generates) or `prefix` for digest-shaped values.
 
 ## Keeping the port honest
 

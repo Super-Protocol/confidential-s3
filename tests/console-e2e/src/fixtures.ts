@@ -24,6 +24,38 @@ export const test = base.extend<Record<never, never>>({
 
 export { expect };
 
+/** The gateway's S3 endpoint, for the cases that check a policy the console just wrote. */
+export function s3Endpoint(): string {
+  const endpoint = process.env.CONSOLE_E2E_S3_ENDPOINT;
+  if (!endpoint) {
+    throw new Error('CONSOLE_E2E_S3_ENDPOINT is not set — run this suite through tests/console-e2e/run.sh');
+  }
+  return endpoint;
+}
+
+/**
+ * Create an access key through the UI and return the credentials the dialog shows once.
+ *
+ * The secret exists nowhere else — only the salt is stored — so every case that needs to
+ * sign a request has to capture it here.
+ */
+export async function createAccessKey(page: Page, name: string): Promise<{ accessKey: string; secretKey: string }> {
+  await page.goto('/service-accounts');
+  await page.getByRole('button', { name: 'New access key' }).click();
+
+  const form = page.getByRole('dialog');
+  await form.getByLabel('Name', { exact: true }).fill(name);
+  await form.getByRole('button', { name: 'Create', exact: true }).click();
+
+  const shown = page.getByRole('dialog').filter({ hasText: 'Copy the secret key now' });
+  await expect(shown).toBeVisible();
+  const accessKey = await shown.getByTestId('access-key').innerText();
+  const secretKey = await shown.getByTestId('secret-key').innerText();
+  await shown.getByRole('button', { name: 'I have copied it' }).click();
+
+  return { accessKey, secretKey };
+}
+
 /** Create a bucket through the UI and return to its page. */
 export async function createInternalBucket(page: Page, name: string): Promise<void> {
   await page.goto('/buckets');

@@ -96,7 +96,7 @@ export default async function ServiceAccountPage({ params }: PageProps) {
 
         <section className="flex flex-col gap-3">
           <h2 className="font-semibold text-sm">Confinement</h2>
-          <ConfinementCard confinement={account.confinement} />
+          <ConfinementCard accountId={account.id} confinement={account.confinement} />
         </section>
       </div>
     </>

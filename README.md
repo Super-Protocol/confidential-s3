@@ -31,11 +31,13 @@ tests/e2e        the AWS SDK against the real gateway, a real Garage and a real
 tests/console-e2e  Playwright against the console with the whole deployment behind
                  it: gateway, control plane, Garage, PostgreSQL
 docs/adr/        accepted architecture decisions
+docs/contracts/  the interfaces two components have to agree on, written out:
+                 control-plane state, and the policy `input` a tenant writes Rego against
 ```
 
 Most of the data plane is ported from `swarm-cloud/apps/swarm-gatekeeper`;
 [`apps/gateway/PORTED.md`](apps/gateway/PORTED.md) records what came from where, what was
-deliberately left behind, and the three bugs the port fixed on the way.
+deliberately left behind, and the bugs the port fixed on the way.
 
 ## Getting started
 
@@ -62,8 +64,12 @@ parameters, and serves workspaces, members, back storages, buckets and service a
 The console covers all of it: first sign-in with the bootstrap token, buckets and a file
 browser, access keys with their grants, back storages, members and settings.
 
-`external` and `external-encrypted` buckets are still refused rather than served wrongly,
-and confinement is readable but not yet editable. The ADR is the source of truth for where
-it goes next.
+A service account can be confined to attested callers (ADR-001 §8), in either mode: paste
+the evidence digests you expect, or write Rego against
+[the documented `input`](docs/contracts/policy-input.md). Unconfined is the default and
+means an ordinary S3 credential.
+
+What is left is the listing itself — the Helm chart, the marketplace app and the stand
+deployment. The ADR is the source of truth for where it goes next.
 
 Contributing, branching and the pre-PR checklist: [CONTRIBUTING.md](CONTRIBUTING.md).

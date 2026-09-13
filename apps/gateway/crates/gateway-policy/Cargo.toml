@@ -11,10 +11,12 @@ gateway-core.workspace = true
 
 anyhow.workspace = true
 async-trait.workspace = true
+moka = { workspace = true, features = ["sync"] }
 parking_lot.workspace = true
 regorus.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

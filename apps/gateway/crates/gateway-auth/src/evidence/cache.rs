@@ -37,27 +37,28 @@ impl EvidenceCache {
 
     /// Return the evidence for `token`, fetching it on a miss.
     ///
-    /// The cache key is the SHA-256 of the token, never the token itself, so a heap dump
-    /// of the gateway does not hand out usable credentials.
+    /// The cache key is a SHA-256 over the token *and the service it is dereferenced
+    /// against*, never the token itself, so a heap dump of the gateway does not hand out
+    /// usable credentials. The source is part of the key because it is caller-supplied:
+    /// keyed on the token alone, one caller naming their own evidence service would
+    /// decide what document another caller presenting the same token gets back.
     pub async fn get_or_fetch(
         &self,
         token: &str,
         source: Option<&str>,
     ) -> Result<Evidence, GatewayError> {
+        let key = cache_key(token, source);
         let hash = token_hash(token);
 
-        if let Some(evidence) = self.entries.get(&hash).await {
+        if let Some(evidence) = self.entries.get(&key).await {
             tracing::trace!(hash = %hash, "evidence cache hit");
             return Ok(evidence);
         }
 
         tracing::debug!(hash = %hash, "evidence cache miss, fetching from service");
         let data = self.client.fetch(token, source).await?;
-        let evidence = Evidence {
-            data,
-            hash: hash.clone(),
-        };
-        self.entries.insert(hash, evidence.clone()).await;
+        let evidence = Evidence { data, hash };
+        self.entries.insert(key, evidence.clone()).await;
 
         Ok(evidence)
     }
@@ -69,10 +70,21 @@ impl EvidenceCache {
     }
 }
 
-/// SHA-256 hex digest of an evidence token (used as the cache key).
+/// SHA-256 hex digest of an evidence token. Travels with the document as its identity.
 fn token_hash(token: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// The cache key: token and source together, so two callers naming different evidence
+/// services never share an entry. Length-prefixed, so `("ab", "c")` and `("a", "bc")`
+/// are different keys.
+fn cache_key(token: &str, source: Option<&str>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.len().to_le_bytes());
+    hasher.update(token.as_bytes());
+    hasher.update(source.unwrap_or("").as_bytes());
     format!("{:x}", hasher.finalize())
 }
 
@@ -157,6 +169,26 @@ mod tests {
             .unwrap();
         assert_eq!(evidence.hash.len(), 64);
         assert!(!evidence.hash.contains("super-secret-token"));
+    }
+
+    #[tokio::test]
+    async fn the_same_token_against_a_different_service_is_a_different_entry() {
+        // `evidence_source` is caller-supplied. Keyed on the token alone, a caller
+        // pointing at their own service would fill the entry every other caller
+        // presenting that token then reads.
+        let client = CountingClient::new(false);
+        let cache = EvidenceCache::new(client.clone(), Duration::from_secs(60), 100);
+
+        cache
+            .get_or_fetch("tok", Some("https://evidence.example/{token}"))
+            .await
+            .unwrap();
+        cache
+            .get_or_fetch("tok", Some("https://evil.example/{token}"))
+            .await
+            .unwrap();
+
+        assert_eq!(client.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

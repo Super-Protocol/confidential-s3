@@ -150,11 +150,16 @@ GATEWAY_S3_ENDPOINT="http://127.0.0.1:${GATEWAY_PORT}" \
 PIDS+=($!)
 wait_for 'the control plane' 90 curl -fsS "http://127.0.0.1:${API_PORT}/readyz"
 
+# The same master key the control plane got: it seals a registered back storage's
+# credentials on one side and opens them on the other, so a run where the two differ has
+# a gateway that cannot read anything external. The gateway has required it since the
+# encrypted mode landed, and this suite went red the day it did.
 log "starting the gateway on ${GATEWAY_PORT}"
 DATABASE_URL="${DATABASE_URL}" \
 INTERNAL_ENGINE_ENDPOINT="http://127.0.0.1:${CONSOLE_E2E_GARAGE_PORT}" \
 INTERNAL_ENGINE_ACCESS_KEY="${ENGINE_ACCESS_KEY}" \
 INTERNAL_ENGINE_SECRET_KEY="${ENGINE_SECRET_KEY}" \
+MASTER_KEY="${MASTER_KEY}" \
 GATEWAY_CONFIG="${E2E_DIR}/gateway.console-e2e.yaml" \
 RUST_LOG="${RUST_LOG:-info}" \
   "${REPO_ROOT}/apps/gateway/target/debug/gateway" >"${LOG_DIR}/gateway.log" 2>&1 &
@@ -179,4 +184,7 @@ wait_for 'the console' 90 curl -fsS "http://127.0.0.1:${CONSOLE_E2E_CONSOLE_PORT
 
 log 'running the suite'
 cd "${E2E_DIR}"
+# The confinement cases drive the gateway directly with the credential the console just
+# issued: a policy the UI writes is only proven by the data plane enforcing it.
+export CONSOLE_E2E_S3_ENDPOINT="http://127.0.0.1:${GATEWAY_PORT}"
 pnpm exec playwright test "$@"
