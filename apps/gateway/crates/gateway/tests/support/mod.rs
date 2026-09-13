@@ -8,14 +8,20 @@
 //! it wrote — through the chunk layout, the range arithmetic and the multipart
 //! assembly — so the tests need a backend that keeps bytes and honours `Range`.
 //!
-//! Small on purpose: it implements exactly the operations
-//! `gateway_proxy::encrypted` performs, and nothing else.
+//! Small on purpose: it implements exactly the operations the data paths perform, and
+//! nothing else.
+//!
+//! Every test binary that declares `mod support` compiles its own copy, and each one
+//! uses a different part of it — `encrypted.rs` reads bytes back, `signed_chunked.rs`
+//! reads the headers a write arrived with — so an accessor is always unused somewhere.
+#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use axum::extract::Request;
+use axum::http::HeaderMap;
 use axum::routing::any;
 use axum::Router;
 use http_body_util::BodyExt as _;
@@ -33,6 +39,7 @@ pub struct FakeObjectStore {
     pub endpoint: String,
     contents: Arc<Mutex<Contents>>,
     seen: Arc<Mutex<Vec<String>>>,
+    sent: Arc<Mutex<Vec<(String, HeaderMap)>>>,
 }
 
 impl FakeObjectStore {
@@ -52,6 +59,11 @@ impl FakeObjectStore {
             .collect()
     }
 
+    /// What the backend holds under `key`, if anything.
+    pub fn object(&self, key: &str) -> Option<Vec<u8>> {
+        self.contents.lock().unwrap().objects.get(key).cloned()
+    }
+
     /// Every byte the backend holds, concatenated — for asserting that a plaintext
     /// never reached it.
     pub fn all_bytes(&self) -> Vec<u8> {
@@ -67,17 +79,26 @@ impl FakeObjectStore {
     pub fn uploads_in_flight(&self) -> usize {
         self.contents.lock().unwrap().uploads.len()
     }
+
+    /// The headers of every request the backend was sent, paired with the `METHOD /key`
+    /// [`seen`](Self::seen) records — for asserting what the backend was *told* about a
+    /// body, not just what it received.
+    pub fn requests(&self) -> Vec<(String, HeaderMap)> {
+        self.sent.lock().unwrap().clone()
+    }
 }
 
 pub async fn fake_object_store() -> FakeObjectStore {
     let contents = Arc::new(Mutex::new(Contents::default()));
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let (c, s) = (contents.clone(), seen.clone());
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let (c, s, h) = (contents.clone(), seen.clone(), sent.clone());
 
     let app = Router::new().fallback(any(move |request: Request| {
         let contents = c.clone();
         let seen = s.clone();
-        async move { handle(contents, seen, request).await }
+        let sent = h.clone();
+        async move { handle(contents, seen, sent, request).await }
     }));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -90,12 +111,14 @@ pub async fn fake_object_store() -> FakeObjectStore {
         endpoint: format!("http://{}", addr),
         contents,
         seen,
+        sent,
     }
 }
 
 async fn handle(
     contents: Arc<Mutex<Contents>>,
     seen: Arc<Mutex<Vec<String>>>,
+    sent: Arc<Mutex<Vec<(String, HeaderMap)>>>,
     request: Request,
 ) -> axum::response::Response {
     let method = request.method().clone();
@@ -123,6 +146,10 @@ async fn handle(
         .get("range")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+
+    sent.lock()
+        .unwrap()
+        .push((format!("{} /{}", method, key), request.headers().clone()));
 
     seen.lock().unwrap().push(format!(
         "{} /{}{}",
