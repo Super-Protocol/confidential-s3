@@ -30,6 +30,10 @@ tests/e2e        the AWS SDK against the real gateway, a real Garage and a real
                  PostgreSQL — no stubs anywhere in the path
 tests/console-e2e  Playwright against the console with the whole deployment behind
                  it: gateway, control plane, Garage, PostgreSQL
+tests/images     the three published images, brought up together and driven — the
+                 half the suites above cannot cover
+deploy/          what a deployment needs and the source tree does not: the engine
+                 bootstrap the marketplace chart runs as a Job
 docs/adr/        accepted architecture decisions
 docs/contracts/  the interfaces two components have to agree on, written out:
                  control-plane state, and the policy `input` a tenant writes Rego against
@@ -53,6 +57,41 @@ Per-component notes: [`apps/gateway`](apps/gateway/README.md),
 [`apps/api`](apps/api/README.md), [`apps/console`](apps/console/README.md),
 [`contracts`](contracts/README.md).
 
+## Images
+
+Three, published to GitHub Container Registry by
+[`.github/workflows/release-images.yml`](.github/workflows/release-images.yml) on every push
+to `develop` and `main` and on a `v*` tag:
+
+```
+ghcr.io/super-protocol/confidential-s3/gateway    apps/gateway,  gateway.dockerfile
+ghcr.io/super-protocol/confidential-s3/api        apps/api,      api.dockerfile
+ghcr.io/super-protocol/confidential-s3/console    apps/console,  console.dockerfile
+```
+
+Build them all from the repository root — the whole workspace is the build context, because
+the gateway compiles `contracts/` in and the two Node images resolve a pnpm workspace:
+
+```bash
+docker build -f gateway.dockerfile -t confidential-s3-gateway:local .
+docker build -f api.dockerfile     -t confidential-s3-api:local .
+docker build -f console.dockerfile -t confidential-s3-console:local .
+./tests/images/run.sh                    # the three of them, as a stack
+IMAGE_TAG=build42 ./tests/images/run.sh  # against what CI published under that tag
+```
+
+A marketplace listing pins these **by digest**, never by tag: a deployment publishes signed
+evidence of what it is running, and a moving tag would leave the manifests — and the attested
+digest — unchanged while the software behind them was replaced. Each release run prints the
+digest it published in its summary; that is what
+[`swarm-marketplace-catalog`](https://github.com/Super-Protocol/swarm-marketplace-catalog)
+copies into `apps/confidential-s3/app.yaml`.
+
+Neither Node image takes build configuration. The console reads `API_BASE_URL` and
+`S3_PUBLIC_ENDPOINT` from its environment on every request, so **one published digest serves
+any hostname** — which is what lets a listing pin the image and still let the customer choose
+their own address at deploy time.
+
 ## Status
 
 The S3 data plane serves **internal** buckets end to end: an `aws s3` client authenticates
@@ -69,7 +108,12 @@ the evidence digests you expect, or write Rego against
 [the documented `input`](docs/contracts/policy-input.md). Unconfined is the default and
 means an ordinary S3 credential.
 
-What is left is the listing itself — the Helm chart, the marketplace app and the stand
-deployment. The ADR is the source of truth for where it goes next.
+The three images are published and are a stack: `tests/images/run.sh` brings them up with a
+PostgreSQL and a Garage, bootstraps the engine the way the deployment does, signs in as the
+administrator the parameters seeded, and puts and gets an object through the gateway.
+
+What is left is the stand deployment. The Helm chart and the marketplace listing live in
+[`swarm-marketplace-catalog`](https://github.com/Super-Protocol/swarm-marketplace-catalog);
+the ADR is the source of truth for where the rest goes next.
 
 Contributing, branching and the pre-PR checklist: [CONTRIBUTING.md](CONTRIBUTING.md).
