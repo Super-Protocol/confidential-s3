@@ -1,0 +1,86 @@
+# The three published images, plus the two things they sit on, wired the way the
+# Helm chart wires them: the console talks only to the control plane, the control
+# plane and the gateway share one database and one master key, and the engine's
+# S3 port is reachable by the gateway and nothing else.
+#
+# `IMAGE_TAG` selects what is pulled; `run.sh` defaults it to a local build.
+
+name: confidential-s3-images
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: confidential_s3
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d confidential_s3']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  garage:
+    image: dxflrs/garage:v1.0.1
+    volumes:
+      - ./garage/garage.toml:/etc/garage.toml:ro
+    tmpfs:
+      - /var/lib/garage/meta
+      - /var/lib/garage/data
+
+  # The same script the chart runs as a Job, against the same admin API. It is
+  # what turns a started Garage into one that accepts writes.
+  garage-bootstrap:
+    image: ${API_IMAGE:-confidential-s3-api:local}
+    depends_on:
+      garage: { condition: service_started }
+    environment:
+      GARAGE_ADMIN_URL: http://garage:3903
+      GARAGE_ADMIN_TOKEN: images-smoke-admin-token
+      ENGINE_ACCESS_KEY: ${ENGINE_ACCESS_KEY}
+      ENGINE_SECRET_KEY: ${ENGINE_SECRET_KEY}
+      GARAGE_ZONE: smoke
+    volumes:
+      - ../../deploy/garage-bootstrap.mjs:/app/garage-bootstrap.mjs:ro
+    command: ['node', '/app/garage-bootstrap.mjs']
+    restart: on-failure
+
+  api:
+    image: ${API_IMAGE:-confidential-s3-api:local}
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/confidential_s3
+      MASTER_KEY: ${MASTER_KEY}
+      BOOTSTRAP_ADMIN_EMAIL: admin@example.com
+      BOOTSTRAP_TOKEN: ${BOOTSTRAP_TOKEN}
+      BOOTSTRAP_WORKSPACE_NAME: Smoke
+      GATEWAY_S3_ENDPOINT: http://gateway:9100
+    ports:
+      - '${SMOKE_API_PORT:-3020}:3000'
+
+  gateway:
+    image: ${GATEWAY_IMAGE:-confidential-s3-gateway:local}
+    depends_on:
+      api: { condition: service_healthy }
+      garage-bootstrap: { condition: service_completed_successfully }
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/confidential_s3
+      MASTER_KEY: ${MASTER_KEY}
+      INTERNAL_ENGINE_ENDPOINT: http://garage:3900
+      INTERNAL_ENGINE_ACCESS_KEY: ${ENGINE_ACCESS_KEY}
+      INTERNAL_ENGINE_SECRET_KEY: ${ENGINE_SECRET_KEY}
+      RUST_LOG: info
+    ports:
+      - '${SMOKE_GATEWAY_PORT:-9120}:9100'
+
+  console:
+    image: ${CONSOLE_IMAGE:-confidential-s3-console:local}
+    depends_on:
+      api: { condition: service_healthy }
+    environment:
+      API_BASE_URL: http://api:3000/api
+      S3_PUBLIC_ENDPOINT: http://localhost:${SMOKE_GATEWAY_PORT:-9120}
+    ports:
+      - '${SMOKE_CONSOLE_PORT:-4320}:4300'

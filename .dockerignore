@@ -1,0 +1,24 @@
+# The build context is the whole workspace, so what is excluded here is what
+# never reaches a builder stage — and every path below is either rebuilt inside
+# the image or has no business in one.
+node_modules
+**/node_modules
+dist
+**/dist
+.next
+**/.next
+target
+**/target
+coverage
+**/coverage
+test-output
+**/test-output
+.git
+.github
+docs
+tests/console-e2e/logs
+tests/console-e2e/test-output
+**/*.tsbuildinfo
+**/*.log
+.env
+.env.local
