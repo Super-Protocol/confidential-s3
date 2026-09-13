@@ -19,7 +19,14 @@
 //! the same kind of rule — a grant is a rule with no `conditions`, a confined grant the
 //! same rule with them — so there is no second authorization mechanism that could drift
 //! out of agreement with the first. No rules at all means no access: the model is
-//! default-deny.
+//! default-deny. Advanced-mode confinement (ADR-001 §8) is the tenant's own Rego, ANDed
+//! with that decision by the policy engine rather than replacing it.
+//!
+//! The one thing step 4 adds on top of the engine: a caller whose evidence token could
+//! not be dereferenced is refused if — and only if — the account is confined. The ADR
+//! calls for a denial on fetch failure whenever a policy is set, while an unconfined
+//! account is an ordinary S3 credential that never consults the evidence service and
+//! must not be taken down by its outage.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -38,7 +45,7 @@ use gateway_core::xml::{list_all_my_buckets, BucketEntry};
 use gateway_core::{
     classify, Bucket, BucketMode, Decision, GatewayError, NormalizedRequest, Operation,
 };
-use gateway_policy::{PolicyEngine, PolicyStore, S3_POLICY_PACKAGE};
+use gateway_policy::{PolicyEngine, PolicyStore, SubjectPolicy};
 use gateway_proxy::{
     proxy_to_backend, BackendResolver, BucketProvisioner, ControlPlaneBackendResolver,
     EncryptedGateway, EncryptedRequest,
@@ -236,13 +243,14 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
 
     // 5. One decision: does this account hold a rule covering this object and action,
     //    and does this caller satisfy whatever that rule requires of it?
-    let rules = state.policy_store.rules_for_subject(&sa.id).await?;
-    let normalized = normalized_request(&authed, &bucket, &key, operation);
-    if state
+    let policy = state
         .policy
-        .enforce_rules(&normalized, S3_POLICY_PACKAGE, &rules)?
-        == Decision::Deny
-    {
+        .load(state.policy_store.as_ref(), &sa.id)
+        .await?;
+    refuse_unresolved_evidence(&authed, &policy)?;
+
+    let normalized = normalized_request(&authed, &bucket, &key, operation);
+    if state.policy.decide(&normalized, &policy) == Decision::Deny {
         return Err(GatewayError::Auth(format!(
             "{} on {} is not allowed for {}",
             normalized.action, normalized.object, sa.id
@@ -297,6 +305,34 @@ fn decode_key(key: &str) -> Result<String, GatewayError> {
         .map_err(|_| GatewayError::InvalidRequest("the object key is not valid UTF-8".into()))
 }
 
+/// ADR-001 §8: deny on evidence-fetch failure whenever a confinement policy is set.
+///
+/// Checked here rather than inside the engine, because it is not a property of the rules:
+/// the evidence document is simply absent by the time the model sees it, and absent
+/// evidence satisfies no condition. What this adds is the *reason*, in the log — a
+/// confined account that starts refusing every caller because its evidence service is
+/// unreachable looks exactly like a policy that stopped matching, and the two are hours
+/// apart to debug.
+fn refuse_unresolved_evidence(
+    authed: &AuthenticatedRequest,
+    policy: &SubjectPolicy,
+) -> Result<(), GatewayError> {
+    if !authed.evidence_unresolved() || !policy.is_confined() {
+        return Ok(());
+    }
+
+    let reason = authed.evidence_error.as_deref().unwrap_or("unknown");
+    tracing::warn!(
+        subject = %authed.service_account.id,
+        %reason,
+        "denied: the account is confined and its caller's evidence could not be dereferenced"
+    );
+    Err(GatewayError::Auth(format!(
+        "evidence could not be dereferenced for the confined account {}",
+        authed.service_account.id
+    )))
+}
+
 fn normalized_request(
     authed: &AuthenticatedRequest,
     bucket: &Bucket,
@@ -330,16 +366,16 @@ async fn list_buckets(
 ) -> Result<Response, GatewayError> {
     let sa: &Arc<ServiceAccount> = &authed.service_account;
     let buckets = state.buckets.list_buckets(&sa.workspace_id).await?;
-    let rules = state.policy_store.rules_for_subject(&sa.id).await?;
+    let policy = state
+        .policy
+        .load(state.policy_store.as_ref(), &sa.id)
+        .await?;
+    refuse_unresolved_evidence(authed, &policy)?;
 
     let mut entries = Vec::with_capacity(buckets.len());
     for bucket in buckets {
         let normalized = normalized_request(authed, &bucket, "", Operation::ListObjects);
-        if state
-            .policy
-            .enforce_rules(&normalized, S3_POLICY_PACKAGE, &rules)?
-            == Decision::Allow
-        {
+        if state.policy.decide(&normalized, &policy) == Decision::Allow {
             entries.push(BucketEntry {
                 name: bucket.name.clone(),
                 creation_date: bucket.created_at.clone(),
@@ -1000,6 +1036,282 @@ mod tests {
             .await
             .unwrap();
         assert!(response.headers().contains_key("x-amz-request-id"));
+    }
+
+    // ── Caller confinement (ADR-001 §8) ──────────────────────────────
+
+    /// The digest a confined account's policy names, and the one its caller presents.
+    const EXPECTED_DIGEST: &str = "sha256:9f2c4e1a";
+
+    /// A stand-in evidence service. Answers with a document, or refuses — which is what
+    /// an unreachable service, an expired token and a revoked one all look like here.
+    struct FakeEvidenceService {
+        document: Option<serde_json::Value>,
+    }
+
+    impl FakeEvidenceService {
+        fn serving(digest: &str) -> Arc<Self> {
+            Arc::new(Self {
+                document: Some(serde_json::json!({ "evidenceDigest": digest })),
+            })
+        }
+
+        fn down() -> Arc<Self> {
+            Arc::new(Self { document: None })
+        }
+    }
+
+    #[async_trait]
+    impl gateway_auth::evidence::EvidenceClient for FakeEvidenceService {
+        async fn fetch(
+            &self,
+            _token: &str,
+            _source: Option<&str>,
+        ) -> Result<serde_json::Value, GatewayError> {
+            self.document
+                .clone()
+                .ok_or_else(|| GatewayError::Auth("evidence service unreachable".into()))
+        }
+    }
+
+    /// A gateway whose authenticator can dereference evidence tokens, with a policy store
+    /// that may confine the account in advanced mode.
+    fn confined_state(
+        engine: &FakeEngine,
+        rules: Vec<PolicyRule>,
+        tenant_rego: Option<&str>,
+        evidence: Arc<FakeEvidenceService>,
+    ) -> AppState {
+        let iam = Arc::new(iam());
+        let cache = Arc::new(EvidenceCache::new(evidence, Duration::from_secs(60), 100));
+        let mut store = InMemoryPolicyStore::new(rules);
+        if let Some(rego) = tenant_rego {
+            store = store.with_tenant_rego(rego);
+        }
+
+        AppState::new(AppStateParts {
+            authenticator: Arc::new(SigV4Authenticator::new(iam.clone(), Some(cache), vec![])),
+            buckets: iam,
+            policy_store: Arc::new(store),
+            backends: Arc::new(ControlPlaneBackendResolver::new(
+                InternalEngine {
+                    endpoint: engine.endpoint.clone(),
+                    access_key: ENGINE_ACCESS_KEY.into(),
+                    secret_key: "SK1".into(),
+                    region: "garage".into(),
+                },
+                Arc::new(InMemoryBackStorages::new()),
+            )),
+            provisioner: Arc::new(BucketProvisioner::new(Duration::from_secs(60), 100)),
+            encrypted: Arc::new(EncryptedGateway::new(
+                Arc::new(gateway_proxy::InMemoryObjectIndex::new()),
+                Arc::new(gateway_proxy::InMemoryBucketKeys::new()),
+                gateway_crypto::DEFAULT_CHUNK_SIZE,
+            )),
+            readiness: Arc::new(AlwaysReady),
+        })
+        .unwrap()
+    }
+
+    /// Read and list on `photos`, confined by whatever `conditions` say.
+    fn confined_with(conditions: serde_json::Value) -> Vec<PolicyRule> {
+        ["read", "list"]
+            .iter()
+            .map(|action| {
+                PolicyRule::allow("sa-1", "/s3/bkt-1/**", action)
+                    .with_conditions(conditions.clone())
+            })
+            .collect()
+    }
+
+    /// A request signed with a credential whose access key carries an evidence token —
+    /// the access-key envelope of ADR-001 §2, which is how an unmodified SDK attests.
+    fn signed_attested(path: &str, sa_id: &str) -> Request {
+        let access_key = AccessKeyPayload {
+            sa_id: sa_id.into(),
+            evidence_token: Some("tok-abc".into()),
+            evidence_source: Some("https://evidence.example/v1/{token}".into()),
+        }
+        .encode();
+        let secret = derive_secret_key(&access_key, SALT);
+        let signed = sign_s3_request(&SigningParams {
+            method: "GET",
+            path,
+            query: "",
+            host: HOST,
+            access_key: &access_key,
+            secret_key: &secret,
+            region: "us-east-1",
+            payload_hash: "UNSIGNED-PAYLOAD",
+            extra_headers: &[],
+        });
+
+        Request::builder()
+            .method("GET")
+            .uri(path)
+            .header("host", HOST)
+            .header("x-amz-date", &signed.x_amz_date)
+            .header("x-amz-content-sha256", &signed.x_amz_content_sha256)
+            .header("authorization", &signed.authorization)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_confined_account_admits_a_caller_whose_evidence_matches() {
+        let engine = fake_engine().await;
+        let state = confined_state(
+            &engine,
+            confined_with(serde_json::json!({ "evidenceDigest": { "one_of": [EXPECTED_DIGEST] } })),
+            None,
+            FakeEvidenceService::serving(EXPECTED_DIGEST),
+        );
+
+        let (status, body) = send(state, signed_attested("/photos/a.jpg", "sa-1")).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "engine-ok");
+    }
+
+    #[tokio::test]
+    async fn a_confined_account_refuses_a_caller_whose_evidence_does_not_match() {
+        let engine = fake_engine().await;
+        let state = confined_state(
+            &engine,
+            confined_with(serde_json::json!({ "evidenceDigest": { "one_of": [EXPECTED_DIGEST] } })),
+            None,
+            FakeEvidenceService::serving("sha256:impostor"),
+        );
+
+        let (status, body) = send(state, signed_attested("/photos/a.jpg", "sa-1")).await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&body), "AccessDenied");
+    }
+
+    /// The regression test for the ported defect (SUP-123), at the boundary a client
+    /// actually sees.
+    ///
+    /// A `glob` condition on a digest is a pattern regorus cannot compile, and the
+    /// evaluation failure used to surface as `500 InternalError` — an authorization
+    /// decision reported as a gateway fault, which a client retries and an operator pages
+    /// on. It is a denial: the rule grants nothing, because nothing about it could be
+    /// checked.
+    #[tokio::test]
+    async fn a_condition_the_engine_cannot_evaluate_is_a_denial_not_a_500() {
+        let engine = fake_engine().await;
+        let state = confined_state(
+            &engine,
+            confined_with(serde_json::json!({ "evidenceDigest": { "glob": "sha256:*" } })),
+            None,
+            FakeEvidenceService::serving(EXPECTED_DIGEST),
+        );
+
+        let (status, body) = send(state, signed_attested("/photos/a.jpg", "sa-1")).await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&body), "AccessDenied");
+        assert!(!body.contains("InternalError"), "{body}");
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_confined_account_denies_when_its_evidence_cannot_be_fetched() {
+        // ADR-001 §8: deny on fetch failure whenever a confinement policy is set.
+        let engine = fake_engine().await;
+        let state = confined_state(
+            &engine,
+            confined_with(serde_json::json!({ "evidenceDigest": EXPECTED_DIGEST })),
+            None,
+            FakeEvidenceService::down(),
+        );
+
+        let (status, body) = send(state, signed_attested("/photos/a.jpg", "sa-1")).await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&body), "AccessDenied");
+    }
+
+    #[tokio::test]
+    async fn an_unconfined_account_is_unaffected_by_an_evidence_service_outage() {
+        // The other half of the same rule: an ordinary S3 credential never consults the
+        // evidence service, and an outage of one it does not use must not take it down —
+        // even when the client happens to carry a token.
+        let engine = fake_engine().await;
+        let state = confined_state(&engine, default_rules(), None, FakeEvidenceService::down());
+
+        let (status, body) = send(state, signed_attested("/photos/a.jpg", "sa-1")).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "engine-ok");
+    }
+
+    #[tokio::test]
+    async fn advanced_mode_confines_the_account_with_the_tenants_own_rego() {
+        let rego = format!(
+            "package sa_policy\n\ndefault allow = false\n\nallow {{\n\tinput.evidence.evidenceDigest == \"{}\"\n}}\n",
+            EXPECTED_DIGEST
+        );
+
+        // The matching caller gets through.
+        let engine = fake_engine().await;
+        let state = confined_state(
+            &engine,
+            default_rules(),
+            Some(&rego),
+            FakeEvidenceService::serving(EXPECTED_DIGEST),
+        );
+        let (status, _) = send(state, signed_attested("/photos/a.jpg", "sa-1")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // An unattested one does not, even though the grant itself carries no conditions.
+        let engine = fake_engine().await;
+        let state = confined_state(
+            &engine,
+            default_rules(),
+            Some(&rego),
+            FakeEvidenceService::serving(EXPECTED_DIGEST),
+        );
+        let (status, body) = send(state, signed("GET", "/photos/a.jpg", "", "sa-1")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&body), "AccessDenied");
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_advanced_mode_module_that_does_not_compile_denies_rather_than_500() {
+        let engine = fake_engine().await;
+        let state = confined_state(
+            &engine,
+            default_rules(),
+            Some("this is not rego"),
+            FakeEvidenceService::serving(EXPECTED_DIGEST),
+        );
+
+        let (status, body) = send(state, signed_attested("/photos/a.jpg", "sa-1")).await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&body), "AccessDenied");
+        assert!(!body.contains("InternalError"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_listing_shows_a_confined_bucket_to_a_caller_that_can_satisfy_it() {
+        // The mirror of `list_buckets_hides_a_bucket_whose_grant_this_caller_cannot_
+        // satisfy`: the same listing, the same rules, an attested caller. A confined
+        // bucket that never appeared would be a bucket nobody could find.
+        let engine = fake_engine().await;
+        let state = confined_state(
+            &engine,
+            confined_with(serde_json::json!({ "evidenceDigest": EXPECTED_DIGEST })),
+            None,
+            FakeEvidenceService::serving(EXPECTED_DIGEST),
+        );
+
+        let (status, body) = send(state, signed_attested("/", "sa-1")).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("photos"), "{body}");
     }
 }
 

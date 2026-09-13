@@ -38,8 +38,23 @@ pub struct AuthenticatedRequest {
     /// The dereferenced attestation document, when the credential carried a token.
     /// `None` is the unconfined default of ADR-001 §8.
     pub evidence: Option<Evidence>,
+    /// Why the credential's evidence token could not be dereferenced, when it could not.
+    ///
+    /// A fetch failure is not an authentication failure: the signature was valid and the
+    /// account is real. It only matters once the policy is known — a confined account
+    /// denies (ADR-001 §8: "deny on fetch failure whenever a confinement policy is set"),
+    /// while an unconfined one is an ordinary S3 credential that asked nothing of the
+    /// evidence service and must not be taken down by its outage.
+    pub evidence_error: Option<String>,
     /// Bucket, key and how they were addressed.
     pub request: S3Request,
+}
+
+impl AuthenticatedRequest {
+    /// The caller offered evidence and the gateway could not resolve it.
+    pub fn evidence_unresolved(&self) -> bool {
+        self.evidence_error.is_some()
+    }
 }
 
 /// Verifies an inbound S3 request and resolves the service account behind it.
@@ -85,11 +100,12 @@ impl SigV4Authenticator {
         signature::verify_s3_signature(parts, &s3_req, &secret_key)?;
 
         // 6. Dereference the evidence token, if the credential carries one.
-        let evidence = self.build_evidence(&payload).await?;
+        let (evidence, evidence_error) = self.build_evidence(&payload).await;
 
         Ok(AuthenticatedRequest {
             service_account: sa,
             evidence,
+            evidence_error,
             request: s3_req,
         })
     }
@@ -99,31 +115,49 @@ impl SigV4Authenticator {
     /// No `evidence_token` → `None`, which the policy model sees as `input.evidence == null`.
     /// That is the unconfined default of ADR-001 §8: an SA with no confinement policy
     /// behaves like ordinary S3.
+    ///
+    /// A token the gateway cannot dereference is reported rather than raised. Whether it
+    /// is fatal depends on the policy, which authentication does not know: see
+    /// [`AuthenticatedRequest::evidence_error`]. Either way the caller is never admitted
+    /// *as attested* on evidence that was not read — an unresolved token yields `None`,
+    /// which no condition matches.
     async fn build_evidence(
         &self,
         payload: &AccessKeyPayload,
-    ) -> Result<Option<Evidence>, GatewayError> {
+    ) -> (Option<Evidence>, Option<String>) {
         let token = match &payload.evidence_token {
             Some(t) if !t.is_empty() => t,
-            _ => return Ok(None),
+            _ => return (None, None),
         };
 
-        let cache = self.evidence_cache.as_ref().ok_or_else(|| {
-            GatewayError::Auth("evidence_token present but evidence cache is not configured".into())
-        })?;
+        let Some(cache) = self.evidence_cache.as_ref() else {
+            return (
+                None,
+                Some("evidence_token present but evidence cache is not configured".into()),
+            );
+        };
 
-        let evidence = cache
+        match cache
             .get_or_fetch(token, payload.evidence_source.as_deref())
-            .await?;
-
-        Ok(Some(evidence))
+            .await
+        {
+            Ok(evidence) => (Some(evidence), None),
+            Err(error) => {
+                tracing::warn!(subject = %payload.sa_id, %error, "could not dereference an evidence token");
+                (None, Some(error.to_string()))
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use async_trait::async_trait;
     use gateway_core::Bucket;
 
+    use crate::evidence::EvidenceClient;
     use crate::iam::InMemoryIam;
 
     use super::signature::{sign_s3_request, SigningParams};
@@ -190,6 +224,54 @@ mod tests {
         SigV4Authenticator::new(iam(), None, vec![])
     }
 
+    /// An evidence service that is down, or that does not know this token.
+    struct FailingEvidenceClient;
+
+    #[async_trait]
+    impl EvidenceClient for FailingEvidenceClient {
+        async fn fetch(
+            &self,
+            _token: &str,
+            _source: Option<&str>,
+        ) -> Result<serde_json::Value, GatewayError> {
+            Err(GatewayError::Auth("evidence service unreachable".into()))
+        }
+    }
+
+    /// Signed parts for a credential carrying an evidence token.
+    fn signed_parts_with_evidence(sa_id: &str, path: &str) -> Parts {
+        let access_key = AccessKeyPayload {
+            sa_id: sa_id.into(),
+            evidence_token: Some("tok".into()),
+            evidence_source: Some("https://evidence.example/v1/{token}".into()),
+        }
+        .encode();
+        let secret = derive_secret_key(&access_key, SALT);
+        let signed = sign_s3_request(&SigningParams {
+            method: "GET",
+            path,
+            query: "",
+            host: "s3.confidential.local",
+            access_key: &access_key,
+            secret_key: &secret,
+            region: "us-east-1",
+            payload_hash: "UNSIGNED-PAYLOAD",
+            extra_headers: &[],
+        });
+
+        http::Request::builder()
+            .method("GET")
+            .uri(path)
+            .header("host", "s3.confidential.local")
+            .header("x-amz-date", &signed.x_amz_date)
+            .header("x-amz-content-sha256", &signed.x_amz_content_sha256)
+            .header("authorization", &signed.authorization)
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
     #[tokio::test]
     async fn a_correctly_signed_request_resolves_its_service_account() {
         let authed = authenticator()
@@ -222,7 +304,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_credential_carrying_evidence_needs_a_configured_evidence_service() {
+    async fn an_evidence_token_the_gateway_cannot_resolve_is_reported_not_raised() {
         let access_key = AccessKeyPayload {
             sa_id: "sa-1".into(),
             evidence_token: Some("tok".into()),
@@ -253,9 +335,41 @@ mod tests {
             .into_parts()
             .0;
 
-        assert!(matches!(
-            authenticator().authenticate(&parts).await,
-            Err(GatewayError::Auth(_))
+        // Authentication succeeded: the signature was valid and the account is real.
+        // Whether the unresolved token is fatal is the policy's call, not this layer's.
+        let authed = authenticator().authenticate(&parts).await.unwrap();
+        assert_eq!(authed.service_account.id, "sa-1");
+        assert!(
+            authed.evidence.is_none(),
+            "unread evidence is never invented"
+        );
+        assert!(authed.evidence_unresolved());
+    }
+
+    #[tokio::test]
+    async fn an_evidence_service_that_refuses_the_token_leaves_the_request_unattested() {
+        let cache = Arc::new(crate::evidence::EvidenceCache::new(
+            Arc::new(FailingEvidenceClient),
+            Duration::from_secs(60),
+            10,
         ));
+        let authenticator = SigV4Authenticator::new(iam(), Some(cache), vec![]);
+
+        let authed = authenticator
+            .authenticate(&signed_parts_with_evidence("sa-1", "/photos/a.jpg"))
+            .await
+            .unwrap();
+
+        assert!(authed.evidence.is_none());
+        assert!(authed.evidence_unresolved());
+    }
+
+    #[tokio::test]
+    async fn a_credential_with_no_token_is_not_an_unresolved_one() {
+        let authed = authenticator()
+            .authenticate(&signed_parts("sa-1", "/photos/a.jpg"))
+            .await
+            .unwrap();
+        assert!(!authed.evidence_unresolved());
     }
 }

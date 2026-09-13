@@ -7,7 +7,7 @@ import Ajv2020 from 'ajv/dist/2020';
 import { createHarness, type Harness, signInAsAdmin } from './harness';
 
 /**
- * The three views are the control plane's interface to the gateway
+ * The views are the control plane's interface to the gateway
  * (docs/contracts/control-plane-state.md). These tests are the contract: they assert the
  * rows the data plane will actually read, and validate every policy rule against
  * `contracts/policy/rule.schema.json` — the same file the Rego model is written around.
@@ -101,6 +101,15 @@ describe('the views the gateway reads', () => {
     'SELECT subject, object, action, effect, conditions::text AS conditions FROM gateway_policy_rules WHERE subject = $1',
   ];
 
+  /**
+   * How the gateway loads an advanced-mode module (`PolicyStore::tenant_rego`).
+   *
+   * Kept out of `GATEWAY_READS` because it is the one read that legitimately returns
+   * nothing for an ordinary account: almost none are confined in advanced mode.
+   */
+  const TENANT_REGO_READ =
+    "SELECT confinement_rego FROM gateway_service_accounts WHERE id = $1 AND confinement_mode = 'advanced'";
+
   it('exposes every column the gateway selects', async () => {
     const { saId, bucketId } = await scenario();
     const [{ workspace_id: workspaceId }] = await harness.dataSource.query(
@@ -177,6 +186,30 @@ describe('the views the gateway reads', () => {
 
     const [sa] = await harness.dataSource.query('SELECT * FROM gateway_service_accounts WHERE id = $1', [saId]);
     expect(sa).toMatchObject({ confinement_mode: 'advanced', confinement_rego: 'package sa_policy\n' });
+  });
+
+  it('publishes an advanced-mode module as the gateway compiles it, and only that mode', async () => {
+    const { saId } = await scenario();
+    const path = `/api/service-accounts/${saId}/policy`;
+    const rego = 'package sa_policy\n\ndefault allow = false\n';
+    const tenantRego = () => harness.dataSource.query(TENANT_REGO_READ, [saId]);
+
+    // Simple mode is data the built-in model interprets, not a module: reading it as one
+    // would confine the account to an empty policy, which denies everything.
+    await harness
+      .http()
+      .put(path)
+      .set(auth())
+      .send({ mode: 'simple', conditions: { evidence: 'exists' } })
+      .expect(200);
+    expect(await tenantRego()).toHaveLength(0);
+
+    await harness.http().put(path).set(auth()).send({ mode: 'advanced', rego }).expect(200);
+    expect(await tenantRego()).toEqual([{ confinement_rego: rego }]);
+
+    // Removing confinement takes the module with it, through the same path.
+    await harness.http().delete(path).set(auth()).expect(204);
+    expect(await tenantRego()).toHaveLength(0);
   });
 
   it('revokes every rule when the account is disabled, through the same path as a delete', async () => {

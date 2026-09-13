@@ -3,7 +3,7 @@
 //! These are the tests that would notice the read interface drifting: everything the
 //! gateway reads is read here, through the same code path the data plane uses, against
 //! `apps/gateway/tests/fixtures/control-plane-contract.sql` — the standalone form of the
-//! three views the control plane publishes.
+//! four views the control plane publishes.
 //!
 //! Set `GATEWAY_TEST_DATABASE_URL` to run them. CI always does; locally, something like
 //! `docker run -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:17-alpine` and
@@ -417,6 +417,68 @@ async fn a_confined_grant_carries_its_declarative_conditions() {
     assert_eq!(
         write.conditions.as_ref().unwrap()["evidenceDigest"]["one_of"][0],
         "sha256:abc"
+    );
+}
+
+#[tokio::test]
+async fn an_account_confined_in_simple_mode_has_no_rego_module() {
+    // Simple mode rides on the `conditions` column; there is nothing to compile, and a
+    // store that invented an empty module would confine the account to a policy that
+    // denies everything.
+    let pool = with_pool!(pool);
+    let fixture = seed(&pool).await;
+    assert_eq!(
+        uncached(&pool).tenant_rego(&fixture.sa).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn an_account_confined_in_advanced_mode_reads_back_its_module() {
+    let pool = with_pool!(pool);
+    let fixture = seed(&pool).await;
+    let rego = "package sa_policy\n\nallow { input.evidence.evidenceDigest == \"sha256:abc\" }\n";
+
+    sqlx::query(
+        "UPDATE gateway_service_accounts \
+         SET confinement_mode = 'advanced', confinement_rego = $2 WHERE id = $1",
+    )
+    .bind(&fixture.sa)
+    .bind(rego)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        uncached(&pool).tenant_rego(&fixture.sa).await.unwrap(),
+        Some(rego.to_string())
+    );
+    // Confinement binds to one service account (ADR-001 §8), never to the workspace.
+    assert_eq!(
+        uncached(&pool)
+            .tenant_rego(&fixture.disabled_sa)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_simple_mode_row_is_not_read_as_a_module() {
+    // `confinement_rego` is NULL for simple mode, and the mode is what decides: a store
+    // keyed on the column alone would compile whatever a hand-written row left there.
+    let pool = with_pool!(pool);
+    let fixture = seed(&pool).await;
+
+    sqlx::query("UPDATE gateway_service_accounts SET confinement_mode = 'simple' WHERE id = $1")
+        .bind(&fixture.sa)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        uncached(&pool).tenant_rego(&fixture.sa).await.unwrap(),
+        None
     );
 }
 

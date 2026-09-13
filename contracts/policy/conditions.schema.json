@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://super-protocol.com/confidential-s3/policy/conditions.schema.json",
   "title": "Policy conditions",
-  "description": "Declarative confinement for a service-account grant (ADR-001 §8, simple mode). Absent conditions mean the grant is unconfined and admits an unattested caller. `{ \"evidence\": \"exists\" }` admits any attested caller. Anything else matches named fields of the dereferenced evidence document; a caller that brought no evidence never matches. Interpreted by contracts/policy/s3.rego.",
+  "description": "Declarative confinement for a service-account grant (ADR-001 §8, simple mode). Absent conditions mean the grant is unconfined and admits any caller, attested or not. `{ \"evidence\": \"exists\" }` admits any attested caller. Anything else matches named fields of the dereferenced evidence document; a caller that brought no evidence — or whose evidence could not be dereferenced — never matches. Interpreted by contracts/policy/s3.rego.",
   "oneOf": [
     {
       "type": "object",

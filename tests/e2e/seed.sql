@@ -20,7 +20,21 @@ INSERT INTO gateway_service_accounts (id, workspace_id, salt, enabled) VALUES
     -- Another tenant, with full access to *its own* bucket called `photos`.
     ('44444444-4444-4444-8444-444444444444', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'salt-other', TRUE),
     -- Issued, then switched off.
-    ('55555555-5555-4555-8555-555555555555', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'salt-disabled', FALSE);
+    ('55555555-5555-4555-8555-555555555555', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'salt-disabled', FALSE),
+    -- Confined in simple mode: admitted only while its caller presents the expected
+    -- evidence digest (ADR-001 §8). Its conditions are on the grants, below.
+    ('66666666-6666-4666-8666-666666666666', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'salt-confined', TRUE),
+    -- A confined account whose condition the policy engine cannot evaluate: `glob` with
+    -- a `:` in the pattern, which regorus' matcher rejects. The API's schema refuses to
+    -- save one, so it is written straight into the read interface here — this is the
+    -- shape that used to answer 500 InternalError instead of denying (SUP-123).
+    ('77777777-7777-4777-8777-777777777777', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'salt-broken', TRUE);
+
+-- Confined in advanced mode: the tenant's own Rego, compiled by the gateway and ANDed
+-- with the built-in model. The module is the one the console's template generates.
+INSERT INTO gateway_service_accounts (id, workspace_id, salt, enabled, confinement_mode, confinement_rego) VALUES
+    ('88888888-8888-4888-8888-888888888888', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'salt-advanced', TRUE, 'advanced',
+     E'package sa_policy\n\nimport future.keywords\n\ndefault allow = false\n\nexpected_digests := [\n\t"sha256:9f2c4e1a"\n]\n\nallow {\n\tinput.evidence.evidenceDigest in expected_digests\n\tinput.action != "delete"\n}\n');
 
 INSERT INTO gateway_buckets (id, workspace_id, name, mode, created_at) VALUES
     ('a0000000-0000-4000-8000-000000000001', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'photos', 'internal', '2026-09-01T10:00:00Z'),
@@ -73,3 +87,32 @@ FROM unnest(ARRAY[
 INSERT INTO gateway_policy_rules (subject, object, action, effect)
 SELECT '22222222-2222-4222-8222-222222222222', '/s3/c0000000-0000-4000-8000-000000000001/**', action, 'allow'
 FROM unnest(ARRAY['read', 'list']) AS action;
+
+
+-- ---------------------------------------------------------------------------
+-- Caller confinement (ADR-001 §8). Grants are the same rows as any other; what makes
+-- them confined is the `conditions` column.
+
+-- Simple mode: the conditions the console generates from a pasted digest.
+INSERT INTO gateway_policy_rules (subject, object, action, effect, conditions)
+SELECT '66666666-6666-4666-8666-666666666666', '/s3/a0000000-0000-4000-8000-000000000001/**', action, 'allow',
+       '{"evidenceDigest": {"one_of": ["sha256:9f2c4e1a"]}}'::jsonb
+FROM unnest(ARRAY['read', 'write', 'list']) AS action;
+
+-- The unevaluable condition, on `photos` only. `archive` is granted to the same account
+-- with no conditions at all: one broken rule must cost that account the bucket it is on
+-- and nothing else.
+INSERT INTO gateway_policy_rules (subject, object, action, effect, conditions)
+SELECT '77777777-7777-4777-8777-777777777777', '/s3/a0000000-0000-4000-8000-000000000001/**', action, 'allow',
+       '{"evidenceDigest": {"glob": "sha256:*"}}'::jsonb
+FROM unnest(ARRAY['read', 'list']) AS action;
+
+INSERT INTO gateway_policy_rules (subject, object, action, effect)
+SELECT '77777777-7777-4777-8777-777777777777', '/s3/a0000000-0000-4000-8000-000000000002/**', action, 'allow'
+FROM unnest(ARRAY['read', 'list']) AS action;
+
+-- Advanced mode: the grants carry no conditions — the account's module is what confines
+-- it, and the gateway ANDs the two.
+INSERT INTO gateway_policy_rules (subject, object, action, effect)
+SELECT '88888888-8888-4888-8888-888888888888', '/s3/a0000000-0000-4000-8000-000000000001/**', action, 'allow'
+FROM unnest(ARRAY['read', 'write', 'delete', 'list']) AS action;

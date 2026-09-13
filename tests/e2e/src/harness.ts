@@ -61,7 +61,19 @@ export const ACCOUNTS = {
   otherTenant: { id: '44444444-4444-4444-8444-444444444444', salt: 'salt-other' },
   /** Grants in the database, but the account is switched off. */
   disabled: { id: '55555555-5555-4555-8555-555555555555', salt: 'salt-disabled' },
+  /** Confined in simple mode to `EXPECTED_DIGEST`; read/write/list on `photos`. */
+  confined: { id: '66666666-6666-4666-8666-666666666666', salt: 'salt-confined' },
+  /**
+   * Confined on `photos` by a condition the engine cannot evaluate, and unconfined on
+   * `archive`. The shape that used to answer 500 instead of denying.
+   */
+  broken: { id: '77777777-7777-4777-8777-777777777777', salt: 'salt-broken' },
+  /** Confined in advanced mode by the tenant's own Rego; full grants on `photos`. */
+  advanced: { id: '88888888-8888-4888-8888-888888888888', salt: 'salt-advanced' },
 } as const;
+
+/** The digest the confined accounts' policies name, as `seed.sql` writes it. */
+export const EXPECTED_DIGEST = 'sha256:9f2c4e1a';
 
 export const REGION = 'us-east-1';
 
@@ -77,9 +89,19 @@ export const gatewayEndpoint = (): string => endpoint('E2E_ENDPOINT');
 
 export type Credentials = { accessKeyId: string; secretAccessKey: string };
 
+/**
+ * How a caller carries attestation: the evidence token and the URL to dereference it
+ * against travel inside the access key itself (ADR-001 §2), so the SDK signing the
+ * request knows nothing about any of it.
+ */
+export type Attestation = { token: string; source: string };
+
 /** The access/secret pair the console would hand a service account's owner. */
-export function credentialsFor(account: { id: string; salt: string }): Credentials {
-  const accessKeyId = encodeAccessKey({ saId: account.id });
+export function credentialsFor(account: { id: string; salt: string }, attestation?: Attestation): Credentials {
+  const accessKeyId = encodeAccessKey({
+    saId: account.id,
+    ...(attestation ? { evidenceToken: attestation.token, evidenceSource: attestation.source } : {}),
+  });
   return { accessKeyId, secretAccessKey: deriveSecretKey(accessKeyId, account.salt) };
 }
 
@@ -90,12 +112,12 @@ export function credentialsFor(account: { id: string; salt: string }): Credentia
  * addressing would need wildcard DNS. The gateway understands both; the parsing side of
  * virtual-host addressing is covered by unit tests.
  */
-export function clientFor(account: { id: string; salt: string }): S3Client {
+export function clientFor(account: { id: string; salt: string }, attestation?: Attestation): S3Client {
   return new S3Client({
     region: REGION,
     endpoint: gatewayEndpoint(),
     forcePathStyle: true,
-    credentials: credentialsFor(account),
+    credentials: credentialsFor(account, attestation),
   });
 }
 
