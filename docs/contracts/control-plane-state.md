@@ -60,7 +60,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE
 ### `gateway_service_accounts`
 
 Resolves the `sa_id` carried in the access-key envelope. Feeds
-`ServiceAccountStore::resolve_sa`.
+`ServiceAccountStore::resolve_sa`, and — for its two confinement columns —
+`PolicyStore::tenant_rego`.
 
 | Column | Meaning |
 | --- | --- |
@@ -70,6 +71,12 @@ Resolves the `sa_id` carried in the access-key envelope. Feeds
 | `enabled` | a disabled account resolves but has no rules |
 | `confinement_mode` | `simple`, `advanced`, or NULL for unconfined |
 | `confinement_rego` | the tenant's own module in advanced mode, else NULL |
+
+`confinement_mode` is what decides, not the presence of `confinement_rego`: only an
+`advanced` row is read as a module. The gateway compiles it into its own Rego engine and
+ANDs its `allow` with the built-in model, so a module narrows the grants below and can
+never widen them. The `input` it is written against is
+[the policy input contract](policy-input.md).
 
 ### `gateway_buckets`
 
@@ -129,8 +136,10 @@ Two things about this view are load-bearing:
 - **A disabled account produces no rows.** Disabling revokes through the same path a
   deletion does, so there is no second revocation mechanism to keep in step.
 
-Advanced-mode `conditions` stay NULL: a tenant's Rego is evaluated as its own model
-through `PolicyEngine::enforce_package`, not folded into the built-in one.
+Advanced-mode `conditions` stay NULL: a tenant's Rego is evaluated as its own model,
+compiled from `gateway_service_accounts.confinement_rego`, and never folded into the
+built-in one — a module that declared `package s3` would otherwise be able to add an
+`allow` rule to the model that reads this view.
 
 ## The object index
 

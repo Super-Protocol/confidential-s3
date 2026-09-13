@@ -741,10 +741,12 @@ dependencies = [
  "anyhow",
  "async-trait",
  "gateway-core",
+ "moka",
  "parking_lot",
  "regorus",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tracing",
 ]

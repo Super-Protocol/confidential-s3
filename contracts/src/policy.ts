@@ -29,11 +29,12 @@ export type FieldCondition =
 /**
  * Conditions attached to a grant.
  *
- * - absent — unconfined: the grant admits an unattested caller, ordinary S3 behaviour
- *   and the documented default;
+ * - absent — unconfined: the grant admits any caller, attested or not. Ordinary S3
+ *   behaviour and the documented default (ADR-001 §8);
  * - `{ evidence: 'exists' }` — any attested caller;
  * - anything else — every named field of the evidence document must satisfy its
- *   condition. A caller that brought no evidence never matches.
+ *   condition. A caller that brought no evidence never matches, and neither does one
+ *   whose evidence the gateway could not dereference.
  */
 export type PolicyConditions = { evidence: 'exists' } | Record<string, FieldCondition>;
 
@@ -71,4 +72,67 @@ export function bucketGrantObject(bucketId: string): string {
  */
 export function digestConditions(digests: string[]): PolicyConditions {
   return { evidenceDigest: { one_of: digests } };
+}
+
+/**
+ * Split a textarea of pasted digests into the list `digestConditions` takes.
+ *
+ * One per line or comma-separated, both of which is how a digest arrives from a
+ * marketplace listing or a chat message. Blank lines and repeats are dropped, so pasting
+ * the same digest twice is not a policy that says it twice.
+ */
+export function parseDigestList(pasted: string): string[] {
+  const digests = pasted
+    .split(/[\s,]+/)
+    .map((digest) => digest.trim())
+    .filter(Boolean);
+  return [...new Set(digests)];
+}
+
+/**
+ * What `advancedRegoTemplate` writes where a digest belongs when it has none to put
+ * there.
+ *
+ * It is deliberately not a digest: the generated module is otherwise valid Rego that
+ * saves cleanly and admits nobody, so an untouched template would lock a key out of
+ * every bucket while reporting success. The console refuses to save a module that still
+ * contains this.
+ */
+export const DIGEST_PLACEHOLDER = 'sha256:…';
+
+/**
+ * The starting point the console puts in the advanced-mode editor.
+ *
+ * Generated from whatever the user had in simple mode, so switching modes is a step
+ * forward rather than a blank page: the module it produces admits exactly the callers
+ * the simple policy did. `default allow = false` is not decoration — anything that is
+ * not an explicit `true` is a denial, and a module that forgets it is a module whose
+ * every rule has to be right.
+ *
+ * The `input` it is written against is documented in `docs/contracts/policy-input.md`.
+ */
+export function advancedRegoTemplate(digests: string[] = []): string {
+  const expected = digests.length > 0 ? digests : [DIGEST_PLACEHOLDER];
+  const list = expected.map((digest) => `\t"${digest}",`).join('\n');
+
+  return `package sa_policy
+
+# Confinement for one service account (ADR-001 §8).
+#
+# Evaluated against the documented \`input\`: subject, object, action, evidence.
+# ANDed with the built-in model, so this narrows the bucket grants you set in the
+# console and can never widen them. Anything that is not an explicit \`true\` denies.
+
+import future.keywords
+
+default allow = false
+
+expected_digests := [
+${list}
+]
+
+allow {
+\tinput.evidence.evidenceDigest in expected_digests
+}
+`;
 }

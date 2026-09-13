@@ -29,7 +29,10 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 -- same error an unknown one gets.
 --
 -- The confinement columns are the gatekeeper stage's (ADR-001 §8); NULL means the
--- account admits an unattested caller, which is the documented default.
+-- account is unconfined, admitting any client, which is the documented default.
+-- `confinement_rego` is the tenant's own module in advanced mode, compiled by the
+-- gateway and evaluated alongside the built-in one; simple mode leaves it NULL and
+-- travels as the `conditions` column of `gateway_policy_rules` instead.
 CREATE TABLE IF NOT EXISTS gateway_service_accounts (
     id               TEXT PRIMARY KEY,
     workspace_id     TEXT NOT NULL,

@@ -65,6 +65,9 @@ pub struct PostgresControlPlane {
     /// opening an object's bytes ever holds a key.
     pub(crate) bucket_keks: Cache<String, Arc<BucketKek>>,
     policies: Cache<String, Arc<Vec<PolicyRule>>>,
+    /// Advanced-mode Rego modules, keyed by service account. Its own cache because most
+    /// accounts have none and the negative answer is the one worth keeping cheap.
+    policy_modules: Cache<String, Option<Arc<String>>>,
 }
 
 impl std::fmt::Debug for PostgresControlPlane {
@@ -119,6 +122,7 @@ impl PostgresControlPlane {
             back_storages: cache!(),
             bucket_keks: cache!(),
             policies: cache!(),
+            policy_modules: cache!(),
         }
     }
 
@@ -279,6 +283,31 @@ impl PostgresControlPlane {
 
         Ok(Arc::new(rules))
     }
+
+    /// The tenant's own Rego module, for an account confined in advanced mode.
+    ///
+    /// Simple mode never appears here: its `conditions` travel with the rules, because
+    /// they are data the built-in model interprets rather than a module to compile.
+    ///
+    /// Kept out of [`Self::load_service_account`] and cached separately even though both
+    /// read the same view: the identity record is on the path of every request, and a
+    /// module is up to 64 KiB of Rego that almost no account has. The `None` answer is
+    /// cached too — without it, every request by an unconfined account would cost a
+    /// round trip to learn something that never changes.
+    async fn load_tenant_rego(&self, sa_id: &str) -> Result<Option<Arc<String>>, GatewayError> {
+        let row = sqlx::query(
+            "SELECT confinement_rego FROM gateway_service_accounts \
+             WHERE id = $1 AND confinement_mode = 'advanced'",
+        )
+        .bind(sa_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(store_error)?;
+
+        Ok(row
+            .and_then(|row| row.get::<Option<String>, _>("confinement_rego"))
+            .map(Arc::new))
+    }
 }
 
 #[async_trait]
@@ -350,6 +379,15 @@ impl PolicyStore for PostgresControlPlane {
             .await
             .map_err(unwrap_cached)?;
         Ok(rules.as_ref().clone())
+    }
+
+    async fn tenant_rego(&self, subject: &str) -> Result<Option<String>, GatewayError> {
+        let module = self
+            .policy_modules
+            .try_get_with(subject.to_string(), self.load_tenant_rego(subject))
+            .await
+            .map_err(unwrap_cached)?;
+        Ok(module.map(|rego| rego.as_ref().clone()))
     }
 }
 

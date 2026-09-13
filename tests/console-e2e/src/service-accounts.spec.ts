@@ -1,20 +1,9 @@
-import { createInternalBucket, expect, test, uniqueName } from './fixtures';
+import { createAccessKey, createInternalBucket, expect, test, uniqueName } from './fixtures';
 
 /** Create a key and return the secret the dialog shows once. */
 async function createKey(page: import('@playwright/test').Page, name: string): Promise<string> {
-  await page.goto('/service-accounts');
-  await page.getByRole('button', { name: 'New access key' }).click();
-
-  const form = page.getByRole('dialog');
-  await form.getByLabel('Name', { exact: true }).fill(name);
-  await form.getByRole('button', { name: 'Create', exact: true }).click();
-
-  const shown = page.getByRole('dialog').filter({ hasText: 'Copy the secret key now' });
-  await expect(shown).toBeVisible();
-  const secret = await shown.getByTestId('secret-key').innerText();
-  await shown.getByRole('button', { name: 'I have copied it' }).click();
-
-  return secret;
+  const { secretKey } = await createAccessKey(page, name);
+  return secretKey;
 }
 
 test('issues a credential once and never shows the secret again', async ({ page }) => {

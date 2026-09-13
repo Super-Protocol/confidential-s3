@@ -16,10 +16,19 @@
 # data.s3.policies: the rules that apply to input.subject, shape per contracts/policy/rule.schema.json
 #
 # Default deny. Three ways a request is admitted, mirroring ADR-001 §8:
-#   1. an unconfined rule and an unattested caller  — ordinary S3, the default;
+#   1. an unconfined rule                           — ordinary S3, the default;
 #   2. `conditions.evidence == "exists"`            — any attested caller;
 #   3. field conditions                             — an attested caller whose evidence matches.
 # A rule with conditions never admits a caller that brought no evidence.
+#
+# An unconfined rule admits whoever holds the credential, attested or not: ADR-001 §8 says
+# a service account with no policy "admits any client", and a caller does not become less
+# welcome by carrying evidence nobody asked for. Making branch 1 require `evidence == null`
+# would lock a TEE-resident client — which always presents its token — out of every
+# unconfined bucket it was granted.
+#
+# Evidence the gateway could not dereference arrives here as `null`, so a confined rule
+# denies it (ADR-001 §8: "deny on fetch failure whenever a confinement policy is set").
 
 package s3
 
@@ -27,11 +36,10 @@ import future.keywords
 
 default allow = false
 
-# 1. Unconfined rule, unattested caller.
+# 1. Unconfined rule: nothing is asked of the caller.
 allow {
 	some policy in data.s3.policies
 	not policy.conditions
-	input.evidence == null
 	matches_grant(policy)
 }
 

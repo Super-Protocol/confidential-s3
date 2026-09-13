@@ -42,12 +42,25 @@ The control plane is a plain Node application, so it `require`s the compiled pac
 
 `glob.match` in the gateway is regorus', backed by `wax`, and it **rejects `:` inside a
 pattern**. The obvious `{"glob": "sha256:*"}` for an evidence digest is not a valid
-pattern, and a pattern the engine cannot compile makes the whole evaluation fail —
-fail-closed, but as a 500 rather than a clean denial. Use `one_of` (what the console's
-simple mode generates) or `prefix` for digest-shaped values. Both schemas and
-`src/policy.ts` say so at the point of use, and
-`gateway-policy`'s `a_glob_pattern_regorus_cannot_compile_fails_closed` pins the
-behaviour.
+pattern. Use `one_of` (what the console's simple mode generates) or `prefix` for
+digest-shaped values; both schemas and `src/policy.ts` say so at the point of use, and
+`conditions.schema.json` refuses to save one.
+
+A pattern the engine cannot compile is a **denial**, not an error: `gateway-policy`'s
+`a_condition_the_engine_cannot_evaluate_denies_instead_of_failing` pins that, and
+`an_unevaluable_rule_denies_only_itself` pins that it costs the account only the rule it
+is on. It used to surface as `500 InternalError` — fail-closed, but reported as a gateway
+fault (fixed in SUP-123; still live upstream in `swarm-gatekeeper`).
+
+## The advanced-mode template
+
+`advancedRegoTemplate` generates the module the console's advanced editor opens with, and
+nothing on this side of the workspace can tell whether what it generates is Rego the
+gateway's engine accepts — a module that does not compile denies every request, which
+looks exactly like a policy that works. So its exact output is
+`fixtures/advanced-policy-template.rego`: `src/policy.spec.ts` asserts the generator
+against it, and `gateway-policy` compiles and evaluates it. Same arrangement as the
+access-key vectors; change the template and the data plane's tests fail.
 
 ## Changing something here
 
