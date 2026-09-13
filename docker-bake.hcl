@@ -1,15 +1,22 @@
-// The three images, built from the cache the release job filled.
+// The three images, as one build.
 //
-// Only the pull-request path uses this: nothing was published, so the smoke test
-// needs local images, and rebuilding what the job before it already compiled
-// would double the slowest part of the run. `cache-from` with the same scopes
-// turns that into a load.
+// `release-images.yml` uses it on the pull-request path, where nothing is
+// published and the smoke test therefore needs local images: `cache-from` with
+// the scopes the release job filled turns that into a load rather than a second
+// compile of the same sources.
+//
+// At the repository root deliberately. Bake resolves `context` and `dockerfile`
+// relative to the file it read them from, so a copy of this under `tests/` would
+// name every path twice over — and get it wrong once.
+//
+//   docker buildx bake --load
+//   docker buildx bake gateway --load
 group "default" {
   targets = ["gateway", "api", "console"]
 }
 
 target "_common" {
-  context = "../.."
+  context   = "."
   platforms = ["linux/amd64"]
 }
 

@@ -73,9 +73,7 @@ Build them all from the repository root — the whole workspace is the build con
 the gateway compiles `contracts/` in and the two Node images resolve a pnpm workspace:
 
 ```bash
-docker build -f gateway.dockerfile -t confidential-s3-gateway:local .
-docker build -f api.dockerfile     -t confidential-s3-api:local .
-docker build -f console.dockerfile -t confidential-s3-console:local .
+docker buildx bake --load                # all three, or one: `bake gateway --load`
 ./tests/images/run.sh                    # the three of them, as a stack
 IMAGE_TAG=build42 ./tests/images/run.sh  # against what CI published under that tag
 ```

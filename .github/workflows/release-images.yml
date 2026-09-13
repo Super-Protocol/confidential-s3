@@ -211,7 +211,6 @@ jobs:
         if: env.PUBLISH != 'true'
         uses: docker/bake-action@v5
         with:
-          files: tests/images/docker-bake.hcl
           load: true
 
       - name: Bring the stack up
