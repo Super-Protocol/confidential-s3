@@ -11,6 +11,7 @@
 
 mod addressing;
 pub mod backend;
+mod chunked_body;
 pub mod encrypted;
 mod exact_len_body;
 pub mod forwarder;
