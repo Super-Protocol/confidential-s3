@@ -1,0 +1,227 @@
+# Publishes the three Confidential S3 images to GitHub Container Registry.
+#
+#   push to develop          → :develop, :develop-<sha>, :build<run number>
+#   push to main             → :main, :main-<sha>, :build<run number>
+#   tag v1.2.3               → :1.2.3, :1.2, :1, :latest, :build<run number>
+#   tag v1.2.3-rc.1          → :1.2.3-rc.1 and :build<run number>, nothing moving
+#   workflow_dispatch        → build only, unless `push` is ticked
+#   pull request touching     → build only, so a change to how an image is built
+#   how an image is built       is checked before it is the thing being released
+#
+# A marketplace listing pins these images by digest, not by tag: the evidence a
+# deployment publishes names what it is running, and a moving tag would leave the
+# manifests — and the attested digest — unchanged while the software behind them
+# was replaced. The digest of every image built here is printed in the run
+# summary, which is where `apps/confidential-s3/app.yaml` in the catalog gets it.
+name: Release images
+
+on:
+  push:
+    branches: [main, develop]
+    tags: ['v*']
+  # Only the files that decide what an image *is*. Ordinary source changes are
+  # covered by ci.yml, which compiles and tests all of it; rebuilding three
+  # images for them would be the same work again, more slowly.
+  pull_request:
+    paths:
+      - '*.dockerfile'
+      - '.dockerignore'
+      - 'deploy/**'
+      - 'tests/images/**'
+      - 'pnpm-lock.yaml'
+      - '.github/workflows/release-images.yml'
+  workflow_dispatch:
+    inputs:
+      push:
+        description: 'Push the images to ghcr (off = build only)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Releases queue rather than cancel: a half-pushed set of tags is worse than a
+# slow one.
+concurrency:
+  group: release-images-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  # A pull request builds and publishes nothing: its images would carry a tag
+  # nobody pins and a digest nobody can reach once the branch is gone. A manual
+  # run publishes only when it was asked to.
+  PUBLISH: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push) }}
+
+jobs:
+  images:
+    name: ${{ matrix.app }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      # For the build provenance attestation, which ties a published digest back
+      # to this workflow run.
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: gateway
+            dockerfile: gateway.dockerfile
+            description: Confidential S3 — S3 data plane
+          - app: api
+            dockerfile: api.dockerfile
+            description: Confidential S3 — control plane
+          - app: console
+            dockerfile: console.dockerfile
+            description: Confidential S3 — console
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # `${{ github.repository }}` keeps the owner's capitalisation and an OCI
+      # reference has to be lowercase, which `docker/metadata-action` will not do
+      # for us.
+      - name: Resolve the release version and image name
+        id: release
+        env:
+          APP: ${{ matrix.app }}
+        run: |
+          set -euo pipefail
+          echo "image=${REGISTRY}/${GITHUB_REPOSITORY,,}/${APP}" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Image tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.release.outputs.image }}
+          # `type=semver` is given the version rather than the ref, so it can
+          # still do the part worth keeping: skipping the moving tags and
+          # `latest` for a prerelease.
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.release.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.release.outputs.version }}
+            type=semver,pattern={{major}},value=${{ steps.release.outputs.version }}
+            type=raw,value=build${{ github.run_number }}
+            type=ref,event=branch
+            type=sha,prefix=${{ github.ref_name }}-,enable=${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+          labels: |
+            org.opencontainers.image.title=confidential-s3-${{ matrix.app }}
+            org.opencontainers.image.description=${{ matrix.description }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to ghcr
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # linux/amd64 only: arm64 would need QEMU here, and the gateway is a
+          # Rust build — emulated, that turns minutes into most of an hour, for a
+          # platform nothing deploys on yet.
+          platforms: linux/amd64
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ matrix.app }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.app }}
+
+      # The published digest, signed and traceable to this run. Consumers check
+      # it with `gh attestation verify oci://<image>@<digest> --repo <repo>`.
+      - name: Attest the build provenance
+        if: env.PUBLISH == 'true'
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-name: ${{ steps.release.outputs.image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      # What the catalog listing is pinned to. Printed rather than looked up
+      # later, because `docker buildx imagetools inspect` on a moving tag answers
+      # for whatever is there now, which is the question this exists to avoid.
+      - name: Summary
+        run: |
+          {
+            echo "### ${{ matrix.app }}"
+            echo
+            echo '```'
+            echo "${{ steps.release.outputs.image }}"
+            echo "digest: ${{ steps.build.outputs.digest }}"
+            echo '```'
+            echo
+            echo "tags:"
+            echo '```'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Proves the three published images are a stack and not three builds: bring
+  # them up together with PostgreSQL and Garage, bootstrap the engine the way the
+  # chart's Job does, and ask the gateway and the console for an answer.
+  smoke:
+    name: The images serve as a stack
+    needs: images
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Log in to ghcr
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # On a pull request nothing was published, so the same suite runs against
+      # images built here — which is worth doing before a release rather than
+      # only after one. They come out of the cache the job above filled, so this
+      # is a load, not a second compile.
+      - name: Set up Buildx
+        if: env.PUBLISH != 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Load the images built above (pull request only)
+        if: env.PUBLISH != 'true'
+        uses: docker/bake-action@v5
+        with:
+          load: true
+
+      - name: Bring the stack up
+        env:
+          IMAGE_TAG: ${{ env.PUBLISH == 'true' && format('build{0}', github.run_number) || '' }}
+        run: ./tests/images/run.sh
+
+      - name: Logs
+        if: always()
+        run: docker compose -f tests/images/docker-compose.yml logs --no-color --tail 200 || true
+
+      - name: Tear down
+        if: always()
+        run: docker compose -f tests/images/docker-compose.yml down -v || true
