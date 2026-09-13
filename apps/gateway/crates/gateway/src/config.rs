@@ -5,17 +5,18 @@
 //! that service multi-protocol and config-driven: Confidential S3 serves one protocol,
 //! and its routing lives in the database, not in YAML.
 //!
-//! Secrets — the database URL and the internal engine's credentials — may be left out of
-//! the file and supplied through the environment instead, which is how they arrive from
-//! a Kubernetes `Secret`. [`Config::resolve`] is where a YAML file and the environment
-//! become the one settled set of values the server is built from, so a missing secret is
-//! a startup error naming the variable rather than a connection failure later.
+//! Secrets — the database URL, the internal engine's credentials and the app master key
+//! — may be left out of the file and supplied through the environment instead, which is
+//! how they arrive from a Kubernetes `Secret`. [`Config::resolve`] is where a YAML file
+//! and the environment become the one settled set of values the server is built from, so
+//! a missing secret is a startup error naming the variable rather than a connection
+//! failure later.
 
 use std::time::Duration;
 
 use serde::Deserialize;
 
-use gateway_core::GatewayError;
+use gateway_core::{GatewayError, MasterKey};
 use gateway_proxy::InternalEngine;
 
 /// How a value that may come from the environment is looked up.
@@ -26,13 +27,20 @@ pub fn process_env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub server: ServerConfig,
     pub database: DatabaseConfig,
     pub internal_engine: InternalEngineConfig,
     pub evidence: EvidenceConfig,
+    /// The app master key, hex or base64. Falls back to `MASTER_KEY`.
+    ///
+    /// The same key the control plane holds: it is what opens a registered back
+    /// storage's credentials, so an external bucket is unreadable if the two differ.
+    /// Required even for a deployment with no external bucket yet — a key that only
+    /// appears once one is created is a key nobody notices is wrong until then.
+    pub master_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -64,7 +72,7 @@ impl ServerConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct DatabaseConfig {
     /// Falls back to `DATABASE_URL`.
@@ -75,6 +83,19 @@ pub struct DatabaseConfig {
     /// change reaches the data plane — see `contracts/schema/README.md`.
     pub cache_ttl_seconds: u64,
     pub cache_max_entries: u64,
+}
+
+impl std::fmt::Debug for DatabaseConfig {
+    /// The connection string carries the database password.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("url", &self.url.as_ref().map(|_| "<redacted>"))
+            .field("max_connections", &self.max_connections)
+            .field("connect_timeout_seconds", &self.connect_timeout_seconds)
+            .field("cache_ttl_seconds", &self.cache_ttl_seconds)
+            .field("cache_max_entries", &self.cache_max_entries)
+            .finish()
+    }
 }
 
 impl Default for DatabaseConfig {
@@ -89,7 +110,7 @@ impl Default for DatabaseConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct InternalEngineConfig {
     /// Falls back to `INTERNAL_ENGINE_ENDPOINT`.
@@ -102,6 +123,27 @@ pub struct InternalEngineConfig {
     /// How long the gateway remembers that a bucket exists in the engine.
     pub provision_ttl_seconds: u64,
     pub provision_max_entries: u64,
+}
+
+impl std::fmt::Debug for InternalEngineConfig {
+    /// The engine credential reads every tenant's bytes; [`InternalEngine`] redacts it
+    /// and so must the config it was read from.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InternalEngineConfig")
+            .field("endpoint", &self.endpoint)
+            .field(
+                "access_key",
+                &self.access_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "secret_key",
+                &self.secret_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("region", &self.region)
+            .field("provision_ttl_seconds", &self.provision_ttl_seconds)
+            .field("provision_max_entries", &self.provision_max_entries)
+            .finish()
+    }
 }
 
 impl Default for InternalEngineConfig {
@@ -145,7 +187,7 @@ impl EvidenceConfig {
 }
 
 /// A configuration with every required value present.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResolvedConfig {
     pub server: ServerConfig,
     pub database_url: String,
@@ -153,6 +195,38 @@ pub struct ResolvedConfig {
     pub engine: InternalEngine,
     pub engine_settings: InternalEngineConfig,
     pub evidence: EvidenceConfig,
+    pub master_key: MasterKey,
+}
+
+impl std::fmt::Debug for Config {
+    /// The file the config was read from holds every secret the deployment has.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("server", &self.server)
+            .field("database", &self.database)
+            .field("internal_engine", &self.internal_engine)
+            .field("evidence", &self.evidence)
+            .field(
+                "master_key",
+                &self.master_key.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ResolvedConfig {
+    /// Everything the server is built from, and every secret the deployment has.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedConfig")
+            .field("server", &self.server)
+            .field("database_url", &"<redacted>")
+            .field("database", &self.database)
+            .field("engine", &self.engine)
+            .field("engine_settings", &self.engine_settings)
+            .field("evidence", &self.evidence)
+            .field("master_key", &self.master_key)
+            .finish()
+    }
 }
 
 impl Config {
@@ -193,6 +267,12 @@ impl Config {
             "INTERNAL_ENGINE_SECRET_KEY",
             "internal_engine.secret_key",
         )?;
+        let master_key = MasterKey::parse(&required(
+            self.master_key.clone(),
+            env,
+            "MASTER_KEY",
+            "master_key",
+        )?)?;
 
         Ok(ResolvedConfig {
             server: self.server.clone(),
@@ -206,6 +286,7 @@ impl Config {
             },
             engine_settings: self.internal_engine.clone(),
             evidence: self.evidence.clone(),
+            master_key,
         })
     }
 }
@@ -251,7 +332,11 @@ internal_engine:
   endpoint: http://garage:3900
   access_key: GK1
   secret_key: SK1
+master_key: 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
 "#;
+
+    /// Test material. A real one is a marketplace `generated` parameter.
+    const MASTER_KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
     #[test]
     fn a_fully_specified_file_needs_no_environment() {
@@ -275,6 +360,7 @@ internal_engine:
             ("INTERNAL_ENGINE_ENDPOINT", "http://garage:3900"),
             ("INTERNAL_ENGINE_ACCESS_KEY", "GK1"),
             ("INTERNAL_ENGINE_SECRET_KEY", "SK1"),
+            ("MASTER_KEY", MASTER_KEY),
         ]);
         let resolved = Config::from_yaml("{}")
             .unwrap()
@@ -308,7 +394,10 @@ internal_engine:
 
     #[test]
     fn a_missing_secret_names_the_field_and_the_variable_that_would_supply_it() {
-        let env = env_from(&[("INTERNAL_ENGINE_ENDPOINT", "http://garage:3900")]);
+        let env = env_from(&[
+            ("INTERNAL_ENGINE_ENDPOINT", "http://garage:3900"),
+            ("MASTER_KEY", MASTER_KEY),
+        ]);
         let err = Config::from_yaml("{}")
             .unwrap()
             .resolve(&|name| env.get(name).cloned())
@@ -327,12 +416,67 @@ internal_engine:
             ("INTERNAL_ENGINE_ENDPOINT", "http://garage:3900"),
             ("INTERNAL_ENGINE_ACCESS_KEY", ""),
             ("INTERNAL_ENGINE_SECRET_KEY", "SK1"),
+            ("MASTER_KEY", MASTER_KEY),
         ]);
         let err = Config::from_yaml("{}")
             .unwrap()
             .resolve(&|name| env.get(name).cloned())
             .unwrap_err();
         assert!(err.to_string().contains("INTERNAL_ENGINE_ACCESS_KEY"));
+    }
+
+    #[test]
+    fn the_master_key_is_required_and_must_be_a_real_key() {
+        let base = [
+            ("DATABASE_URL", "postgres://gateway@db/confidential_s3"),
+            ("INTERNAL_ENGINE_ENDPOINT", "http://garage:3900"),
+            ("INTERNAL_ENGINE_ACCESS_KEY", "GK1"),
+            ("INTERNAL_ENGINE_SECRET_KEY", "SK1"),
+        ];
+
+        // Absent: named like every other secret, so the operator knows what to set.
+        let env = env_from(&base);
+        let err = Config::from_yaml("{}")
+            .unwrap()
+            .resolve(&|name| env.get(name).cloned())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("MASTER_KEY"), "{err}");
+
+        // Present but too short — a 16-byte "master key" is worse than none, because
+        // the deployment starts and the first external bucket fails instead.
+        let mut short = base.to_vec();
+        short.push(("MASTER_KEY", "00010203"));
+        let env = env_from(&short);
+        let err = Config::from_yaml("{}")
+            .unwrap()
+            .resolve(&|name| env.get(name).cloned())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("32 bytes"), "{err}");
+    }
+
+    #[test]
+    fn a_resolved_config_never_prints_a_secret() {
+        let env: HashMap<String, String> = HashMap::new();
+        let resolved = Config::from_yaml(FULL)
+            .unwrap()
+            .resolve(&|name| env.get(name).cloned())
+            .unwrap();
+
+        // ResolvedConfig is what the whole server is built from, and it carries every
+        // secret the deployment has: the database password, the engine credential and
+        // the master key that opens every registered backend's credential. Any future
+        // error context or debug log that touches it must leak none of them.
+        for rendered in [
+            format!("{:?}", resolved),
+            format!("{:?}", Config::from_yaml(FULL).unwrap()),
+        ] {
+            assert!(!rendered.contains("SK1"), "{rendered}");
+            assert!(!rendered.contains("GK1"), "{rendered}");
+            assert!(!rendered.contains(MASTER_KEY), "{rendered}");
+            assert!(!rendered.contains("postgres://"), "{rendered}");
+        }
     }
 
     #[test]

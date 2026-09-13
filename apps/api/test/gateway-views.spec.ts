@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import conditionsSchema from '@confidential-s3/contracts/policy/conditions.schema.json';
 import ruleSchema from '@confidential-s3/contracts/policy/rule.schema.json';
 import Ajv2020 from 'ajv/dist/2020';
@@ -9,6 +12,28 @@ import { createHarness, type Harness, signInAsAdmin } from './harness';
  * rows the data plane will actually read, and validate every policy rule against
  * `contracts/policy/rule.schema.json` — the same file the Rego model is written around.
  */
+
+const GATEWAY_CONTRACT = join(
+  dirname(fileURLToPath(import.meta.url)),
+  '../../gateway/tests/fixtures/control-plane-contract.sql',
+);
+
+/** Not a column: everything a `CREATE TABLE` body can start a line with that is not one. */
+const NOT_A_COLUMN = /^(unique|constraint|primary|foreign|check)\b/i;
+
+/** The column names of one `CREATE TABLE` in the gateway's contract fixture. */
+function columnsOf(sql: string, relation: string): string[] {
+  const body = sql.split(`CREATE TABLE IF NOT EXISTS ${relation} (`)[1]?.split('\n);')[0];
+  if (!body) {
+    throw new Error(`${relation} is not declared in the gateway contract fixture`);
+  }
+
+  return body
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => /^[a-z_]+\s/.test(line) && !NOT_A_COLUMN.test(line))
+    .map((line) => line.split(/\s/)[0]);
+}
 describe('the views the gateway reads', () => {
   let harness: Harness;
   let token: string;
@@ -184,6 +209,28 @@ describe('the views the gateway reads', () => {
     expect(sa).toMatchObject({ enabled: true, confinement_mode: null, confinement_rego: null });
     expect(typeof sa.salt).toBe('string');
     expect(typeof sa.workspace_id).toBe('string');
+  });
+
+  /**
+   * The gateway's own tests run against a standalone copy of these relations
+   * (`apps/gateway/tests/fixtures/control-plane-contract.sql`), so a column that exists
+   * in one and not the other is a gap nothing else notices until the data plane runs
+   * against a real control plane. That is exactly how `gateway_buckets` shipped without
+   * `created_at` and `back_storage_id` — both of which the gateway's bucket query asks
+   * for, and one of which `ListBuckets` cannot render a listing without.
+   */
+  it('exposes exactly the columns the gateway contract fixture declares', async () => {
+    const fixture = readFileSync(GATEWAY_CONTRACT, 'utf8');
+
+    for (const relation of ['gateway_buckets', 'gateway_service_accounts', 'gateway_policy_rules']) {
+      const declared = columnsOf(fixture, relation);
+      const actual: { column_name: string }[] = await harness.dataSource.query(
+        'SELECT column_name FROM information_schema.columns WHERE table_name = $1',
+        [relation],
+      );
+
+      expect(new Set(actual.map((row) => row.column_name)), relation).toEqual(new Set(declared));
+    }
   });
 
   it('resolves a bucket name to its id and backend, credentials still sealed', async () => {

@@ -6,6 +6,11 @@
 //! control-plane schema. `apps/gateway/tests/fixtures/control-plane-contract.sql` is the
 //! same interface standing alone, for tests.
 //!
+//! `gateway_buckets` also carries the registered back storage an external bucket routes
+//! to, credentials still sealed under the app master key. They are opened here and
+//! nowhere else, into a cache separate from the bucket cache — so the bucket records the
+//! rest of the gateway passes around carry no credential at all.
+//!
 //! Every lookup goes through a moka cache whose entries — including "no such thing" —
 //! expire after `ttl`. Caching negatives matters as much as caching hits: without it a
 //! client looping on a revoked credential turns every retry into a database round trip.
@@ -21,8 +26,10 @@ use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgPool, Row};
 
 use gateway_auth::iam::{BucketStore, ServiceAccount, ServiceAccountStore};
+use gateway_core::sealed::{open, MasterKey, SealPurpose};
 use gateway_core::{Bucket, BucketMode, GatewayError};
 use gateway_policy::{PolicyRule, PolicyStore};
+use gateway_proxy::{BackStorage, BackStorageStore};
 
 /// Postgres rows render their timestamps to exactly the form `ListBuckets` needs, so the
 /// gateway never has to carry a date library.
@@ -35,19 +42,27 @@ pub struct StoreConfig {
     pub ttl: Duration,
     pub max_entries: u64,
     pub connect_timeout: Duration,
+    /// Opens the sealed back-storage credentials. The same key the control plane sealed
+    /// them with — a deployment where the two differ has unreadable external buckets.
+    pub master_key: MasterKey,
 }
 
 /// The gateway's read-only view of the control plane.
 pub struct PostgresControlPlane {
     pool: PgPool,
+    master_key: MasterKey,
     service_accounts: Cache<String, Option<Arc<ServiceAccount>>>,
     buckets_by_name: Cache<(String, String), Option<Arc<Bucket>>>,
     buckets_by_workspace: Cache<String, Arc<Vec<Arc<Bucket>>>>,
+    /// Keyed by bucket id, kept apart from the bucket caches: a credential belongs only
+    /// in the one place that needs it, which is the proxy resolving a route.
+    back_storages: Cache<String, Arc<BackStorage>>,
     policies: Cache<String, Arc<Vec<PolicyRule>>>,
 }
 
 impl std::fmt::Debug for PostgresControlPlane {
-    /// The connection string carries the database password; it must never be printable.
+    /// The connection string carries the database password, and the cache holds opened
+    /// backend credentials; neither must ever be printable.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PostgresControlPlane")
             .finish_non_exhaustive()
@@ -69,10 +84,15 @@ impl PostgresControlPlane {
                 ))
             })?;
 
-        Ok(Self::with_pool(pool, config.ttl, config.max_entries))
+        Ok(Self::with_pool(
+            pool,
+            config.ttl,
+            config.max_entries,
+            config.master_key.clone(),
+        ))
     }
 
-    pub fn with_pool(pool: PgPool, ttl: Duration, max_entries: u64) -> Self {
+    pub fn with_pool(pool: PgPool, ttl: Duration, max_entries: u64, master_key: MasterKey) -> Self {
         // A closure cannot be generic over the cache's value type, so the builder is
         // spelled out once per cache.
         macro_rules! cache {
@@ -85,9 +105,11 @@ impl PostgresControlPlane {
         }
         Self {
             pool,
+            master_key,
             service_accounts: cache!(),
             buckets_by_name: cache!(),
             buckets_by_workspace: cache!(),
+            back_storages: cache!(),
             policies: cache!(),
         }
     }
@@ -160,6 +182,60 @@ impl PostgresControlPlane {
             .map(bucket_from_row)
             .collect::<Result<Vec<_>, _>>()
             .map(Arc::new)
+    }
+
+    /// The registered backend an external bucket routes to, credentials opened.
+    ///
+    /// A bucket whose backend columns are NULL is an internal one (or a row the control
+    /// plane left half-written); either way there is nothing to route to, and answering
+    /// with the internal engine instead would put one tenant's bytes in shared storage.
+    async fn load_back_storage(&self, bucket_id: &str) -> Result<Arc<BackStorage>, GatewayError> {
+        let row = sqlx::query(
+            "SELECT endpoint, region, force_path_style, access_key_id_enc, secret_access_key_enc \
+             FROM gateway_buckets WHERE id = $1",
+        )
+        .bind(bucket_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| GatewayError::NoSuchBucket(bucket_id.to_string()))?;
+
+        let endpoint: Option<String> = row.get("endpoint");
+        let region: Option<String> = row.get("region");
+        let access_key_id_enc: Option<String> = row.get("access_key_id_enc");
+        let secret_access_key_enc: Option<String> = row.get("secret_access_key_enc");
+
+        let (endpoint, region, access_key_id_enc, secret_access_key_enc) =
+            match (endpoint, region, access_key_id_enc, secret_access_key_enc) {
+                (Some(endpoint), Some(region), Some(access), Some(secret)) => {
+                    (endpoint, region, access, secret)
+                }
+                _ => {
+                    return Err(GatewayError::Backend(format!(
+                        "bucket '{}' has no registered back storage",
+                        bucket_id
+                    )))
+                }
+            };
+
+        Ok(Arc::new(BackStorage {
+            endpoint,
+            region,
+            // NULL is impossible through the view (the column is NOT NULL on the table),
+            // but path style is the safe default: every S3-compatible service supports
+            // it, while virtual-host addressing needs DNS the backend may not have.
+            force_path_style: row.try_get("force_path_style").unwrap_or(true),
+            access_key_id: open(
+                &self.master_key,
+                SealPurpose::BackStorageAccessKeyId,
+                &access_key_id_enc,
+            )?,
+            secret_access_key: open(
+                &self.master_key,
+                SealPurpose::BackStorageSecretAccessKey,
+                &secret_access_key_enc,
+            )?,
+        }))
     }
 
     async fn load_policies(&self, sa_id: &str) -> Result<Arc<Vec<PolicyRule>>, GatewayError> {
@@ -245,6 +321,19 @@ impl BucketStore for PostgresControlPlane {
 }
 
 #[async_trait]
+impl BackStorageStore for PostgresControlPlane {
+    async fn resolve_back_storage(
+        &self,
+        bucket_id: &str,
+    ) -> Result<Arc<BackStorage>, GatewayError> {
+        self.back_storages
+            .try_get_with(bucket_id.to_string(), self.load_back_storage(bucket_id))
+            .await
+            .map_err(unwrap_cached)
+    }
+}
+
+#[async_trait]
 impl PolicyStore for PostgresControlPlane {
     async fn rules_for_subject(&self, subject: &str) -> Result<Vec<PolicyRule>, GatewayError> {
         let rules = self
@@ -286,6 +375,9 @@ fn unwrap_cached(err: Arc<GatewayError>) -> GatewayError {
     match err.as_ref() {
         GatewayError::Store(detail) => GatewayError::Store(detail.clone()),
         GatewayError::Policy(detail) => GatewayError::Policy(detail.clone()),
+        GatewayError::Backend(detail) => GatewayError::Backend(detail.clone()),
+        GatewayError::Config(detail) => GatewayError::Config(detail.clone()),
+        GatewayError::NoSuchBucket(name) => GatewayError::NoSuchBucket(name.clone()),
         other => GatewayError::Store(other.to_string()),
     }
 }

@@ -41,7 +41,7 @@ so a file read on its own still says where it came from.
 | `crates/gateway-policy/src/store.rs` | `src/store/` | reduced to a trait plus an in-memory implementation |
 | `crates/gateway-proxy/src/exact_len_body.rs` | `src/proxy/exact_len_body.rs` | verbatim |
 | `crates/gateway-proxy/src/forwarder.rs` | `src/proxy/forwarder.rs` | the hyper client is built once, not per request |
-| `crates/gateway-proxy/src/s3_resign.rs` | `src/proxy/s3_resign.rs` | takes a resolved backend; local/external paths merged; target path constructed rather than rewritten (see below); whole-object checksums stripped from ranged responses; `external-encrypted` refused |
+| `crates/gateway-proxy/src/s3_resign.rs` | `src/proxy/s3_resign.rs` | takes a resolved backend; local/external paths merged; target path constructed rather than rewritten (see below); the backend's own addressing style honoured; whole-object checksums stripped from ranged responses; `external-encrypted` refused |
 | `contracts/policy/s3.rego` | `services/swarm-gatekeeper-s3/gatekeeper.yaml` (inline `policy.rego`) | reformatted and commented; the three `allow` branches share a `matches_grant` helper |
 
 ## What was deliberately left behind
@@ -95,6 +95,17 @@ upstream:
    produced a URL that never expired. Missing, unparseable, zero and beyond-seven-days
    expiries are now all hard failures, and a post-dated URL is refused rather than being
    allowed to outlive the ceiling.
+
+## Not a port: stage 3's own additions
+
+- `crates/gateway-core/src/sealed.rs` — opening the back-storage credentials the control
+  plane sealed. The source's backends came out of Redis in the clear; here they are
+  ciphertext under the app master key, and this is the second implementation of a format
+  the control plane also implements, pinned by shared vectors.
+- **Virtual-host addressing of the backend** (`s3_resign.rs`). The source addressed every
+  backend path-style. That works for Garage and MinIO but not for every S3-compatible
+  service, so an external backend is addressed however its `force_path_style` says. It is
+  independent of how the client addressed the gateway.
 
 ## Not a port: stage 2's own additions
 

@@ -13,7 +13,8 @@
     "./policy/s3.rego": "./policy/s3.rego",
     "./policy/conditions.schema.json": "./policy/conditions.schema.json",
     "./policy/rule.schema.json": "./policy/rule.schema.json",
-    "./fixtures/access-key-vectors.json": "./fixtures/access-key-vectors.json"
+    "./fixtures/access-key-vectors.json": "./fixtures/access-key-vectors.json",
+    "./fixtures/sealed-value-vectors.json": "./fixtures/sealed-value-vectors.json"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

@@ -16,12 +16,12 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
  * lifted from one column and pasted into another fails to authenticate rather than
  * decrypting into the wrong meaning.
  *
- * The gateway will have to open these too — it reads back-storage credentials through
+ * The gateway opens these too — it reads back-storage credentials through
  * `gateway_buckets` — so the format is specified in
- * `docs/contracts/control-plane-state.md`. There is no Rust implementation yet and so
- * no cross-language vectors: when the external-mode stage adds one, it should bring a
- * `contracts/fixtures/sealed-value-vectors.json` that both sides test against, the way
- * `access-key-vectors.json` pins the credential format.
+ * `docs/contracts/control-plane-state.md` and implemented twice: here, and in
+ * `apps/gateway/crates/gateway-core/src/sealed.rs`. Both sides are tested against
+ * `fixtures/sealed-value-vectors.json`; change the format on one side and the other
+ * side's tests fail, which is the point.
  */
 
 const VERSION = 'v1';

@@ -1,8 +1,9 @@
-# The two stateful pieces the data plane sits in front of. Brought up by `run.sh`, which
-# also bootstraps Garage and seeds the control-plane relations.
+# The stateful pieces the data plane sits in front of. Brought up by `run.sh`, which also
+# bootstraps Garage, creates the external buckets in MinIO and seeds the control-plane
+# relations.
 #
-# Both bind to high, non-default ports so that running the suite never collides with a
-# Postgres or an S3 a developer already has running.
+# All of them bind to high, non-default ports so that running the suite never collides
+# with a Postgres or an S3 a developer already has running.
 
 name: confidential-s3-e2e
 
@@ -35,3 +36,25 @@ services:
     tmpfs:
       - /var/lib/garage/meta
       - /var/lib/garage/data
+
+  # Somebody else's S3, standing in for the back storage a workspace admin registers
+  # (ADR-001 §3). Nothing here knows about Confidential S3: the suite puts objects in it
+  # directly to prove that existing content is readable through the gateway as-is, and
+  # reads from it directly to prove that an external bucket's bytes really left.
+  #
+  # quay.io, not Docker Hub: MinIO's Hub repository is no longer publicly pullable.
+  minio:
+    image: quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: '${E2E_MINIO_ACCESS_KEY:-external-root}'
+      MINIO_ROOT_PASSWORD: '${E2E_MINIO_SECRET_KEY:-external-root-secret}'
+    ports:
+      - '${E2E_MINIO_PORT:-59000}:9000'
+    healthcheck:
+      test: ['CMD', 'mc', 'ready', 'local']
+      interval: 1s
+      timeout: 3s
+      retries: 40
+    tmpfs:
+      - /data

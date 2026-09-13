@@ -15,17 +15,22 @@ import {
   PutObjectCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { ACCOUNTS, clientFor, failure } from './harness';
+import { ACCOUNTS, clientFor, failure, SERVED_BUCKETS } from './harness';
 
 const s3 = clientFor(ACCOUNTS.full);
 const readonly = clientFor(ACCOUNTS.readonly);
 const BUCKET = 'photos';
 
-describe('presigned URLs', () => {
+/**
+ * The round trip runs against every served bucket mode: the gateway strips the caller's
+ * query signature and re-signs with header auth for the backend, and a backend that sees
+ * both forms refuses the request outright.
+ */
+describe.each(SERVED_BUCKETS)('presigned URLs against a $mode bucket', ({ bucket }) => {
   it('serves a presigned GET to a client holding no credentials', async () => {
-    await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: 'presigned.txt', Body: 'signed' }));
+    await s3.send(new PutObjectCommand({ Bucket: bucket, Key: 'presigned.txt', Body: 'signed' }));
 
-    const url = await getSignedUrl(s3, new GetObjectCommand({ Bucket: BUCKET, Key: 'presigned.txt' }), {
+    const url = await getSignedUrl(s3, new GetObjectCommand({ Bucket: bucket, Key: 'presigned.txt' }), {
       expiresIn: 300,
     });
 
@@ -35,7 +40,7 @@ describe('presigned URLs', () => {
   });
 
   it('accepts a presigned PUT', async () => {
-    const url = await getSignedUrl(s3, new PutObjectCommand({ Bucket: BUCKET, Key: 'uploaded-by-url.txt' }), {
+    const url = await getSignedUrl(s3, new PutObjectCommand({ Bucket: bucket, Key: 'uploaded-by-url.txt' }), {
       expiresIn: 300,
     });
 
@@ -43,13 +48,15 @@ describe('presigned URLs', () => {
     expect(put.status).toBe(200);
 
     const readBack = await fetch(
-      await getSignedUrl(s3, new GetObjectCommand({ Bucket: BUCKET, Key: 'uploaded-by-url.txt' }), {
+      await getSignedUrl(s3, new GetObjectCommand({ Bucket: bucket, Key: 'uploaded-by-url.txt' }), {
         expiresIn: 300,
       }),
     );
     expect(await readBack.text()).toBe('via presigned url');
   });
+});
 
+describe('presigned URLs', () => {
   it('refuses an expired presigned URL', async () => {
     const url = await getSignedUrl(
       s3,

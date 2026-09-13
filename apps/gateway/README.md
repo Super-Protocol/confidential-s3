@@ -38,13 +38,20 @@ tables, so the data plane cannot read a password hash even if it wanted to:
 
 | Relation | Columns |
 | --- | --- |
-| `gateway_service_accounts` | `id`, `workspace_id`, `salt`, `enabled` |
-| `gateway_buckets` | `id`, `workspace_id`, `name`, `mode`, `back_storage_id`, `backend_bucket`, `created_at` |
+| `gateway_service_accounts` | `id`, `workspace_id`, `salt`, `enabled`, `confinement_mode`, `confinement_rego` |
+| `gateway_buckets` | `id`, `workspace_id`, `name`, `mode`, `back_storage_id`, `backend_bucket`, `created_at`, and for the external modes `endpoint`, `region`, `force_path_style`, `access_key_id_enc`, `secret_access_key_enc`, `wrapped_kek` |
 | `gateway_policy_rules` | `subject`, `object`, `action`, `effect`, `conditions` |
 
 `tests/fixtures/control-plane-contract.sql` is the same interface standing alone, so the
 data plane can be tested and run without the control plane. The queries are in
-`crates/gateway-store/src/control_plane.rs`.
+`crates/gateway-store/src/control_plane.rs`. The control plane's `gateway-views`
+integration suite asserts the real views' columns against that fixture, so the two cannot
+drift apart unnoticed.
+
+A bucket and its backend credentials are two separate reads behind two separate caches:
+the `Bucket` record the rest of the data plane passes around carries no credential, and
+only the proxy resolving a route ever holds one — unsealed there, with the app master
+key, and redacted in every `Debug` on the way.
 
 Two things about `gateway_policy_rules` are load-bearing:
 
@@ -79,9 +86,15 @@ from the environment instead, which is how they arrive from a Kubernetes `Secret
 | `INTERNAL_ENGINE_ENDPOINT` | `internal_engine.endpoint` |
 | `INTERNAL_ENGINE_ACCESS_KEY` | `internal_engine.access_key` |
 | `INTERNAL_ENGINE_SECRET_KEY` | `internal_engine.secret_key` |
+| `MASTER_KEY` | `master_key` |
 
 A missing one is a startup error naming both the field and the variable, rather than a
 connection failure on the first client request.
+
+`MASTER_KEY` is the same key the control plane holds (hex or base64, 32 bytes): it opens
+the sealed credentials of every registered back storage. It is required even where no
+external bucket exists yet — a key that only matters once someone creates one is a key
+nobody notices is wrong until then.
 
 ### Addressing
 
@@ -90,6 +103,24 @@ the AWS SDKs use unless told otherwise, is enabled by listing the endpoint domai
 `server.s3_domains`. With none listed, a host label is never read as a bucket name — a
 deployment that never meant to offer virtual-host addressing must not have
 `Host: photos.anything.test` resolve `photos`.
+
+How the gateway addresses a *backend* is a separate, per-storage decision: the internal
+engine is always path style, and an external backend follows the `force_path_style` its
+workspace admin registered it with. A client may address the gateway either way
+regardless.
+
+### Bucket modes
+
+| Mode | Where the bytes go | Provisioned by the gateway |
+| --- | --- | --- |
+| `internal` | the built-in engine, under the bucket's id | yes, on first use |
+| `external` | the registered back storage, under `backend_bucket` | no — the bucket is the tenant's and already exists |
+| `external_encrypted` | not served yet; refused rather than proxied in plaintext | — |
+
+External mode is a pass-through: existing content on the backend is readable as-is, and
+what the gateway writes there is exactly what the client sent. The caller's signature is
+stripped and the request re-signed with the backend's own credential, so the backend
+never sees a Confidential S3 key and the client never sees the backend's.
 
 ## Build and test
 
@@ -120,6 +151,7 @@ DATABASE_URL=postgres://... \
 INTERNAL_ENGINE_ENDPOINT=http://garage:3900 \
 INTERNAL_ENGINE_ACCESS_KEY=GK... \
 INTERNAL_ENGINE_SECRET_KEY=... \
+MASTER_KEY=$(openssl rand -hex 32) \
   cargo run -p gateway -- gateway.example.yaml
 ```
 
@@ -128,9 +160,6 @@ bucket names `healthz` and `readyz`, which the control plane refuses at creation
 
 ## Not here yet
 
-- **`external` buckets** (ADR-001 §3) — routing to a workspace-registered back storage,
-  whose credentials the control plane holds encrypted. Refused explicitly rather than
-  falling through to the internal engine.
 - **`external-encrypted` buckets** (ADR-001 §3, §5) — the re-sign path refuses them
   rather than proxying plaintext to a backend the user asked to be blind. They arrive with
   the object index and the chunked AES-256-GCM layer.

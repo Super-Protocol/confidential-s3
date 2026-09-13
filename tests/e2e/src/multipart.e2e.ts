@@ -3,8 +3,11 @@
  *
  * Multipart is where a proxy usually breaks: every part is a separate signed request
  * carrying `uploadId` and `partNumber` as query parameters, the parts need an exact
- * `Content-Length` on the wire, and the completion request replays ETags the engine
+ * `Content-Length` on the wire, and the completion request replays ETags the backend
  * issued. Nothing is buffered by the gateway, so this also exercises streaming.
+ *
+ * Run against every served bucket mode: an upload id is issued by the backend and
+ * replayed to it, so a routing mistake shows up here before anywhere else.
  */
 
 import {
@@ -15,14 +18,13 @@ import {
   ListPartsCommand,
   UploadPartCommand,
 } from '@aws-sdk/client-s3';
-import { ACCOUNTS, body, clientFor, filler } from './harness';
+import { ACCOUNTS, body, clientFor, filler, SERVED_BUCKETS } from './harness';
 
 const s3 = clientFor(ACCOUNTS.full);
-const BUCKET = 'photos';
 /** S3 requires every part but the last to be at least 5 MiB. */
 const PART_SIZE = 5 * 1024 * 1024;
 
-describe('multipart upload', () => {
+describe.each(SERVED_BUCKETS)('multipart upload to a $mode bucket', ({ bucket: BUCKET }) => {
   it('uploads in parts, completes, and reads the whole object back', async () => {
     const key = 'multipart/large.bin';
     const first = filler(PART_SIZE);
