@@ -12,3 +12,8 @@ tests/e2e/gateway.log
 .env
 .env.local
 .DS_Store
+
+# Console end-to-end: the stack's logs and the session it saves between projects.
+tests/console-e2e/logs/
+tests/console-e2e/src/.auth/
+tests/console-e2e/test-output/

@@ -28,6 +28,8 @@ contracts/       what more than one component has to agree on: the Rego admissio
                  model, JSON schemas, cross-language test vectors
 tests/e2e        the AWS SDK against the real gateway, a real Garage and a real
                  PostgreSQL — no stubs anywhere in the path
+tests/console-e2e  Playwright against the console with the whole deployment behind
+                 it: gateway, control plane, Garage, PostgreSQL
 docs/adr/        accepted architecture decisions
 ```
 
@@ -41,7 +43,8 @@ deliberately left behind, and the three bugs the port fixed on the way.
 pnpm install
 pnpm verify                  # lint, typecheck, test, build across the TypeScript packages
 pnpm gateway:test            # cargo test across the Rust workspace
-pnpm e2e                     # end-to-end: needs docker, brings its own Postgres and Garage
+pnpm e2e                     # data plane end-to-end: needs docker, brings its own Postgres and Garage
+pnpm console:e2e             # console end-to-end: the above plus the control plane, the console and a browser
 ```
 
 Per-component notes: [`apps/gateway`](apps/gateway/README.md),
@@ -54,9 +57,13 @@ The S3 data plane serves **internal** buckets end to end: an `aws s3` client aut
 with a service-account key, is authorized per bucket, and reads and writes real objects in
 the built-in engine. Multipart, range GET and presigned URLs work.
 
-The control plane is still a health endpoint — the gateway reads three views it will
-publish, and `tests/e2e` stands them up itself in the meantime. `external` and
-`external-encrypted` buckets are refused rather than served wrongly, and the console is one
-page. The ADR is the source of truth for where it goes next.
+The control plane owns the schema, bootstraps its first admin from the deployment's
+parameters, and serves workspaces, members, back storages, buckets and service accounts.
+The console covers all of it: first sign-in with the bootstrap token, buckets and a file
+browser, access keys with their grants, back storages, members and settings.
+
+`external` and `external-encrypted` buckets are still refused rather than served wrongly,
+and confinement is readable but not yet editable. The ADR is the source of truth for where
+it goes next.
 
 Contributing, branching and the pre-PR checklist: [CONTRIBUTING.md](CONTRIBUTING.md).

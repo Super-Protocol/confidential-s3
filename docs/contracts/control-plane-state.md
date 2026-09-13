@@ -80,7 +80,9 @@ backend. Feeds `BucketResolver::resolve_bucket` and the routing that follows it.
 | --- | --- |
 | `id`, `name`, `workspace_id` | text; `name` is unique across the deployment |
 | `mode` | `internal`, `external`, `external_encrypted` |
+| `back_storage_id` | text; NULL for `internal` |
 | `backend_bucket` | the bucket's name on the backend; NULL for `internal` |
+| `created_at` | timestamptz; the gateway formats it as ISO-8601 in its own query |
 | `wrapped_kek` | bucket KEK sealed under the master key; set only for `external_encrypted` |
 | `endpoint`, `region`, `force_path_style` | the registered backend; NULL for `internal` |
 | `access_key_id_enc`, `secret_access_key_enc` | sealed backend credentials (below) |
@@ -110,6 +112,25 @@ deserializes. Feeds `PolicyStore::rules_for_subject`.
 | `action` | `read` / `write` / `delete` / `list` |
 | `effect` | always `allow`; the model is default-deny |
 | `conditions` | simple-mode conditions, or NULL |
+
+The column list is the contract, not a summary of one: `gateway-views.spec.ts` runs the
+gateway's own select lists against this schema, because the data plane's Rust suite
+seeds `apps/gateway/tests/fixtures/control-plane-contract.sql` — a standalone copy of
+this interface — and cannot notice a column the control plane never exposed. That is how
+`back_storage_id` and `created_at` came to be missing here while both sides' tests
+passed (fixed in `1773600000001-GatewayBucketsColumns`).
+
+Two things about this view are load-bearing:
+
+- **`**`, not `*`.** The model matches with `/` as a glob delimiter, so `/s3/<id>/*`
+  admits `a.jpg` and silently denies `nested/a.jpg`. Pinned on both sides by
+  `a_whole_bucket_grant_covers_nested_keys_and_the_bucket_root` (Rust) and the
+  `gateway-views` integration suite (TypeScript).
+- **A disabled account produces no rows.** Disabling revokes through the same path a
+  deletion does, so there is no second revocation mechanism to keep in step.
+
+Advanced-mode `conditions` stay NULL: a tenant's Rego is evaluated as its own model
+through `PolicyEngine::enforce_package`, not folded into the built-in one.
 
 ## The object index
 
@@ -162,18 +183,6 @@ the backend's own id is `backend_upload_id` and never leaves the environment. `n
 is the slot counter, incremented by the statement that reads it so two concurrent
 `UploadPart` calls can never share one. Both tables are transient — completing or aborting
 an upload leaves nothing behind but, in the completing case, a row in `encrypted_objects`.
-
-Two things about this view are load-bearing:
-
-- **`**`, not `*`.** The model matches with `/` as a glob delimiter, so `/s3/<id>/*`
-  admits `a.jpg` and silently denies `nested/a.jpg`. Pinned on both sides by
-  `a_whole_bucket_grant_covers_nested_keys_and_the_bucket_root` (Rust) and the
-  `gateway-views` integration suite (TypeScript).
-- **A disabled account produces no rows.** Disabling revokes through the same path a
-  deletion does, so there is no second revocation mechanism to keep in step.
-
-Advanced-mode `conditions` stay NULL: a tenant's Rego is evaluated as its own model
-through `PolicyEngine::enforce_package`, not folded into the built-in one.
 
 ## Cache invalidation
 

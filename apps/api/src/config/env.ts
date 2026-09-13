@@ -12,6 +12,7 @@ const DEFAULT_WORKSPACE_NAME = 'Default';
 const DEFAULT_BOOTSTRAP_TOKEN_TTL_HOURS = 720;
 const DEFAULT_INVITE_TOKEN_TTL_HOURS = 168;
 const DEFAULT_SESSION_TTL_HOURS = 12;
+const DEFAULT_S3_REGION = 'us-east-1';
 const MASTER_KEY_BYTES = 32;
 
 export type AppConfig = {
@@ -29,6 +30,13 @@ export type AppConfig = {
   };
   inviteTokenTtlHours: number;
   sessionTtlHours: number;
+  /**
+   * The S3 data plane, as the control plane reaches it in the cluster — the console's
+   * file browser goes through the gateway rather than around it (see the objects
+   * module). Optional: without it the console still manages buckets, keys and users,
+   * and object browsing answers 503 rather than the control plane refusing to start.
+   */
+  s3: { endpoint: string | null; region: string };
 };
 
 export class ConfigError extends Error {}
@@ -100,6 +108,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     },
     inviteTokenTtlHours: positiveInt(env, 'INVITE_TOKEN_TTL_HOURS', DEFAULT_INVITE_TOKEN_TTL_HOURS),
     sessionTtlHours: positiveInt(env, 'SESSION_TTL_HOURS', DEFAULT_SESSION_TTL_HOURS),
+    s3: {
+      endpoint: env.GATEWAY_S3_ENDPOINT?.trim() || null,
+      region: env.GATEWAY_S3_REGION?.trim() || DEFAULT_S3_REGION,
+    },
   };
 }
 
