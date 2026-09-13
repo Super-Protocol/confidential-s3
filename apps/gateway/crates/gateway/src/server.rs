@@ -8,7 +8,9 @@
 //! 3. **resolve** — map the bucket name to a bucket *inside the caller's workspace*;
 //! 4. **authorize** — one Rego evaluation, against the rules the control plane
 //!    materialized for this account;
-//! 5. **proxy** — re-sign for the backend and stream.
+//! 5. **serve** — re-sign for the backend and stream, or, for an encrypted bucket,
+//!    answer the operation from the object index and seal or open the bytes on the way
+//!    past.
 //!
 //! Step 3 is why a credential can never reach another tenant: the workspace comes from
 //! the authenticated account, never from the request.
@@ -39,6 +41,7 @@ use gateway_core::{
 use gateway_policy::{PolicyEngine, PolicyStore, S3_POLICY_PACKAGE};
 use gateway_proxy::{
     proxy_to_backend, BackendResolver, BucketProvisioner, ControlPlaneBackendResolver,
+    EncryptedGateway, EncryptedRequest,
 };
 use gateway_store::{PostgresControlPlane, StoreConfig};
 
@@ -71,6 +74,7 @@ pub struct AppState {
     policy_store: Arc<dyn PolicyStore>,
     backends: Arc<dyn BackendResolver>,
     provisioner: Arc<BucketProvisioner>,
+    encrypted: Arc<EncryptedGateway>,
     readiness: Arc<dyn Readiness>,
 }
 
@@ -81,6 +85,8 @@ pub struct AppStateParts {
     pub policy_store: Arc<dyn PolicyStore>,
     pub backends: Arc<dyn BackendResolver>,
     pub provisioner: Arc<BucketProvisioner>,
+    /// Serves `external_encrypted` buckets, which cannot be proxied.
+    pub encrypted: Arc<EncryptedGateway>,
     pub readiness: Arc<dyn Readiness>,
 }
 
@@ -93,6 +99,7 @@ impl AppState {
             policy_store: parts.policy_store,
             backends: parts.backends,
             provisioner: parts.provisioner,
+            encrypted: parts.encrypted,
             readiness: parts.readiness,
         })
     }
@@ -141,6 +148,11 @@ pub async fn build_resolved(config: &ResolvedConfig) -> Result<Router, GatewayEr
         provisioner: Arc::new(BucketProvisioner::new(
             std::time::Duration::from_secs(config.engine_settings.provision_ttl_seconds),
             config.engine_settings.provision_max_entries,
+        )),
+        encrypted: Arc::new(EncryptedGateway::new(
+            control_plane.clone(),
+            control_plane.clone(),
+            config.encryption.chunk_size,
         )),
         readiness: control_plane,
     })?;
@@ -237,7 +249,7 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
         )));
     }
 
-    // 6. Route, provision if need be, and stream.
+    // 6. Route, provision if need be, and serve.
     let backend = state.backends.resolve_backend(&bucket).await?;
     if bucket.mode == BucketMode::Internal {
         state.provisioner.ensure(&backend).await?;
@@ -247,11 +259,42 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
         subject = %sa.id,
         workspace = %sa.workspace_id,
         bucket = %bucket.id,
+        mode = bucket.mode.as_str(),
         operation = operation.name(),
-        "forwarding"
+        "serving"
     );
 
+    // An encrypted bucket has nothing on the backend to forward a request to: the names
+    // there are opaque and the bytes are ciphertext. The gateway answers it instead.
+    if bucket.mode == BucketMode::ExternalEncrypted {
+        return state
+            .encrypted
+            .serve(EncryptedRequest {
+                parts: &parts,
+                body: Body::new(body),
+                bucket: &bucket,
+                backend: &backend,
+                // Decoded: the index is keyed by the name the client means, while the
+                // re-sign path wants the encoded form its signature covered.
+                key: &decode_key(&key)?,
+                operation,
+            })
+            .await;
+    }
+
     proxy_to_backend(parts, Body::new(body), &backend, &key).await
+}
+
+/// The object key as the client means it, out of the percent-encoded form it arrived in.
+///
+/// The re-sign path never decodes: it hands the encoded key to the backend, because that
+/// is the form the signature covers. The encrypted path has to, because the index is
+/// keyed by the real name — and because two encodings of one key must resolve to one
+/// object, not two.
+fn decode_key(key: &str) -> Result<String, GatewayError> {
+    urlencoding::decode(key)
+        .map(|decoded| decoded.into_owned())
+        .map_err(|_| GatewayError::InvalidRequest("the object key is not valid UTF-8".into()))
 }
 
 fn normalized_request(
@@ -525,6 +568,13 @@ mod tests {
                 ),
             )),
             provisioner: Arc::new(BucketProvisioner::new(Duration::from_secs(60), 100)),
+            // No encrypted bucket in these fixtures; `tests/encrypted.rs` drives that
+            // path end to end against a stand-in object store.
+            encrypted: Arc::new(EncryptedGateway::new(
+                Arc::new(gateway_proxy::InMemoryObjectIndex::new()),
+                Arc::new(gateway_proxy::InMemoryBucketKeys::new()),
+                gateway_crypto::DEFAULT_CHUNK_SIZE,
+            )),
             readiness: Arc::new(AlwaysReady),
         })
         .unwrap()
@@ -950,5 +1000,23 @@ mod tests {
             .await
             .unwrap();
         assert!(response.headers().contains_key("x-amz-request-id"));
+    }
+}
+
+/// The data path has to stay `Send`, and the compiler is unhelpful when it stops being
+/// so: axum's `Handler` bound fails with "`s3` is not a handler" and says nothing about
+/// why. This asserts the bound directly, so the error names the future and the type that
+/// lost it instead.
+///
+/// It is easy to lose by accident. `axum::body::Body` is `Send` but not `Sync`, so any
+/// `&` reference to a struct holding one stops crossing an `.await` — which is why
+/// `EncryptedRequest` is split into a body and a context before anything is awaited.
+#[cfg(test)]
+mod send_bound {
+    fn assert_send<T: Send>(_: T) {}
+
+    #[allow(dead_code)]
+    fn the_s3_data_path_is_send(state: super::AppState, request: axum::extract::Request) {
+        assert_send(super::handle_s3(state, request));
     }
 }

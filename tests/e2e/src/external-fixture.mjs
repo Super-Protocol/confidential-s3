@@ -35,9 +35,10 @@ export const EXTERNAL_BUCKETS = [
   },
   {
     /**
-     * Registered the same way, but in the mode the encryption stage owns. The gateway
-     * must refuse it outright rather than proxy a tenant's bytes to the backend in the
-     * clear — the one thing that mode exists to prevent.
+     * The same registration, in the mode where the gateway seals what it stores. The
+     * object API must behave identically to the other two — which is what running the
+     * CRUD, multipart and presigned suites against it proves — while the backend sees
+     * only `__swarm_encrypted/` and ciphertext.
      */
     id: 'c0000000-0000-4000-8000-000000000003',
     workspace: WORKSPACE,

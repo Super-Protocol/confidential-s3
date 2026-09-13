@@ -2,6 +2,8 @@ export * from './back-storage.entity';
 export * from './bucket.entity';
 export * from './confinement-policy.entity';
 export * from './encrypted-object.entity';
+export * from './encrypted-upload.entity';
+export * from './encrypted-upload-part.entity';
 export * from './service-account.entity';
 export * from './service-account-grant.entity';
 export * from './user.entity';

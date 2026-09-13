@@ -32,16 +32,21 @@ export const EXTERNAL = Object.fromEntries(EXTERNAL_BUCKETS.map((bucket) => [buc
 >;
 
 /**
- * The buckets the object API is exercised against, one per mode that serves it.
+ * The buckets the object API is exercised against, one per mode.
  *
- * Everything in the v1 subset has to behave identically whichever it is: routing decides
- * where the bytes land, and nothing else (ADR-001 §3). So the CRUD, multipart and
- * presigned suites run twice, over this list, rather than testing external mode
- * separately and hoping the two stayed in agreement.
+ * Everything in the v1 subset has to behave identically whichever it is: the mode decides
+ * where the bytes land and in what shape, and nothing else (ADR-001 §3). So the CRUD,
+ * multipart and presigned suites run three times, over this list, rather than testing
+ * each mode separately and hoping they stayed in agreement.
+ *
+ * `external_encrypted` earns its place here more than the others: it is the one mode the
+ * gateway *serves* rather than proxies — its listings come from the Postgres index and
+ * its bytes are sealed on the way past — so "the same suite passes" is the whole claim.
  */
 export const SERVED_BUCKETS = [
   { mode: 'internal', bucket: 'photos' },
   { mode: 'external', bucket: EXTERNAL.outsourced.name },
+  { mode: 'external-encrypted', bucket: EXTERNAL.sealed.name },
 ] as const;
 
 /** The seeded service accounts and what each was granted. */

@@ -11,6 +11,10 @@
 -- control plane existing. It is a test double for one interface, never a deployment
 -- artefact: nothing outside `apps/gateway/**` and `tests/e2e/**` applies it.
 --
+-- The object index at the end is the exception to "views": it is the one relation the
+-- gateway *writes*, so it is the control plane's own tables it writes to, and the
+-- definitions below are copies of them rather than of a view.
+--
 -- Keep the columns, names and types below identical to the control plane's views. They
 -- are the contract; the gateway's queries live in
 -- `apps/gateway/crates/gateway-store/src/control_plane.rs`. The control plane's
@@ -81,3 +85,67 @@ CREATE TABLE IF NOT EXISTS gateway_policy_rules (
 );
 
 CREATE INDEX IF NOT EXISTS gateway_buckets_workspace_idx ON gateway_buckets (workspace_id);
+
+
+-- ---------------------------------------------------------------------------
+-- The object index of ADR-001 §5, as the control plane's migrations create it.
+--
+-- Not a view: this is the one thing the gateway writes. An external-encrypted bucket's
+-- backend holds opaque keys and ciphertext, so these rows — names, sizes, chunk map,
+-- wrapped DEK — are the only record of what the bucket contains, and `ListObjectsV2` is
+-- answered from here.
+--
+-- Keep these in step with `apps/api/src/migrations/*-ControlPlaneSchema.js` and
+-- `*-EncryptedObjectIndex.js`; the `gateway-views` integration suite asserts it. The
+-- `buckets` foreign key is the one thing dropped — there is no `buckets` table here, and
+-- the cascade it provides is the control plane's concern, not the data plane's.
+
+CREATE TABLE IF NOT EXISTS encrypted_objects (
+    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    bucket_id     UUID NOT NULL,
+    object_key    TEXT NOT NULL,
+    backend_key   TEXT NOT NULL,
+    size          BIGINT NOT NULL,
+    content_type  TEXT,
+    etag          TEXT NOT NULL,
+    chunk_size    INTEGER NOT NULL,
+    wrapped_dek   TEXT NOT NULL,
+    user_metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    parts         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT encrypted_objects_key_uq UNIQUE (bucket_id, object_key),
+    CONSTRAINT encrypted_objects_backend_key_uq UNIQUE (bucket_id, backend_key)
+);
+
+-- text_pattern_ops so prefix listing uses the index whatever the database collation.
+CREATE INDEX IF NOT EXISTS encrypted_objects_prefix_idx
+    ON encrypted_objects (bucket_id, object_key text_pattern_ops);
+
+CREATE TABLE IF NOT EXISTS encrypted_uploads (
+    id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    bucket_id         UUID NOT NULL,
+    object_key        TEXT NOT NULL,
+    backend_key       TEXT NOT NULL,
+    backend_upload_id TEXT NOT NULL,
+    chunk_size        INTEGER NOT NULL,
+    wrapped_dek       TEXT NOT NULL,
+    content_type      TEXT,
+    user_metadata     JSONB NOT NULL DEFAULT '{}'::jsonb,
+    next_slot         INTEGER NOT NULL DEFAULT 1,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS encrypted_uploads_bucket_idx
+    ON encrypted_uploads (bucket_id, object_key text_pattern_ops);
+
+CREATE TABLE IF NOT EXISTS encrypted_upload_parts (
+    upload_id    UUID NOT NULL REFERENCES encrypted_uploads (id) ON DELETE CASCADE,
+    part_number  INTEGER NOT NULL CHECK (part_number BETWEEN 1 AND 10000),
+    slot         INTEGER NOT NULL,
+    plain_size   BIGINT NOT NULL,
+    backend_etag TEXT NOT NULL,
+    etag         TEXT NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (upload_id, part_number)
+);

@@ -7,7 +7,10 @@
 //! only question left is which endpoint and credentials serve it.
 //!
 //! Two answers, per ADR-001 §3: the built-in engine for an `internal` bucket, and the
-//! back storage its workspace admin registered for an `external` one.
+//! back storage its workspace admin registered for an `external` or `external_encrypted`
+//! one. The two external modes route identically — same endpoint, same credential, same
+//! bucket. What differs is what is written there, which is [`crate::encrypted`]'s job,
+//! not this module's.
 
 use std::sync::Arc;
 
@@ -129,12 +132,12 @@ pub trait BackendResolver: Send + Sync {
     async fn resolve_backend(&self, bucket: &Bucket) -> Result<ResolvedBackend, GatewayError>;
 }
 
-/// The routing of ADR-001 §3: internal buckets to the built-in engine, external ones to
-/// the back storage their workspace registered.
+/// The routing of ADR-001 §3: internal buckets to the built-in engine, both external
+/// modes to the back storage their workspace registered.
 ///
-/// `external_encrypted` is refused here rather than falling through to either — serving
-/// it through the plain re-sign path would write a tenant's bytes to their backend in the
-/// clear, which is the one thing that mode exists to prevent.
+/// Routing an `external_encrypted` bucket does not make it servable by the re-sign path —
+/// [`ResolvedBackend::is_resignable`] still says no, and that is what stops a tenant's
+/// bytes reaching their backend in the clear.
 pub struct ControlPlaneBackendResolver {
     engine: InternalEngine,
     storages: Arc<dyn BackStorageStore>,
@@ -198,10 +201,9 @@ impl BackendResolver for ControlPlaneBackendResolver {
     async fn resolve_backend(&self, bucket: &Bucket) -> Result<ResolvedBackend, GatewayError> {
         match bucket.mode {
             BucketMode::Internal => Ok(self.internal_backend_for(&bucket.id)),
-            BucketMode::External => self.external_backend_for(bucket).await,
-            BucketMode::ExternalEncrypted => Err(GatewayError::NotImplemented(
-                "external-encrypted buckets are not served yet".into(),
-            )),
+            BucketMode::External | BucketMode::ExternalEncrypted => {
+                self.external_backend_for(bucket).await
+            }
         }
     }
 }
@@ -344,12 +346,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_encrypted_bucket_is_refused_rather_than_served_as_plaintext() {
-        let err = resolver()
+    async fn an_encrypted_bucket_routes_to_its_backend_but_is_never_resignable() {
+        // Same endpoint and credential as a plain external bucket — the ciphertext has
+        // to reach the same place. What must not happen is the re-sign path serving it,
+        // which would put the tenant's bytes there unencrypted.
+        let backend = resolver()
+            .resolve_backend(&bucket(BucketMode::ExternalEncrypted))
+            .await
+            .unwrap();
+
+        assert_eq!(backend.bucket, "their-bucket");
+        assert_eq!(backend.endpoint, "https://s3.eu-central-1.amazonaws.com");
+        assert!(!backend.is_resignable());
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_bucket_with_no_registered_backend_is_refused() {
+        let resolver =
+            ControlPlaneBackendResolver::new(engine(), Arc::new(InMemoryBackStorages::new()));
+        let err = resolver
             .resolve_backend(&bucket(BucketMode::ExternalEncrypted))
             .await
             .unwrap_err();
-        assert!(matches!(err, GatewayError::NotImplemented(_)), "{err:?}");
+
+        assert!(matches!(err, GatewayError::Backend(_)), "{err:?}");
     }
 
     #[test]

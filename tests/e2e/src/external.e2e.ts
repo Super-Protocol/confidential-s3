@@ -94,23 +94,6 @@ describe('an external bucket is a view of the registered backend', () => {
   });
 });
 
-describe('an external-encrypted bucket', () => {
-  it('is refused rather than proxied to the backend in the clear', async () => {
-    // Registered exactly like the others; the mode is what the gateway refuses. Serving
-    // it through the plain re-sign path would put a tenant's bytes on their backend
-    // unencrypted, which is the one thing that mode exists to prevent.
-    const refused = await failure(
-      s3.send(new PutObjectCommand({ Bucket: EXTERNAL.sealed.name, Key: 'secret.txt', Body: 'plaintext' })),
-    );
-    expect(refused.status).toBe(501);
-    expect(refused.name).toBe('NotImplemented');
-
-    // …and nothing reached the backend on the way to being refused.
-    const empty = await backend.send(new ListObjectsV2Command({ Bucket: EXTERNAL.sealed.backendBucket }));
-    expect(empty.Contents ?? []).toEqual([]);
-  });
-});
-
 describe("the backend's credential", () => {
   it('never appears in the gateway log', async () => {
     // The gateway unseals it to sign one request and holds it nowhere a log can reach.

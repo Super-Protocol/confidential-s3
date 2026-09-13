@@ -4,11 +4,14 @@
 //! Ported from `swarm-cloud/apps/swarm-gatekeeper/src/proxy/` at commit
 //! `259044550e80cc04dfbc50ea46290082989e4979`.
 //!
-//! Carries the **internal** and **external** bucket modes of ADR-001 §3.
-//! **external-encrypted** needs the object index and the chunked AES-256-GCM layer, so
-//! it lands with them.
+//! Carries all three bucket modes of ADR-001 §3. The two unencrypted ones are the
+//! re-sign proxy in [`s3_resign`]; **external-encrypted** is [`encrypted`], which cannot
+//! forward anything — on that backend the names and the bytes are both ciphertext — and
+//! so serves each operation itself over the object index.
 
+mod addressing;
 pub mod backend;
+pub mod encrypted;
 mod exact_len_body;
 pub mod forwarder;
 pub mod provision;
@@ -18,5 +21,11 @@ pub use backend::{
     BackStorage, BackStorageStore, BackendResolver, ControlPlaneBackendResolver,
     InMemoryBackStorages, InternalEngine, ResolvedBackend,
 };
+pub use encrypted::index::{
+    InMemoryObjectIndex, IndexedObject, IndexedPart, IndexedUpload, ListCursor, ListPage,
+    ListQuery, ObjectIndex, ObjectSummary,
+};
+pub use encrypted::keys::{BucketKeyStore, InMemoryBucketKeys};
+pub use encrypted::{EncryptedGateway, EncryptedRequest};
 pub use provision::BucketProvisioner;
 pub use s3_resign::proxy_to_backend;

@@ -11,3 +11,9 @@ database:
 
 internal_engine:
   region: garage
+
+encryption:
+  # The deployed default is 4 MiB, at which nothing this suite uploads is more than one
+  # chunk and the range arithmetic is never exercised. 64 KiB is the configured minimum
+  # and makes a 5 MiB multipart part eighty chunks, which is the point.
+  chunk_size: 65536
