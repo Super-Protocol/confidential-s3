@@ -1,13 +1,14 @@
 //! Confidential S3 gateway — the S3 data plane described in ADR-001 §1.
-
-mod config;
-mod server;
+//!
+//! Everything of substance is in the library beside this file; `main` only settles the
+//! configuration and starts serving.
 
 use std::env;
 
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{process_env, Config};
+use gateway::config::{process_env, Config};
+use gateway::server;
 
 const DEFAULT_CONFIG_PATH: &str = "gateway.yaml";
 

@@ -8,6 +8,10 @@
 //! Stage 2 added the S3 error vocabulary. Every failure a client can observe now carries
 //! an S3 error code and renders as the `<Error>` document the AWS SDKs parse — an SDK
 //! that gets `text/plain` back reports "unknown error" and retries what it should not.
+//!
+//! Stage 3's encrypted mode added the codes that only a gateway *serving* an operation
+//! can raise. The re-sign path never needed them: it forwarded the request and let the
+//! backend answer `InvalidRange` or `NoSuchUpload` itself.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -64,6 +68,29 @@ pub enum GatewayError {
 
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+
+    /// A `Range` that names no byte of the object. The one range failure S3 reports;
+    /// everything else it clamps or ignores.
+    #[error("the requested range is not satisfiable")]
+    InvalidRange,
+
+    /// The upload id is unknown, or belongs to another bucket. Also what an upload
+    /// already completed or aborted answers.
+    #[error("no such upload: {0}")]
+    NoSuchUpload(String),
+
+    /// A `CompleteMultipartUpload` naming a part that was never uploaded, or listing
+    /// parts out of order.
+    #[error("invalid part: {0}")]
+    InvalidPart(String),
+
+    /// A body whose length the gateway has to know before it can seal it.
+    #[error("missing content length")]
+    MissingContentLength,
+
+    /// A request body that should have been an S3 XML document and was not.
+    #[error("malformed XML: {0}")]
+    MalformedXml(String),
 
     #[error("policy error: {0}")]
     Policy(String),
@@ -167,6 +194,29 @@ impl GatewayError {
             ),
             GatewayError::InvalidRequest(detail) => {
                 (StatusCode::BAD_REQUEST, "InvalidRequest", detail.clone())
+            }
+            GatewayError::InvalidRange => (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "InvalidRange",
+                "The requested range is not satisfiable.".into(),
+            ),
+            GatewayError::NoSuchUpload(_) => (
+                StatusCode::NOT_FOUND,
+                "NoSuchUpload",
+                "The specified upload does not exist. The upload ID may be invalid, or the \
+                 upload may have been aborted or completed."
+                    .into(),
+            ),
+            GatewayError::InvalidPart(detail) => {
+                (StatusCode::BAD_REQUEST, "InvalidPart", detail.clone())
+            }
+            GatewayError::MissingContentLength => (
+                StatusCode::LENGTH_REQUIRED,
+                "MissingContentLength",
+                "You must provide the Content-Length HTTP header.".into(),
+            ),
+            GatewayError::MalformedXml(detail) => {
+                (StatusCode::BAD_REQUEST, "MalformedXML", detail.clone())
             }
             GatewayError::Proxy(_) | GatewayError::Backend(_) => (
                 StatusCode::BAD_GATEWAY,

@@ -34,6 +34,7 @@ pub struct Config {
     pub database: DatabaseConfig,
     pub internal_engine: InternalEngineConfig,
     pub evidence: EvidenceConfig,
+    pub encryption: EncryptionConfig,
     /// The app master key, hex or base64. Falls back to `MASTER_KEY`.
     ///
     /// The same key the control plane holds: it is what opens a registered back
@@ -186,6 +187,35 @@ impl EvidenceConfig {
     }
 }
 
+/// Envelope encryption, for `external_encrypted` buckets (ADR-001 §5).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct EncryptionConfig {
+    /// Plaintext bytes per AES-256-GCM chunk, for objects written from now on.
+    ///
+    /// Only new objects: the size an object was sealed with is recorded with it, so
+    /// changing this never makes what is already stored unreadable. Smaller means a
+    /// small range GET drags less ciphertext over the wire and costs more tags; 4 MiB is
+    /// the ADR's number and the reason it is configurable at all is that the right
+    /// trade-off depends on whether a deployment serves whole objects or ranges.
+    pub chunk_size: u32,
+}
+
+impl Default for EncryptionConfig {
+    fn default() -> Self {
+        Self {
+            chunk_size: gateway_crypto::DEFAULT_CHUNK_SIZE,
+        }
+    }
+}
+
+/// The smallest chunk worth sealing. Below this the 16-byte tag per chunk is a real
+/// fraction of the object, and the per-chunk work starts to dominate a large read.
+const MIN_CHUNK_SIZE: u32 = 64 * 1024;
+/// The largest. A chunk is the unit a range GET fetches *whole*, and it is also the
+/// largest buffer the seal and open paths hold.
+const MAX_CHUNK_SIZE: u32 = 64 * 1024 * 1024;
+
 /// A configuration with every required value present.
 #[derive(Clone)]
 pub struct ResolvedConfig {
@@ -195,6 +225,7 @@ pub struct ResolvedConfig {
     pub engine: InternalEngine,
     pub engine_settings: InternalEngineConfig,
     pub evidence: EvidenceConfig,
+    pub encryption: EncryptionConfig,
     pub master_key: MasterKey,
 }
 
@@ -206,6 +237,7 @@ impl std::fmt::Debug for Config {
             .field("database", &self.database)
             .field("internal_engine", &self.internal_engine)
             .field("evidence", &self.evidence)
+            .field("encryption", &self.encryption)
             .field(
                 "master_key",
                 &self.master_key.as_ref().map(|_| "<redacted>"),
@@ -224,6 +256,7 @@ impl std::fmt::Debug for ResolvedConfig {
             .field("engine", &self.engine)
             .field("engine_settings", &self.engine_settings)
             .field("evidence", &self.evidence)
+            .field("encryption", &self.encryption)
             .field("master_key", &self.master_key)
             .finish()
     }
@@ -274,6 +307,16 @@ impl Config {
             "master_key",
         )?)?;
 
+        // Refused at startup rather than when the first object is written: an encrypted
+        // bucket whose chunk size is nonsense is an outage nobody sees until a tenant
+        // uploads something.
+        if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&self.encryption.chunk_size) {
+            return Err(GatewayError::Config(format!(
+                "encryption.chunk_size must be between {} and {} bytes, not {}",
+                MIN_CHUNK_SIZE, MAX_CHUNK_SIZE, self.encryption.chunk_size
+            )));
+        }
+
         Ok(ResolvedConfig {
             server: self.server.clone(),
             database_url,
@@ -286,6 +329,7 @@ impl Config {
             },
             engine_settings: self.internal_engine.clone(),
             evidence: self.evidence.clone(),
+            encryption: self.encryption.clone(),
             master_key,
         })
     }

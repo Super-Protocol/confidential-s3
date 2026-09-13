@@ -7,8 +7,9 @@ A Rust workspace. One request path, one crate per step:
 | `gateway-core` | The error type, the S3 request grammar and the normalized request every other crate speaks |
 | `gateway-auth` | SigV4 verification, the access-key envelope, evidence resolution |
 | `gateway-policy` | Rego admission against the built-in model in `contracts/policy/s3.rego` |
-| `gateway-proxy` | Backend routing, bucket provisioning, re-sign with backend credentials, stream the body |
-| `gateway-store` | The control-plane reads, against PostgreSQL, cached |
+| `gateway-crypto` | Envelope encryption: chunked AES-256-GCM, DEK wrapping, the layout arithmetic a range GET needs |
+| `gateway-proxy` | Backend routing, bucket provisioning, re-sign with backend credentials, and serving an encrypted bucket from the object index |
+| `gateway-store` | The control-plane reads, against PostgreSQL, cached — and the object index, which is written and not cached |
 | `gateway` | The binary: config, HTTP surface, wiring |
 
 Most of the auth, policy and proxy code is ported from
@@ -29,7 +30,12 @@ way are in [`PORTED.md`](./PORTED.md).
    the same kind of rule — a grant is a rule with no `conditions`, a confined grant the
    same rule with them — so there is no second authorization mechanism to keep in
    agreement with the first. No rules at all means no access: the model is default-deny.
-5. **Proxy.** Re-sign for the backend and stream, without buffering.
+5. **Serve.** For an internal or plain external bucket: re-sign for the backend and
+   stream, without buffering. For an `external_encrypted` bucket there is nothing on the
+   backend to forward to — the names there are opaque and the bytes are ciphertext — so
+   the gateway answers the operation itself, reading the object index for everything the
+   backend would have answered and sealing or opening the bytes on the way past. Still
+   without buffering: a chunk at a time, whatever the object's size.
 
 ## What the gateway reads from the control plane
 
@@ -52,6 +58,11 @@ A bucket and its backend credentials are two separate reads behind two separate 
 the `Bucket` record the rest of the data plane passes around carries no credential, and
 only the proxy resolving a route ever holds one — unsealed there, with the app master
 key, and redacted in every `Debug` on the way.
+
+The object index of an encrypted bucket — `encrypted_objects`, `encrypted_uploads`,
+`encrypted_upload_parts` — is the exception on both counts: they are tables rather than
+views, the gateway writes them, and they are not cached. See
+[`docs/contracts/control-plane-state.md`](../../docs/contracts/control-plane-state.md).
 
 Two things about `gateway_policy_rules` are load-bearing:
 
@@ -92,9 +103,9 @@ A missing one is a startup error naming both the field and the variable, rather 
 connection failure on the first client request.
 
 `MASTER_KEY` is the same key the control plane holds (hex or base64, 32 bytes): it opens
-the sealed credentials of every registered back storage. It is required even where no
-external bucket exists yet — a key that only matters once someone creates one is a key
-nobody notices is wrong until then.
+the sealed credentials of every registered back storage, and the KEK of every encrypted
+bucket. It is required even where no external bucket exists yet — a key that only matters
+once someone creates one is a key nobody notices is wrong until then.
 
 ### Addressing
 
@@ -115,12 +126,43 @@ regardless.
 | --- | --- | --- |
 | `internal` | the built-in engine, under the bucket's id | yes, on first use |
 | `external` | the registered back storage, under `backend_bucket` | no — the bucket is the tenant's and already exists |
-| `external_encrypted` | not served yet; refused rather than proxied in plaintext | — |
+| `external_encrypted` | the registered back storage, under `__swarm_encrypted/<random>` | no |
 
 External mode is a pass-through: existing content on the backend is readable as-is, and
 what the gateway writes there is exactly what the client sent. The caller's signature is
 stripped and the request re-signed with the backend's own credential, so the backend
 never sees a Confidential S3 key and the client never sees the backend's.
+
+### External-encrypted mode
+
+The same routing, a different thing written there (ADR-001 §5). The client's view is plain
+S3 — the end-to-end suite runs the CRUD, multipart and presigned specs against an
+encrypted bucket unchanged — while the backend's owner sees one prefix of opaque names
+holding ciphertext.
+
+- **A key per object.** A random 256-bit DEK, wrapped by the bucket's KEK, which is itself
+  sealed under the deployment's master key. Nothing is ever stored in the clear.
+- **Fixed-size chunks.** AES-256-GCM over `encryption.chunk_size` bytes of plaintext at a
+  time (4 MiB by default), so a range GET fetches and opens only the chunks the range
+  touches. Plaintext and ciphertext run in the same order, so any plaintext range is one
+  contiguous backend request.
+- **Derived nonces.** `slot ‖ chunk index`, never stored. A *slot* is not the S3 part
+  number: S3 lets a client re-upload a part, and resealing at the old position would reuse
+  a nonce under the object's key — so every `UploadPart` takes a slot the upload has never
+  issued.
+- **Names live in Postgres.** Backend keys are random; `ListObjectsV2` is answered from the
+  index, with S3's prefix, delimiter and continuation-token semantics.
+- **Pre-existing backend content is not adopted.** Bytes the gateway did not write are
+  bytes it cannot open, so they are neither listed nor served.
+- **Signed `aws-chunked` uploads are refused** with a `NotImplemented` that names the SDK
+  switch to turn off. Decoding that framing without verifying its per-chunk signatures
+  would mean sealing a body whose integrity nobody checked. Tracked with the re-sign
+  path's half of the same gap (SUP-125).
+
+**Recovery, accepted (ADR-001 §5).** An external-encrypted bucket is unreadable without
+this deployment's database *and* its master key. The ciphertext on the backend survives
+losing either, but nothing can open it or even say what it was. Backup guidance ships with
+the listing; there is no recovery path here to document because there is none.
 
 ## Build and test
 
@@ -130,7 +172,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-`crates/gateway-store/tests/postgres.rs` needs a database and is skipped without one:
+`crates/gateway-store/tests/{postgres,object_index}.rs` need a database and are skipped
+without one:
 
 ```bash
 docker run --rm -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:17-alpine
