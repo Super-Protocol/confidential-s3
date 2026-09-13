@@ -17,7 +17,10 @@ export class ServiceAccountsService {
 
   async list(principal: Principal): Promise<ServiceAccountView[]> {
     const accounts = await this.accounts.find({
-      where: { workspaceId: principal.workspaceId },
+      // `system: false` throughout this service: the console's own credential is a
+      // service account in the database and nowhere else, so a user can neither see it
+      // in the list nor rotate, disable or delete it by id.
+      where: { workspaceId: principal.workspaceId, system: false },
       relations: { grants: true, confinement: true },
       order: { name: 'ASC' },
     });
@@ -41,6 +44,7 @@ export class ServiceAccountsService {
       description: dto.description ?? null,
       salt,
       enabled: true,
+      system: false,
       keyIssuedAt: new Date(),
       createdBy: principal.userId,
     });
@@ -82,7 +86,7 @@ export class ServiceAccountsService {
   /** Shared by the grant and confinement services, which are scoped to one account. */
   async require(principal: Principal, id: string): Promise<ServiceAccount> {
     const account = await this.accounts.findOne({
-      where: { id, workspaceId: principal.workspaceId },
+      where: { id, workspaceId: principal.workspaceId, system: false },
       relations: { grants: true, confinement: true },
     });
     if (!account) {

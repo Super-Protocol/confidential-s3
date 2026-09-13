@@ -1,0 +1,14 @@
+{
+  "name": "@confidential-s3/console-e2e",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end tests: Playwright against the console, the control plane, the gateway and Garage",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "e2e": "./run.sh"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.57.0"
+  }
+}

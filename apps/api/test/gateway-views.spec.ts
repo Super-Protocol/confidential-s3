@@ -55,6 +55,43 @@ describe('the views the gateway reads', () => {
   const rulesFor = (saId: string) =>
     harness.dataSource.query('SELECT * FROM gateway_policy_rules WHERE subject = $1 ORDER BY action', [saId]);
 
+  /**
+   * The gateway's own select lists, verbatim from
+   * `apps/gateway/crates/gateway-store/src/control_plane.rs`.
+   *
+   * Running them here is what makes this file a contract rather than a description of
+   * one: the data plane's Rust suite seeds a standalone copy of the interface
+   * (`apps/gateway/tests/fixtures/control-plane-contract.sql`), so a column the control
+   * plane forgets to expose is invisible on both sides until a deployment 503s. That is
+   * exactly how `gateway_buckets` shipped without `back_storage_id`.
+   */
+  const GATEWAY_READS = [
+    'SELECT id, workspace_id, salt, enabled FROM gateway_service_accounts WHERE id = $1',
+    `SELECT id, name, workspace_id, mode, back_storage_id, backend_bucket,
+            to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at
+     FROM gateway_buckets WHERE workspace_id = $1 AND name = $2`,
+    `SELECT id, name, workspace_id, mode, back_storage_id, backend_bucket,
+            to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at
+     FROM gateway_buckets WHERE workspace_id = $1 ORDER BY name`,
+    'SELECT subject, object, action, effect, conditions::text AS conditions FROM gateway_policy_rules WHERE subject = $1',
+  ];
+
+  it('exposes every column the gateway selects', async () => {
+    const { saId, bucketId } = await scenario();
+    const [{ workspace_id: workspaceId }] = await harness.dataSource.query(
+      'SELECT workspace_id FROM gateway_buckets WHERE id = $1',
+      [bucketId],
+    );
+
+    for (const sql of GATEWAY_READS) {
+      const parameters = sql.includes('$2')
+        ? [workspaceId, 'photos']
+        : [sql.includes('gateway_buckets') ? workspaceId : saId];
+      const rows = await harness.dataSource.query(sql, parameters);
+      expect(rows.length).toBeGreaterThan(0);
+    }
+  });
+
   it('expands a grant into one rule per action, in the shape the Rego model expects', async () => {
     const { saId, bucketId } = await scenario();
     const rules = await rulesFor(saId);

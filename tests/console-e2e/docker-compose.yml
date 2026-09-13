@@ -1,0 +1,37 @@
+# The two stateful pieces the console's stack sits on. Brought up by `run.sh`, which also
+# bootstraps Garage, starts the control plane, the gateway and the console, and then runs
+# Playwright against the result.
+#
+# A project name and ports of its own so this suite and `tests/e2e` can run at the same
+# time without fighting over a container or a port.
+
+name: confidential-s3-console-e2e
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: confidential_s3
+    ports:
+      - '${CONSOLE_E2E_POSTGRES_PORT:-55434}:5432'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d confidential_s3']
+      interval: 1s
+      timeout: 3s
+      retries: 40
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  garage:
+    image: dxflrs/garage:v1.0.1
+    volumes:
+      - ./garage/garage.toml:/etc/garage.toml:ro
+    ports:
+      # Published only because the stack runs outside the compose network. In a
+      # deployment the engine's S3 port is never exposed (ADR-001 §4).
+      - '${CONSOLE_E2E_GARAGE_PORT:-53910}:3900'
+      - '${CONSOLE_E2E_GARAGE_ADMIN_PORT:-53913}:3903'
+    tmpfs:
+      - /var/lib/garage/meta
+      - /var/lib/garage/data
