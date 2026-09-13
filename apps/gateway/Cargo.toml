@@ -22,6 +22,7 @@ gateway-policy = { path = "crates/gateway-policy" }
 gateway-proxy = { path = "crates/gateway-proxy" }
 gateway-store = { path = "crates/gateway-store" }
 
+aes-gcm = "0.10"
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"

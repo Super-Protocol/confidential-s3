@@ -1,7 +1,7 @@
 import { hkdfSync } from 'node:crypto';
+import { open, type SealPurpose, seal } from '@confidential-s3/contracts';
 import { Inject, Injectable } from '@nestjs/common';
 import { APP_CONFIG, type AppConfig } from '../config/env';
-import { open, type SealPurpose, seal } from './sealed-value';
 
 const SESSION_KEY_BYTES = 32;
 const SESSION_KEY_INFO = 'confidential-s3/v1/session-token';

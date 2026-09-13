@@ -13,24 +13,37 @@
 --
 -- Keep the columns, names and types below identical to the control plane's views. They
 -- are the contract; the gateway's queries live in
--- `apps/gateway/crates/gateway-store/src/control_plane.rs`.
+-- `apps/gateway/crates/gateway-store/src/control_plane.rs`. The control plane's
+-- `gateway-views` integration suite asserts this file's column set against the real
+-- views, so the two cannot drift silently — which is how `gateway_buckets` once shipped
+-- without the `created_at` the gateway selects.
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 -- Identity. `salt` is what the caller's secret key is derived from (ADR-001 §2).
 -- A disabled account must still appear here; the gateway refuses it itself, with the
 -- same error an unknown one gets.
+--
+-- The confinement columns are the gatekeeper stage's (ADR-001 §8); NULL means the
+-- account admits an unattested caller, which is the documented default.
 CREATE TABLE IF NOT EXISTS gateway_service_accounts (
-    id           TEXT PRIMARY KEY,
-    workspace_id TEXT NOT NULL,
-    salt         TEXT NOT NULL,
-    enabled      BOOLEAN NOT NULL DEFAULT TRUE
+    id               TEXT PRIMARY KEY,
+    workspace_id     TEXT NOT NULL,
+    salt             TEXT NOT NULL,
+    enabled          BOOLEAN NOT NULL DEFAULT TRUE,
+    confinement_mode TEXT,
+    confinement_rego TEXT
 );
 
 -- Buckets, with the external backend joined in (NULL for internal buckets).
 --
 -- `created_at` is what `ListBuckets` renders as `<CreationDate>`; the AWS SDKs fail to
 -- parse a listing without it.
+--
+-- The backend columns are the whole of what external mode routes on: `backend_bucket` is
+-- the bucket's name on the registered storage, and the two `…_enc` columns are its
+-- credentials sealed under the app master key (docs/contracts/control-plane-state.md).
+-- The gateway opens them; the view never decrypts.
 CREATE TABLE IF NOT EXISTS gateway_buckets (
     id                    TEXT PRIMARY KEY,
     workspace_id          TEXT NOT NULL,
@@ -39,8 +52,10 @@ CREATE TABLE IF NOT EXISTS gateway_buckets (
         CHECK (mode IN ('internal', 'external', 'external_encrypted')),
     backend_bucket        TEXT,
     back_storage_id       TEXT,
+    wrapped_kek           TEXT,
     endpoint              TEXT,
     region                TEXT,
+    force_path_style      BOOLEAN,
     access_key_id_enc     TEXT,
     secret_access_key_enc TEXT,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),

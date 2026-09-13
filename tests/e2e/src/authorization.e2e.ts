@@ -15,7 +15,7 @@ import {
   ListObjectsV2Command,
   PutObjectCommand,
 } from '@aws-sdk/client-s3';
-import { ACCOUNTS, body, clientFor, failure } from './harness';
+import { ACCOUNTS, body, clientFor, EXTERNAL, failure } from './harness';
 
 const full = clientFor(ACCOUNTS.full);
 const readonly = clientFor(ACCOUNTS.readonly);
@@ -122,14 +122,21 @@ describe('ListBuckets', () => {
     const listed = await full.send(new ListBucketsCommand({}));
     const names = listed.Buckets?.map((b) => b.Name).sort();
 
-    expect(names).toEqual(['archive', 'photos']);
+    // Every bucket this account was granted, whatever mode it is in: the listing comes
+    // from the control plane, where a bucket's mode is a routing detail and not a reason
+    // to hide it. `sealed` is here too — it is a bucket the user created, and the 501 its
+    // objects answer with is about the mode being unimplemented, not about access.
+    expect(names).toEqual(
+      ['archive', 'photos', EXTERNAL.adopted.name, EXTERNAL.outsourced.name, EXTERNAL.sealed.name].sort(),
+    );
     // `ungranted` is in the workspace but granted to nobody.
     expect(names).not.toContain('ungranted');
   });
 
   it('narrows the listing to the grants of the account asking', async () => {
     const listed = await readonly.send(new ListBucketsCommand({}));
-    expect(listed.Buckets?.map((b) => b.Name)).toEqual(['photos']);
+    // `salt-readonly` holds read/list on `photos` and on `outsourced`, and nothing else.
+    expect(listed.Buckets?.map((b) => b.Name).sort()).toEqual([EXTERNAL.outsourced.name, 'photos'].sort());
   });
 
   it('returns an empty listing rather than an error for a credential with no grants', async () => {

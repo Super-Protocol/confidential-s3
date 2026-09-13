@@ -166,6 +166,7 @@ mod tests {
             access_key: "k".into(),
             secret_key: "s".into(),
             region: "garage".into(),
+            force_path_style: true,
         }
     }
 

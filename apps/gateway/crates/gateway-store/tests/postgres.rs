@@ -12,13 +12,20 @@
 use std::time::Duration;
 
 use gateway_auth::iam::{BucketStore, ServiceAccountStore};
+use gateway_core::sealed::{seal, MasterKey, SealPurpose};
 use gateway_core::{BucketMode, GatewayError};
 use gateway_policy::PolicyStore;
+use gateway_proxy::BackStorageStore;
 use gateway_store::PostgresControlPlane;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 
 const CONTRACT: &str = include_str!("../../../tests/fixtures/control-plane-contract.sql");
+
+/// The key the control plane sealed the back-storage credentials with. Test material.
+fn master_key() -> MasterKey {
+    MasterKey::from_bytes([42u8; 32])
+}
 
 /// Connect and make sure the contract relations exist, or return `None` when no test
 /// database is configured.
@@ -146,7 +153,54 @@ async fn grant(pool: &PgPool, sa: &str, bucket: &str, action: &str) {
 
 /// A store that never serves a cached answer, so each assertion reads the database.
 fn uncached(pool: &PgPool) -> PostgresControlPlane {
-    PostgresControlPlane::with_pool(pool.clone(), Duration::ZERO, 1_000)
+    PostgresControlPlane::with_pool(pool.clone(), Duration::ZERO, 1_000, master_key())
+}
+
+fn cached(pool: &PgPool) -> PostgresControlPlane {
+    PostgresControlPlane::with_pool(pool.clone(), Duration::from_secs(60), 1_000, master_key())
+}
+
+/// An external bucket and the back storage it routes to, as the control plane writes
+/// them: endpoint and region in the clear, credentials sealed under the master key.
+async fn insert_external_bucket(
+    pool: &PgPool,
+    workspace: &str,
+    name: &str,
+    force_path_style: bool,
+) -> String {
+    let id = new_id(pool).await;
+    sqlx::query(
+        "INSERT INTO gateway_buckets \
+           (id, workspace_id, name, mode, back_storage_id, backend_bucket, \
+            endpoint, region, force_path_style, access_key_id_enc, secret_access_key_enc) \
+         VALUES ($1, $2, $3, 'external', $4, 'their-bucket', \
+                 'https://s3.eu-central-1.amazonaws.com', 'eu-central-1', $5, $6, $7)",
+    )
+    .bind(&id)
+    .bind(workspace)
+    .bind(name)
+    .bind(format!("bs-{}", id))
+    .bind(force_path_style)
+    .bind(
+        seal(
+            &master_key(),
+            SealPurpose::BackStorageAccessKeyId,
+            "AKIAEXAMPLE",
+        )
+        .unwrap(),
+    )
+    .bind(
+        seal(
+            &master_key(),
+            SealPurpose::BackStorageSecretAccessKey,
+            "backend-secret",
+        )
+        .unwrap(),
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    id
 }
 
 #[tokio::test]
@@ -370,7 +424,7 @@ async fn a_confined_grant_carries_its_declarative_conditions() {
 async fn reads_are_cached_for_the_configured_ttl() {
     let pool = with_pool!(pool);
     let fixture = seed(&pool).await;
-    let store = PostgresControlPlane::with_pool(pool.clone(), Duration::from_secs(60), 1_000);
+    let store = cached(&pool);
 
     assert!(store.resolve_sa(&fixture.sa).await.is_ok());
 
@@ -393,7 +447,7 @@ async fn reads_are_cached_for_the_configured_ttl() {
 async fn negative_answers_are_cached_too() {
     let pool = with_pool!(pool);
     let fixture = seed(&pool).await;
-    let store = PostgresControlPlane::with_pool(pool.clone(), Duration::from_secs(60), 1_000);
+    let store = cached(&pool);
 
     // A client looping on a bucket that does not exist yet must not turn every retry
     // into a query.
@@ -410,4 +464,83 @@ async fn negative_answers_are_cached_too() {
         .resolve_bucket(&fixture.workspace, "later")
         .await
         .is_ok());
+}
+
+#[tokio::test]
+async fn an_external_bucket_carries_its_backend_and_unsealed_credentials() {
+    let pool = with_pool!(pool);
+    let fixture = seed(&pool).await;
+    let id = insert_external_bucket(&pool, &fixture.workspace, "outsourced", true).await;
+    let store = uncached(&pool);
+
+    let bucket = store
+        .resolve_bucket(&fixture.workspace, "outsourced")
+        .await
+        .unwrap();
+    assert_eq!(bucket.mode, BucketMode::External);
+    assert_eq!(bucket.backend_bucket.as_deref(), Some("their-bucket"));
+    assert!(bucket.back_storage_id.is_some());
+
+    let storage = store.resolve_back_storage(&id).await.unwrap();
+    assert_eq!(storage.endpoint, "https://s3.eu-central-1.amazonaws.com");
+    assert_eq!(storage.region, "eu-central-1");
+    assert!(storage.force_path_style);
+    // Sealed in the column, open here — and nowhere in between.
+    assert_eq!(storage.access_key_id, "AKIAEXAMPLE");
+    assert_eq!(storage.secret_access_key, "backend-secret");
+
+    let rendered = format!("{:?}", storage);
+    assert!(!rendered.contains("backend-secret"), "{rendered}");
+}
+
+#[tokio::test]
+async fn the_registered_addressing_style_survives_the_round_trip() {
+    let pool = with_pool!(pool);
+    let fixture = seed(&pool).await;
+    // An AWS S3 backend is registered with force_path_style = false; getting this wrong
+    // is a signature failure on every request, not a wrong object.
+    let id = insert_external_bucket(&pool, &fixture.workspace, "virtual-host", false).await;
+
+    let storage = uncached(&pool).resolve_back_storage(&id).await.unwrap();
+    assert!(!storage.force_path_style);
+}
+
+#[tokio::test]
+async fn an_internal_bucket_has_no_back_storage_to_resolve() {
+    let pool = with_pool!(pool);
+    let fixture = seed(&pool).await;
+
+    // Not "the internal engine" — this lookup is only ever made for an external bucket,
+    // and answering it for an internal one would be a routing decision made twice.
+    let err = uncached(&pool)
+        .resolve_back_storage(&fixture.photos)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, GatewayError::Backend(_)), "{err:?}");
+
+    let err = uncached(&pool)
+        .resolve_back_storage("no-such-bucket")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, GatewayError::NoSuchBucket(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn credentials_sealed_under_a_different_master_key_fail_closed() {
+    let pool = with_pool!(pool);
+    let fixture = seed(&pool).await;
+    let id = insert_external_bucket(&pool, &fixture.workspace, "mismatched", true).await;
+
+    // A gateway deployed with the wrong master key must refuse the bucket, never reach
+    // the backend with garbage credentials — and the error must not carry the ciphertext.
+    let wrong_key = PostgresControlPlane::with_pool(
+        pool.clone(),
+        Duration::ZERO,
+        1_000,
+        MasterKey::from_bytes([7u8; 32]),
+    );
+    let err = wrong_key.resolve_back_storage(&id).await.unwrap_err();
+
+    assert!(matches!(err, GatewayError::Config(_)), "{err:?}");
+    assert!(!err.to_string().contains("AKIA"), "{err}");
 }

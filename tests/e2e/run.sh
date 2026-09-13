@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 #
-# End-to-end: a real PostgreSQL, a real Garage, the real gateway binary, and the AWS SDK
-# as the client. Nothing here is stubbed — if this passes, an `aws s3` command works.
+# End-to-end: a real PostgreSQL, a real Garage, a real MinIO standing in for somebody
+# else's S3, the real gateway binary, and the AWS SDK as the client. Nothing here is
+# stubbed — if this passes, an `aws s3` command works, against an internal bucket and
+# against a registered external one alike.
 #
 #   ./tests/e2e/run.sh              # bring everything up, run the suite, tear it down
 #   E2E_KEEP=1 ./tests/e2e/run.sh   # leave it running afterwards for poking at
@@ -16,8 +18,17 @@ REPO_ROOT="$(cd "${E2E_DIR}/../.." && pwd)"
 export E2E_POSTGRES_PORT="${E2E_POSTGRES_PORT:-55433}"
 export E2E_GARAGE_PORT="${E2E_GARAGE_PORT:-53900}"
 export E2E_GARAGE_ADMIN_PORT="${E2E_GARAGE_ADMIN_PORT:-53903}"
+export E2E_MINIO_PORT="${E2E_MINIO_PORT:-59000}"
+export E2E_MINIO_ACCESS_KEY="${E2E_MINIO_ACCESS_KEY:-external-root}"
+export E2E_MINIO_SECRET_KEY="${E2E_MINIO_SECRET_KEY:-external-root-secret}"
+export E2E_MINIO_ENDPOINT="http://127.0.0.1:${E2E_MINIO_PORT}"
 # Fixed, because `gateway.e2e.yaml` names it too.
 E2E_GATEWAY_PORT=59100
+# The app master key, as the chart's `generated` parameter would supply it. It seals the
+# back-storage credentials in the control plane and opens them in the gateway, so both
+# sides of this run take it from here — a suite that generated one per component would
+# pass with two implementations that never agreed.
+export E2E_MASTER_KEY="${E2E_MASTER_KEY:-$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')}"
 
 COMPOSE=(docker compose -f "${E2E_DIR}/docker-compose.yml")
 GATEWAY_PID=""
@@ -38,7 +49,7 @@ cleanup() {
   if [[ "${E2E_KEEP:-0}" != '1' ]]; then
     "${COMPOSE[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
   else
-    log "left running: postgres on ${E2E_POSTGRES_PORT}, garage on ${E2E_GARAGE_PORT}"
+    log "left running: postgres on ${E2E_POSTGRES_PORT}, garage on ${E2E_GARAGE_PORT}, minio on ${E2E_MINIO_PORT}"
   fi
   exit "${status}"
 }
@@ -75,12 +86,13 @@ if (exec 3<>"/dev/tcp/127.0.0.1/${E2E_GATEWAY_PORT}") 2>/dev/null; then
   exit 1
 fi
 
-log 'starting postgres and garage'
+log 'starting postgres, garage and the external minio'
 "${COMPOSE[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
 "${COMPOSE[@]}" up -d
 
 wait_for 'postgres' 60 "${COMPOSE[@]}" exec -T postgres pg_isready -U postgres -d confidential_s3
 wait_for 'garage' 60 garage_cli status
+wait_for 'minio' 60 curl -fsS "${E2E_MINIO_ENDPOINT}/minio/health/live"
 
 # A fresh Garage has no storage layout, so it accepts no writes until one is applied.
 log 'assigning the garage layout'
@@ -118,6 +130,12 @@ psql_cli < "${E2E_DIR}/seed.sql"
 log 'building the contracts package'
 pnpm --dir "${REPO_ROOT}" --filter @confidential-s3/contracts build
 
+# The external buckets are seeded from a script rather than from SQL: their rows carry
+# the backend's credentials sealed under this run's master key, and the sealing has to be
+# done by the control plane's own implementation.
+log 'creating the external buckets in minio and seeding their routing'
+(cd "${E2E_DIR}" && node bootstrap-external.mjs) | psql_cli
+
 log 'building the gateway'
 cargo build --manifest-path "${REPO_ROOT}/apps/gateway/Cargo.toml" -p gateway
 
@@ -126,6 +144,7 @@ DATABASE_URL="postgres://postgres:postgres@127.0.0.1:${E2E_POSTGRES_PORT}/confid
 INTERNAL_ENGINE_ENDPOINT="http://127.0.0.1:${E2E_GARAGE_PORT}" \
 INTERNAL_ENGINE_ACCESS_KEY="${ENGINE_ACCESS_KEY}" \
 INTERNAL_ENGINE_SECRET_KEY="${ENGINE_SECRET_KEY}" \
+MASTER_KEY="${E2E_MASTER_KEY}" \
 GATEWAY_CONFIG="${E2E_DIR}/gateway.e2e.yaml" \
 RUST_LOG="${RUST_LOG:-info}" \
   "${REPO_ROOT}/apps/gateway/target/debug/gateway" >"${GATEWAY_LOG}" 2>&1 &
@@ -139,4 +158,5 @@ E2E_ENDPOINT="http://127.0.0.1:${E2E_GATEWAY_PORT}" \
 E2E_GARAGE_ENDPOINT="http://127.0.0.1:${E2E_GARAGE_PORT}" \
 E2E_ENGINE_ACCESS_KEY="${ENGINE_ACCESS_KEY}" \
 E2E_ENGINE_SECRET_KEY="${ENGINE_SECRET_KEY}" \
+E2E_GATEWAY_LOG="${GATEWAY_LOG}" \
   pnpm exec vitest run "$@"

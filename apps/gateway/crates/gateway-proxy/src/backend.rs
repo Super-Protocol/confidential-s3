@@ -5,6 +5,11 @@
 //! `259044550e80cc04dfbc50ea46290082989e4979`. Confidential S3 keeps bucket records in
 //! Postgres (ADR-001 §1), so what arrives here is already a resolved [`Bucket`] and the
 //! only question left is which endpoint and credentials serve it.
+//!
+//! Two answers, per ADR-001 §3: the built-in engine for an `internal` bucket, and the
+//! back storage its workspace admin registered for an `external` one.
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
@@ -38,6 +43,37 @@ impl std::fmt::Debug for InternalEngine {
     }
 }
 
+/// An S3 endpoint a workspace admin registered, with its credentials already opened.
+///
+/// This is the one place in the gateway where another tenant's cloud credential exists
+/// in the clear. It is never logged, never rendered into an error, and never reaches the
+/// client: the caller authenticates to the gateway with its own key and the gateway
+/// authenticates to the backend with this one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BackStorage {
+    /// Base URL, e.g. `https://s3.eu-central-1.amazonaws.com`.
+    pub endpoint: String,
+    pub region: String,
+    /// `false` addresses the backend as `https://<bucket>.<host>/<key>`, which is what
+    /// AWS S3 prefers; `true` keeps the bucket in the path, which is what MinIO, Garage
+    /// and most S3-compatible services want.
+    pub force_path_style: bool,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+}
+
+impl std::fmt::Debug for BackStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackStorage")
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("force_path_style", &self.force_path_style)
+            .field("access_key_id", &"<redacted>")
+            .field("secret_access_key", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Everything the proxy needs to talk to a bucket's backend.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedBackend {
@@ -49,6 +85,8 @@ pub struct ResolvedBackend {
     pub access_key: String,
     pub secret_key: String,
     pub region: String,
+    /// See [`BackStorage::force_path_style`]. Always true for the internal engine.
+    pub force_path_style: bool,
 }
 
 impl std::fmt::Debug for ResolvedBackend {
@@ -60,6 +98,7 @@ impl std::fmt::Debug for ResolvedBackend {
             .field("access_key", &"<redacted>")
             .field("secret_key", &"<redacted>")
             .field("region", &self.region)
+            .field("force_path_style", &self.force_path_style)
             .finish()
     }
 }
@@ -74,30 +113,48 @@ impl ResolvedBackend {
     }
 }
 
+/// The registered back storage a bucket's bytes live on, credentials opened.
+///
+/// Implemented by the control-plane store, which reads the sealed credentials out of
+/// `gateway_buckets` and unseals them with the app master key.
+#[async_trait]
+pub trait BackStorageStore: Send + Sync {
+    async fn resolve_back_storage(&self, bucket_id: &str)
+        -> Result<Arc<BackStorage>, GatewayError>;
+}
+
 /// Resolves a bucket to its backend.
 #[async_trait]
 pub trait BackendResolver: Send + Sync {
     async fn resolve_backend(&self, bucket: &Bucket) -> Result<ResolvedBackend, GatewayError>;
 }
 
-/// The stage-2 resolver: internal buckets only.
+/// The routing of ADR-001 §3: internal buckets to the built-in engine, external ones to
+/// the back storage their workspace registered.
 ///
-/// External modes route to a workspace-registered back storage whose credentials are
-/// held encrypted by the control plane; that is stage 3 (SUP-120/SUP-121). Until then
-/// they are refused explicitly rather than falling through to the internal engine, which
-/// would silently write one tenant's external bucket into shared internal storage.
-#[derive(Debug, Clone)]
-pub struct InternalBackendResolver {
+/// `external_encrypted` is refused here rather than falling through to either — serving
+/// it through the plain re-sign path would write a tenant's bytes to their backend in the
+/// clear, which is the one thing that mode exists to prevent.
+pub struct ControlPlaneBackendResolver {
     engine: InternalEngine,
+    storages: Arc<dyn BackStorageStore>,
 }
 
-impl InternalBackendResolver {
-    pub fn new(engine: InternalEngine) -> Self {
-        Self { engine }
+impl std::fmt::Debug for ControlPlaneBackendResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlPlaneBackendResolver")
+            .field("engine", &self.engine)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ControlPlaneBackendResolver {
+    pub fn new(engine: InternalEngine, storages: Arc<dyn BackStorageStore>) -> Self {
+        Self { engine, storages }
     }
 
     /// The backend a given internal bucket maps to.
-    pub fn backend_for(&self, bucket_id: &str) -> ResolvedBackend {
+    pub fn internal_backend_for(&self, bucket_id: &str) -> ResolvedBackend {
         ResolvedBackend {
             mode: BucketMode::Internal,
             endpoint: self.engine.endpoint.clone(),
@@ -107,20 +164,79 @@ impl InternalBackendResolver {
             access_key: self.engine.access_key.clone(),
             secret_key: self.engine.secret_key.clone(),
             region: self.engine.region.clone(),
+            force_path_style: true,
         }
+    }
+
+    async fn external_backend_for(&self, bucket: &Bucket) -> Result<ResolvedBackend, GatewayError> {
+        // The schema requires both for an external bucket; the gateway does not assume
+        // the constraint was applied, because serving the request without them would
+        // mean guessing which bucket on the backend the caller meant.
+        let backend_bucket = bucket.backend_bucket.as_deref().ok_or_else(|| {
+            GatewayError::Backend(format!(
+                "bucket '{}' is external but names no bucket on its backend",
+                bucket.id
+            ))
+        })?;
+
+        let storage = self.storages.resolve_back_storage(&bucket.id).await?;
+
+        Ok(ResolvedBackend {
+            mode: bucket.mode,
+            endpoint: storage.endpoint.clone(),
+            bucket: backend_bucket.to_string(),
+            access_key: storage.access_key_id.clone(),
+            secret_key: storage.secret_access_key.clone(),
+            region: storage.region.clone(),
+            force_path_style: storage.force_path_style,
+        })
     }
 }
 
 #[async_trait]
-impl BackendResolver for InternalBackendResolver {
+impl BackendResolver for ControlPlaneBackendResolver {
     async fn resolve_backend(&self, bucket: &Bucket) -> Result<ResolvedBackend, GatewayError> {
         match bucket.mode {
-            BucketMode::Internal => Ok(self.backend_for(&bucket.id)),
-            mode => Err(GatewayError::NotImplemented(format!(
-                "bucket mode '{}' is not served yet",
-                mode
-            ))),
+            BucketMode::Internal => Ok(self.internal_backend_for(&bucket.id)),
+            BucketMode::External => self.external_backend_for(bucket).await,
+            BucketMode::ExternalEncrypted => Err(GatewayError::NotImplemented(
+                "external-encrypted buckets are not served yet".into(),
+            )),
         }
+    }
+}
+
+/// A back-storage store held in memory, for tests and for a gateway configured with no
+/// control-plane connection.
+#[derive(Debug, Default)]
+pub struct InMemoryBackStorages {
+    by_bucket: std::collections::HashMap<String, Arc<BackStorage>>,
+}
+
+impl InMemoryBackStorages {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_bucket(mut self, bucket_id: &str, storage: BackStorage) -> Self {
+        self.by_bucket
+            .insert(bucket_id.to_string(), Arc::new(storage));
+        self
+    }
+}
+
+#[async_trait]
+impl BackStorageStore for InMemoryBackStorages {
+    async fn resolve_back_storage(
+        &self,
+        bucket_id: &str,
+    ) -> Result<Arc<BackStorage>, GatewayError> {
+        self.by_bucket.get(bucket_id).cloned().ok_or_else(|| {
+            GatewayError::Backend(format!(
+                "bucket '{}' has no registered back storage",
+                bucket_id
+            ))
+        })
     }
 }
 
@@ -137,44 +253,108 @@ mod tests {
         }
     }
 
+    fn storage() -> BackStorage {
+        BackStorage {
+            endpoint: "https://s3.eu-central-1.amazonaws.com".into(),
+            region: "eu-central-1".into(),
+            force_path_style: false,
+            access_key_id: "AKIAEXAMPLE".into(),
+            secret_access_key: "backend-secret".into(),
+        }
+    }
+
     fn bucket(mode: BucketMode) -> Bucket {
         Bucket {
             id: "bkt-1".into(),
             name: "photos".into(),
             workspace_id: "ws-1".into(),
             mode,
-            back_storage_id: None,
-            backend_bucket: None,
+            back_storage_id: match mode {
+                BucketMode::Internal => None,
+                _ => Some("bs-1".into()),
+            },
+            backend_bucket: match mode {
+                BucketMode::Internal => None,
+                _ => Some("their-bucket".into()),
+            },
             created_at: "2026-09-11T12:00:00.000Z".into(),
         }
     }
 
+    fn resolver() -> ControlPlaneBackendResolver {
+        ControlPlaneBackendResolver::new(
+            engine(),
+            Arc::new(InMemoryBackStorages::new().with_bucket("bkt-1", storage())),
+        )
+    }
+
     #[tokio::test]
     async fn an_internal_bucket_is_addressed_by_its_id_in_the_engine() {
-        let resolver = InternalBackendResolver::new(engine());
-        let backend = resolver
+        let backend = resolver()
             .resolve_backend(&bucket(BucketMode::Internal))
             .await
             .unwrap();
         // Not "photos": another workspace may have a bucket of the same name.
         assert_eq!(backend.bucket, "bkt-1");
         assert_eq!(backend.endpoint, "http://garage:3900");
+        assert_eq!(backend.access_key, "GK0000");
+        assert!(backend.force_path_style);
         assert!(backend.is_resignable());
     }
 
     #[tokio::test]
-    async fn external_modes_are_refused_rather_than_served_from_internal_storage() {
-        let resolver = InternalBackendResolver::new(engine());
-        for mode in [BucketMode::External, BucketMode::ExternalEncrypted] {
-            let err = resolver.resolve_backend(&bucket(mode)).await.unwrap_err();
-            assert!(matches!(err, GatewayError::NotImplemented(_)), "{err:?}");
-        }
+    async fn an_external_bucket_is_addressed_by_its_name_on_the_registered_backend() {
+        let backend = resolver()
+            .resolve_backend(&bucket(BucketMode::External))
+            .await
+            .unwrap();
+
+        // The backend's own name for it, not the gateway's id and not the client's name:
+        // external mode exists to serve a bucket that already has content in it.
+        assert_eq!(backend.bucket, "their-bucket");
+        assert_eq!(backend.endpoint, "https://s3.eu-central-1.amazonaws.com");
+        assert_eq!(backend.region, "eu-central-1");
+        assert_eq!(backend.access_key, "AKIAEXAMPLE");
+        assert_eq!(backend.secret_key, "backend-secret");
+        assert!(!backend.force_path_style);
+        assert!(backend.is_resignable());
+    }
+
+    #[tokio::test]
+    async fn an_external_bucket_never_falls_back_to_the_internal_engine() {
+        // No registered storage for this bucket. Answering from the engine instead would
+        // silently write one tenant's external bucket into shared internal storage.
+        let resolver =
+            ControlPlaneBackendResolver::new(engine(), Arc::new(InMemoryBackStorages::new()));
+        let err = resolver
+            .resolve_backend(&bucket(BucketMode::External))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, GatewayError::Backend(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_external_bucket_with_no_backend_bucket_is_refused_rather_than_guessed() {
+        let mut external = bucket(BucketMode::External);
+        external.backend_bucket = None;
+
+        let err = resolver().resolve_backend(&external).await.unwrap_err();
+        assert!(matches!(err, GatewayError::Backend(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_bucket_is_refused_rather_than_served_as_plaintext() {
+        let err = resolver()
+            .resolve_backend(&bucket(BucketMode::ExternalEncrypted))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GatewayError::NotImplemented(_)), "{err:?}");
     }
 
     #[test]
     fn only_the_unencrypted_modes_are_resignable() {
-        let resolver = InternalBackendResolver::new(engine());
-        let mut backend = resolver.backend_for("bkt-1");
+        let mut backend = resolver().internal_backend_for("bkt-1");
         assert!(backend.is_resignable());
         backend.mode = BucketMode::External;
         assert!(backend.is_resignable());
@@ -182,15 +362,29 @@ mod tests {
         assert!(!backend.is_resignable());
     }
 
-    #[test]
-    fn backend_credentials_never_reach_a_debug_log() {
-        let rendered = format!(
+    #[tokio::test]
+    async fn no_backend_credential_ever_reaches_a_debug_log() {
+        let resolver = resolver();
+
+        let internal = format!("{:?}", resolver.internal_backend_for("b"));
+        assert!(!internal.contains("super-secret"), "{internal}");
+        assert!(!internal.contains("GK0000"), "{internal}");
+        assert!(internal.contains("<redacted>"));
+
+        let external = format!(
             "{:?}",
-            InternalBackendResolver::new(engine()).backend_for("b")
+            resolver
+                .resolve_backend(&bucket(BucketMode::External))
+                .await
+                .unwrap()
         );
-        assert!(!rendered.contains("super-secret"), "{rendered}");
-        assert!(!rendered.contains("GK0000"), "{rendered}");
-        assert!(rendered.contains("<redacted>"));
+        assert!(!external.contains("backend-secret"), "{external}");
+        assert!(!external.contains("AKIAEXAMPLE"), "{external}");
+
         assert!(!format!("{:?}", engine()).contains("super-secret"));
+        assert!(!format!("{:?}", storage()).contains("backend-secret"));
+        // The resolver itself is logged at startup and holds both.
+        let rendered = format!("{:?}", resolver);
+        assert!(!rendered.contains("super-secret"), "{rendered}");
     }
 }
