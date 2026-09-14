@@ -75,10 +75,38 @@ match_evidence_fields(conditions, evidence) {
 	}
 }
 
+# The values a condition on `field` is checked against — usually the one the document
+# carries at its top level, and for `evidenceDigest` also the one a Swarm cloud nests.
+#
+# A Super Protocol cloud's evidence service answers
+# `{ "namespace": {…}, "clusterSpace": { "evidenceDigest": … } }`, while the shape
+# docs/contracts/policy-input.md describes — and the one simple mode was written against
+# — carries `evidenceDigest` at the top level. Both are real documents from real
+# deployments, so a simple-mode policy naming a digest matches either.
+#
+# Deliberately this one field and these two locations rather than a general
+# path-addressed condition: `conditions` is public schema surface we would then support
+# forever, and two known shapes do not pay for it. A third real shape is the trigger to
+# revisit — docs/contracts/policy-input.md says so where a policy author will read it.
+field_values(field, evidence) = values {
+	direct := {value | value := evidence[field]}
+
+	# `clusterSpace.evidenceDigest` is nullable: a cluster space with no digest yet
+	# answers `null`, which is the document saying it carries no digest rather than a
+	# value to match against.
+	nested := {value |
+		field == "evidenceDigest"
+		value := evidence.clusterSpace.evidenceDigest
+		value != null
+	}
+
+	values := direct | nested
+}
+
 # Scalar: exact match.
 check_field(field, expected, evidence) {
 	not is_object(expected)
-	evidence[field] == expected
+	expected in field_values(field, evidence)
 }
 
 # Operators. Each is one clause, so an unknown operator matches nothing and the
@@ -87,46 +115,60 @@ check_field(field, expected, evidence) {
 	is_object(expected)
 	expected.gte
 	expected.lte
-	evidence[field] >= expected.gte
-	evidence[field] <= expected.lte
+	some value in field_values(field, evidence)
+	value >= expected.gte
+	value <= expected.lte
 }
 
 check_field(field, expected, evidence) {
 	is_object(expected)
 	expected.gte
 	not expected.lte
-	evidence[field] >= expected.gte
+	some value in field_values(field, evidence)
+	value >= expected.gte
 }
 
 check_field(field, expected, evidence) {
 	is_object(expected)
 	expected.lte
 	not expected.gte
-	evidence[field] <= expected.lte
+	some value in field_values(field, evidence)
+	value <= expected.lte
 }
 
 check_field(field, expected, evidence) {
 	is_object(expected)
 	expected.one_of
-	evidence[field] == expected.one_of[_]
+	some value in field_values(field, evidence)
+	value == expected.one_of[_]
 }
 
+# The one negative operator, so the only one that reads every value rather than
+# looking for a satisfying one: a document must not carry the excluded value in *any*
+# of the locations the field is read from. `count` keeps a field the document does not
+# carry at all a denial, as it was before there was more than one place to look.
 check_field(field, expected, evidence) {
 	is_object(expected)
 	expected.not_eq
-	evidence[field] != expected.not_eq
+	values := field_values(field, evidence)
+	count(values) > 0
+	every value in values {
+		value != expected.not_eq
+	}
 }
 
 check_field(field, expected, evidence) {
 	is_object(expected)
 	expected.prefix
-	startswith(evidence[field], expected.prefix)
+	some value in field_values(field, evidence)
+	startswith(value, expected.prefix)
 }
 
 check_field(field, expected, evidence) {
 	is_object(expected)
 	expected.glob
-	glob.match(expected.glob, [], evidence[field])
+	some value in field_values(field, evidence)
+	glob.match(expected.glob, [], value)
 }
 
 # Recursive subset match over a nested object — registered by the gateway as a
@@ -134,6 +176,7 @@ check_field(field, expected, evidence) {
 check_field(field, expected, evidence) {
 	is_object(expected)
 	expected.tree_match
-	is_object(evidence[field])
-	custom.tree_match(expected.tree_match, evidence[field])
+	some value in field_values(field, evidence)
+	is_object(value)
+	custom.tree_match(expected.tree_match, value)
 }

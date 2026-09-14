@@ -59,9 +59,9 @@ Two consequences worth writing policy around:
 
 Whatever the evidence service answered with, unchanged. The gateway dereferences the
 `evidence_token` from the access-key envelope against the credential's `evidence_source`
-URL (ADR-001 §2) and passes the JSON through. A Super Protocol marketplace deployment's
-document carries `evidenceDigest` — the value the console's simple mode matches — but no
-field is guaranteed: callers need not come from the marketplace.
+URL (ADR-001 §2) and passes the JSON through — it does not reshape, normalize or
+validate it. No field is guaranteed: callers need not come from the marketplace, so an
+advanced-mode module should test for what it needs rather than assert a shape.
 
 `evidence` is `null` in two different situations that a policy cannot tell apart, on
 purpose:
@@ -78,6 +78,37 @@ fetch failure whenever a confinement policy is set*. An **unconfined** account i
 unaffected by an evidence service it never consults, so its callers keep working through
 an outage of one.
 
+### Where the digest lives: the two shapes simple mode knows
+
+Simple mode is a list of expected evidence digests, and the evidence services a real
+deployment meets do not agree on where the digest goes:
+
+| Served by | Shape | The digest |
+| --- | --- | --- |
+| A Super Protocol cloud — `swarm-cloud-api`'s `/v1/evidence/{token}`, which swarm-gatekeeper also defaults to | `{ "namespace": { "name": …, "containerImages": […] }, "clusterSpace": { "id": …, "evidenceDigest": …, "evidenceJws": … } }` | `clusterSpace.evidenceDigest` |
+| Anything flatter — the mock and e2e services, and whatever an application chooses to serve | `{ "evidenceDigest": …, "tcbStatus": … }` | `evidenceDigest` |
+
+The built-in model reads **both** for the `evidenceDigest` field: a document naming an
+expected digest in either location satisfies a simple-mode condition on it
+(`field_values` in [`contracts/policy/s3.rego`](../../contracts/policy/s3.rego)). Three
+things that special case is not:
+
+- it is not a general fallback — every other field is read at the top level only, so a
+  condition on `namespace` does not quietly start matching `clusterSpace.namespace`;
+- it does not widen which digests are accepted. `not_eq` excludes a digest wherever the
+  document carries it, rather than being satisfied by the location that happens not to;
+- an `evidenceDigest` of `null` — a cluster space the cloud has not attested yet — is the
+  document saying it carries no digest, so a condition on the field denies.
+
+This page used to say the opposite, and the model used to match it: simple mode read the
+top level only, so a policy the console generated denied every caller from a real Swarm
+cloud and only hand-written Rego could admit one (SUP-133).
+
+**If a third shape turns up**, that is the point to stop teaching the model locations and
+give `conditions` a path-addressed form instead. Two known locations are cheap to
+special-case and add nothing to the public schema; three are a shape the schema should be
+able to express.
+
 ## Writing an advanced-mode module
 
 ```rego
@@ -87,11 +118,24 @@ import future.keywords
 
 default allow = false
 
+expected_digests := ["sha256:9f2c4e1a…"]
+
 allow {
-	input.evidence.evidenceDigest == "sha256:9f2c4e1a…"
+	input.evidence.evidenceDigest in expected_digests
+	input.action != "delete"
+}
+
+allow {
+	input.evidence.clusterSpace.evidenceDigest in expected_digests
 	input.action != "delete"
 }
 ```
+
+One `allow` body per digest location, because advanced mode gets no help from the
+built-in model here — it is your module reading the document, and a single body against
+`input.evidence.evidenceDigest` admits nobody from a Swarm cloud. The console's template
+is generated this way, so a policy that starts in simple mode and moves to advanced keeps
+admitting the same callers.
 
 Rules the gateway imposes:
 

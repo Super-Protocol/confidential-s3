@@ -104,6 +104,29 @@ describe('a confined account, simple mode', () => {
     expect(listed.Contents?.length).toBeGreaterThan(0);
   });
 
+  it('admits a caller whose evidence is shaped the way a real Swarm cloud shapes it', async () => {
+    // The defect SUP-126 surfaced: a Super Protocol cloud carries the digest at
+    // `clusterSpace.evidenceDigest`, not at the top level, so a policy written in the
+    // console's simple mode admitted nobody from a real deployment. Same policy, same
+    // digest, the other shape — and the same answer.
+    const client = clientFor(ACCOUNTS.confined, presenting(TOKENS.cloudMatching));
+
+    const got = await client.send(new GetObjectCommand({ Bucket: BUCKET, Key: 'confinement.txt' }));
+    expect((await body(got.Body)).toString()).toBe('attested');
+  });
+
+  it('refuses a cloud-shaped document naming a digest the policy does not', async () => {
+    // Reading a second location widens where the digest is looked for, never which
+    // digests are accepted.
+    const refused = await failure(
+      clientFor(ACCOUNTS.confined, presenting(TOKENS.cloudImpostor)).send(
+        new GetObjectCommand({ Bucket: BUCKET, Key: 'confinement.txt' }),
+      ),
+    );
+    expect(refused.status).toBe(403);
+    expect(refused.name).toBe('AccessDenied');
+  });
+
   it('refuses a caller whose evidence names a different digest', async () => {
     const refused = await failure(
       clientFor(ACCOUNTS.confined, presenting(TOKENS.impostor)).send(
