@@ -31,11 +31,24 @@ use reqwest::Url;
 
 use gateway_core::GatewayError;
 
+/// What an allowlist entry names.
+///
+/// An address is kept **parsed**, because one address has many spellings and the URL
+/// parser picks its own: `2606:4700:0:0:0:0:0:1111` in the config and `[2606:4700::1111]`
+/// in a credential are one destination, and comparing the two as text says otherwise.
+/// That failure is closed rather than open — the entry simply never matches — so it is a
+/// config footgun rather than a hole, which is exactly why it is worth removing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NamedHost {
+    Address(IpAddr),
+    /// Lowercased, and compared case-insensitively: DNS names are not case-sensitive.
+    Domain(String),
+}
+
 /// A host an operator has named, optionally pinned to one port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AllowedHost {
-    /// Lowercased domain, or an IP literal without brackets.
-    host: String,
+    host: NamedHost,
     /// `None` matches any port.
     port: Option<u16>,
 }
@@ -58,16 +71,26 @@ impl AllowedHost {
         if host.is_empty() {
             return Err(bad_config(format!("{entry:?} names no host")));
         }
-        Ok(Self {
-            host: host.to_ascii_lowercase(),
-            port,
-        })
+        let host = match host.parse::<IpAddr>() {
+            Ok(address) => NamedHost::Address(address),
+            Err(_) => NamedHost::Domain(host.to_ascii_lowercase()),
+        };
+        Ok(Self { host, port })
     }
 
-    /// Does this entry admit `host` on `port`? `host` is already lowercased and
-    /// unbracketed, as [`SourceGuard::check`] hands it over.
+    /// Does this entry admit `host` on `port`? `host` is unbracketed, as
+    /// [`SourceGuard::check`] hands it over.
     fn admits(&self, host: &str, port: Option<u16>) -> bool {
-        self.host == host && (self.port.is_none() || self.port == port)
+        self.matches_host(host) && (self.port.is_none() || self.port == port)
+    }
+
+    /// The host half of [`Self::admits`], also used to decide whether the operator named
+    /// a host that a resolver's answer should not be second-guessed for.
+    fn matches_host(&self, host: &str) -> bool {
+        match &self.host {
+            NamedHost::Address(address) => host.parse::<IpAddr>().is_ok_and(|h| h == *address),
+            NamedHost::Domain(domain) => domain.eq_ignore_ascii_case(host),
+        }
     }
 }
 
@@ -90,8 +113,17 @@ fn split_host_port(entry: &str) -> Result<(&str, Option<u16>), GatewayError> {
 
     match entry.rsplit_once(':') {
         // A bare IPv6 address is full of colons, and its last group looks like a port.
-        // Brackets are how a port is expressed; without them the whole thing is the host.
-        Some((host, _)) if host.contains(':') => Ok((entry, None)),
+        // Brackets are how a port is expressed; without them the whole thing is the host
+        // — and it has to be a real address, or it would fall through to being read as a
+        // domain name that nothing ever matches.
+        Some((host, _)) if host.contains(':') => {
+            entry.parse::<Ipv6Addr>().map_err(|_| {
+                bad_config(format!(
+                    "{entry:?} is not an IPv6 address; bracket it as `[addr]:port` to pin a port"
+                ))
+            })?;
+            Ok((entry, None))
+        }
         Some((host, port)) => Ok((host, Some(parse_port(port)?))),
         None => Ok((entry, None)),
     }
@@ -231,10 +263,9 @@ impl SourceGuard {
     /// Was this host named by the operator? Such a host skips the address check, in
     /// [`Self::check`] and here alike.
     fn is_named(&self, host: &str) -> bool {
-        let host = host.to_ascii_lowercase();
         self.allowed_hosts
             .iter()
-            .any(|allowed| allowed.host == host)
+            .any(|allowed| allowed.matches_host(host))
     }
 
     fn admit_address(&self, host: &str, ip: IpAddr) -> Result<(), GatewayError> {
@@ -598,6 +629,43 @@ mod tests {
         assert!(guard.check("https://[2606:4700::1111]:8443/e").is_ok());
         assert!(guard.check("https://[2606:4700::1111]/e").is_err());
         assert!(guard.check("https://[2606:4700::2222]:9999/e").is_ok());
+    }
+
+    #[test]
+    fn an_allowlisted_address_matches_however_either_side_spells_it() {
+        // An entry is compared as an address, not as text. The URL parser canonicalizes
+        // the host it produces, so a config written the long way round would otherwise
+        // match nothing at all — fail-closed, but a config footgun.
+        let guard = SourceGuard::strict()
+            .with_allowed_hosts(&[
+                "2606:4700:0:0:0:0:0:1111",
+                "[2606:4700:0:0:0:0:0:2222]:8443",
+                "evidence.internal",
+            ])
+            .expect("valid entries, written uncompressed");
+
+        assert!(guard.check("https://[2606:4700::1111]/e").is_ok());
+        assert!(guard.check("https://[2606:4700::2222]:8443/e").is_ok());
+        // And the other direction, since the parser is what settles the URL's spelling.
+        assert!(guard.check("https://[2606:4700:0:0:0:0:0:1111]/e").is_ok());
+        assert!(guard.check("https://[2606:4700::3333]/e").is_err());
+
+        // The resolver side reads the same entries.
+        assert!(guard.is_named("2606:4700::1111"));
+        assert!(guard.is_named("EVIDENCE.INTERNAL"));
+        assert!(!guard.is_named("2606:4700::3333"));
+    }
+
+    #[test]
+    fn a_colon_shaped_entry_that_is_not_an_address_is_a_config_error() {
+        // Otherwise it becomes a domain name with colons in it, which no host ever
+        // matches: an allowlist that refuses every caller and looks fine in the file.
+        for entry in ["fe80::zz", "not:an:address", "2606:4700::gggg"] {
+            let rejected = SourceGuard::strict()
+                .with_allowed_hosts(&[entry])
+                .expect_err(entry);
+            assert!(matches!(rejected, GatewayError::Config(_)), "{rejected:?}");
+        }
     }
 
     #[test]

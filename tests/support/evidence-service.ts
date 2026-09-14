@@ -12,7 +12,10 @@
  * travels inside the credential rather than through any configuration — so neither suite
  * needs a service started for it by its `run.sh`. The port is fixed rather than ephemeral
  * because the gateway's SSRF guard (SUP-127) refuses a loopback evidence source unless the
- * deployment names it, and a config file cannot name a port chosen at runtime.
+ * deployment names it, and a config file cannot name a port chosen at runtime. The cost is
+ * one stand-in per host — two suites cannot run theirs at once, and the `listen` below
+ * fails loudly rather than quietly reusing someone else's. Pass an explicit port if a
+ * suite ever needs its own.
  */
 
 import { createServer } from 'node:http';
