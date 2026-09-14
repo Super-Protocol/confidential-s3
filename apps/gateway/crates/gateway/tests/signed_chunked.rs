@@ -201,20 +201,29 @@ async fn an_empty_object_uploads_as_a_single_final_chunk() {
 }
 
 #[tokio::test]
-async fn an_empty_upload_whose_one_chunk_does_not_verify_stores_nothing_either() {
+async fn an_empty_upload_whose_one_chunk_does_not_verify_leaves_the_object_alone() {
     // Zero length is the one shape the held-back byte cannot cover: there is no payload
     // byte to withhold, and the outbound `Content-Length` is zero, so the backend's
     // write is satisfied by a body it never polls — and the chain would never run at
-    // all. On this path that would overwrite the caller's own key with an empty object.
+    // all. On this path the write lands on the caller's own key, so what that costs is
+    // not a stray object but the one already there. And because the chain never ran,
+    // nothing is recorded for the post-response check to report: it is a silent 200, not
+    // a 403 after the damage. Hence the check before the request is forwarded.
     let backend = fake_object_store().await;
+    let existing: Vec<u8> = (0..128u32).map(|i| (i % 251) as u8).collect();
+    assert_eq!(
+        send(&backend, upload(&existing, 64).request()).await.0,
+        StatusCode::OK
+    );
 
     let (status, body) = send(&backend, upload(b"", 64).corrupt_last_signature().request()).await;
 
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(error_code(&body), "SignatureDoesNotMatch");
-    assert!(
-        backend.object("a.jpg").is_none(),
-        "an empty body whose chain never verified must not replace the object"
+    assert_eq!(
+        backend.object("a.jpg").as_deref(),
+        Some(existing.as_slice()),
+        "an empty body whose chain never verified must not truncate the caller's object"
     );
 }
 

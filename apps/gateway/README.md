@@ -229,9 +229,16 @@ One payload has no byte to withhold: an **empty** one. It promises nothing, so t
 nothing to be short of — the outbound body is empty, storage's write is satisfied without
 it ever being polled, and a chunk chain that fails would never be run at all. That one is
 checked up front instead, before anything is written, which costs one chunk header's worth
-of parsing. Checking first rather than writing and reporting afterwards is the point: on
-the re-sign path the write lands on the caller's own key, so letting it through would
-replace their object with an empty one and *then* return 403.
+of parsing.
+
+Checking first rather than writing and reporting afterwards is the point, and on the
+re-sign path it is the difference between a wart and data loss. That write lands on the
+caller's *own* key, so what an unverified empty body costs is not a stray object but the
+one already there — and because the chain never ran there is no recorded failure for the
+check after the write to find, so the caller is told it succeeded. Measured against the
+code with the check removed: 128 bytes at the key, an empty body with a broken
+final-chunk signature, `200 OK`, nothing left. `crates/gateway/tests/signed_chunked.rs`
+puts those bytes there and asserts they survive.
 
 Without the held-back byte the invariant has an end-of-stream hole, and the peer picks
 where it opens: flush the last payload byte without the CRLF that closes its chunk, and

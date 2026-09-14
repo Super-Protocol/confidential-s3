@@ -33,10 +33,20 @@
 //! [`verified_empty_body`] and [`verified_empty_stream`] run the chain to its end before
 //! anything is written, which costs one chunk header's worth of parsing.
 //!
-//! Checking *first*, rather than writing and reporting afterwards, is the point. On the
-//! re-sign path the write lands on the caller's own key, so letting it through would
-//! replace their object with an empty one and then return 403. On the encrypted path it
-//! would leave one orphan per attempt.
+//! Checking *first*, rather than writing and reporting afterwards, is the point, and on
+//! the re-sign path it is the difference between a wart and data loss. That write lands
+//! on the caller's *own* key, so what an unverified empty body costs is not a stray
+//! object but the one already there — and because the chain never ran there is no
+//! recorded failure for the guard after the write to find, so the caller is told it
+//! succeeded. Measured against the code with the check removed: 128 bytes at the key, an
+//! empty body with a broken final-chunk signature, `200 OK`, nothing left. On the
+//! encrypted path the write goes to an opaque key nothing points at, so the same mistake
+//! costs one orphan per attempt instead.
+//!
+//! The draining is bounded in memory but not in time: the decoder clears its buffer on
+//! every call, so nothing accumulates, but unsigned framing that declares zero tolerates
+//! whatever follows its final frame — an authenticated caller can make the gateway read
+//! and discard a long body. Read cost, not a leak.
 //!
 //! ## Two shapes, one invariant
 //!
