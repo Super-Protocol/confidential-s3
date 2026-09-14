@@ -8,13 +8,22 @@
  * the caller's evidence (ADR-001 §2). Nothing about the document's shape is the
  * gateway's business, so a handful of canned tokens is a faithful stand-in.
  *
- * Bound to 127.0.0.1 on an ephemeral port: the gateway under test runs on the host, and
- * the URL travels inside the credential rather than through any configuration — so
- * neither suite needs a service started for it by its `run.sh`.
+ * Bound to 127.0.0.1 on a fixed port: the gateway under test runs on the host, and the URL
+ * travels inside the credential rather than through any configuration — so neither suite
+ * needs a service started for it by its `run.sh`. The port is fixed rather than ephemeral
+ * because the gateway's SSRF guard (SUP-127) refuses a loopback evidence source unless the
+ * deployment names it, and a config file cannot name a port chosen at runtime.
  */
 
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+
+/**
+ * The port this service listens on. Fixed, because `tests/e2e/gateway.e2e.yaml` names it
+ * in `evidence.allowed_hosts` — the guard admits `127.0.0.1` on this port and no other,
+ * which is what makes `a source pointing elsewhere on loopback` a testable refusal.
+ */
+export const EVIDENCE_PORT = 59120;
 
 /** Tokens this service knows, and the document each dereferences to. */
 export const TOKENS = {
@@ -43,7 +52,7 @@ export type EvidenceService = {
   close: () => Promise<void>;
 };
 
-export async function startEvidenceService(): Promise<EvidenceService> {
+export async function startEvidenceService(port: number = EVIDENCE_PORT): Promise<EvidenceService> {
   let served = 0;
 
   const server = createServer((request, response) => {
@@ -61,13 +70,14 @@ export async function startEvidenceService(): Promise<EvidenceService> {
     response.end(JSON.stringify(document));
   });
 
-  await new Promise<void>((resolve) => {
-    server.listen(0, '127.0.0.1', resolve);
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', resolve);
   });
-  const { port } = server.address() as AddressInfo;
+  const { port: bound } = server.address() as AddressInfo;
 
   return {
-    source: `http://127.0.0.1:${port}/evidence/{token}`,
+    source: `http://127.0.0.1:${bound}/evidence/{token}`,
     servedCount: () => served,
     close: () =>
       new Promise<void>((resolve) => {

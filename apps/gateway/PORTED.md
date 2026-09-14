@@ -32,7 +32,7 @@ so a file read on its own still says where it came from.
 | `crates/gateway-auth/src/sigv4/parser.rs` | `src/auth/aws_sigv4/parser.rs` | percent-decoding fixed (see below); bucket/key extraction moved to `gateway-core::s3`, which also understands virtual-host addressing |
 | `crates/gateway-auth/src/sigv4/signature.rs` | `src/auth/aws_sigv4/signature.rs` | constant-time signature comparison; clock-skew and presigned-expiry checks added (see below); extra headers keyed by their lowercased name; nine positional arguments grouped into `SigningParams` |
 | `crates/gateway-auth/src/sigv4/mod.rs` | `src/auth/aws_sigv4/mod.rs` | Redis `IamResolver` → `ServiceAccountStore`; `AuthModule` trait dropped; stops at the identity rather than producing a normalized request |
-| `crates/gateway-auth/src/evidence/client.rs` | `src/auth/evidence/client.rs` | `default_url` is optional |
+| `crates/gateway-auth/src/evidence/client.rs` | `src/auth/evidence/client.rs` | `default_url` is optional; every URL vetted by a `SourceGuard` before it is dialled (see below) |
 | `crates/gateway-auth/src/evidence/cache.rs` | `src/auth/evidence/cache.rs` | Redis L2 tier removed |
 | `crates/gateway-auth/src/iam.rs` | `src/iam/` | reduced to two traits plus an in-memory implementation |
 | `crates/gateway-store/` | `src/store/` (Redis) | rewritten against PostgreSQL: the same job, none of the same code |
@@ -109,6 +109,20 @@ upstream:
   down unconfined accounts that carry a token but ask nothing of it. Resolution failure
   is now reported alongside the identity and refused only where ADR-001 §8 calls for it:
   when the account is confined.
+- **A guard on what the evidence source may be** (`auth/evidence/guard.rs`, SUP-127).
+  `evidence_source` is caller-supplied — that is ADR-001 §2's design and what lets an
+  unmodified SDK carry attestation — so without a guard the client is a server-side
+  request forgery primitive holding a confidential deployment's network position: cloud
+  metadata at `169.254.169.254`, services on the pod's loopback, the RFC-1918 network
+  around it. `SourceGuard` vets the built URL (scheme, no embedded credentials, the
+  address class of a literal host) and owns the HTTP client's DNS resolver, so a *name*
+  is judged on what it answers with rather than on how it reads; redirects are not
+  followed, because a `Location` naming an IP literal is dialled without a resolver being
+  consulted at all. A refusal travels the fetch-failure channel above, so the fail-closed
+  contract is unchanged. Relaxations (`evidence.allow_http`,
+  `evidence.allow_private_addresses`, `evidence.allowed_hosts`) are off by default and
+  validated at startup. **The same hazard is still in the source**, which dereferences
+  the caller's URL unconditionally.
 
 ## Not a port: stage 3's own additions
 

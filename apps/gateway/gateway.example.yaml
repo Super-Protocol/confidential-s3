@@ -50,6 +50,30 @@ evidence:
   max_entries: 10000
   timeout_seconds: 5
 
+  # ── What the gateway is willing to dial (SUP-127) ──────────────────────────────
+  #
+  # The evidence source rides inside the caller's own access key, so an authenticated
+  # caller chooses the URL this gateway's HTTP client fetches. Both settings below are the
+  # guard on that: leave them off and a source is refused unless it is ordinary public
+  # HTTPS. A refused source is an evidence-fetch failure — denied for a confined service
+  # account, ignored for an unconfined one, never a 500.
+
+  # Accept `http://` sources too. Off in a deployment: the document decides who is
+  # admitted, and over plain HTTP anyone on the path writes it. On only for local runs
+  # and the end-to-end suites, whose stand-in evidence service has no certificate.
+  allow_http: false
+  # Accept a source that resolves to a loopback, link-local (169.254.169.254 — the cloud
+  # metadata service), private, CGNAT or otherwise non-public address. Off in a
+  # deployment. If your evidence service really is on an internal address, name it in
+  # `allowed_hosts` below instead: that opens the one endpoint rather than the whole
+  # network the confidential environment sits in.
+  allow_private_addresses: false
+  # The only sources this deployment will dereference, as `host` or `host:port`. Empty
+  # means any public host, which is the ADR-001 §2 default — where evidence comes from is
+  # the caller's problem. Set it to bound that: a caller then cannot name an endpoint you
+  # did not, and an entry here also overrides the address check above.
+  allowed_hosts: []
+
 encryption:
   # Plaintext bytes per AES-256-GCM chunk, for external-encrypted buckets (ADR-001 §5).
   #

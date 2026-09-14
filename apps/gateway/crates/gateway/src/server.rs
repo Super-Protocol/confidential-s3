@@ -133,7 +133,8 @@ pub async fn build_resolved(config: &ResolvedConfig) -> Result<Router, GatewayEr
     let evidence_client = Arc::new(HttpEvidenceClient::new(
         config.evidence.default_url.clone(),
         config.evidence.timeout_seconds,
-    ));
+        config.evidence.guard()?,
+    )?);
     let evidence_cache = Arc::new(EvidenceCache::new(
         evidence_client,
         config.evidence.ttl(),
@@ -1087,7 +1088,7 @@ mod tests {
         engine: &FakeEngine,
         rules: Vec<PolicyRule>,
         tenant_rego: Option<&str>,
-        evidence: Arc<FakeEvidenceService>,
+        evidence: Arc<dyn gateway_auth::evidence::EvidenceClient>,
     ) -> AppState {
         let iam = Arc::new(iam());
         let cache = Arc::new(EvidenceCache::new(evidence, Duration::from_secs(60), 100));
@@ -1134,10 +1135,16 @@ mod tests {
     /// A request signed with a credential whose access key carries an evidence token —
     /// the access-key envelope of ADR-001 §2, which is how an unmodified SDK attests.
     fn signed_attested(path: &str, sa_id: &str) -> Request {
+        signed_attested_from(path, sa_id, "https://evidence.example/v1/{token}")
+    }
+
+    /// The same, with the caller choosing the evidence service — which is what an
+    /// access-key envelope lets them do, and what SUP-127's guard exists to bound.
+    fn signed_attested_from(path: &str, sa_id: &str, source: &str) -> Request {
         let access_key = AccessKeyPayload {
             sa_id: sa_id.into(),
             evidence_token: Some("tok-abc".into()),
-            evidence_source: Some("https://evidence.example/v1/{token}".into()),
+            evidence_source: Some(source.into()),
         }
         .encode();
         let secret = derive_secret_key(&access_key, SALT);
@@ -1248,6 +1255,68 @@ mod tests {
         let state = confined_state(&engine, default_rules(), None, FakeEvidenceService::down());
 
         let (status, body) = send(state, signed_attested("/photos/a.jpg", "sa-1")).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "engine-ok");
+    }
+
+    /// The real evidence client, guarded as a deployment guards it (SUP-127).
+    ///
+    /// The other cases here stub the client out, which is right for testing what a
+    /// document does to a decision. These two are about the fetch the gateway refuses to
+    /// make, so the thing under test has to be the client that would have made it.
+    fn guarded_evidence_client() -> Arc<dyn gateway_auth::evidence::EvidenceClient> {
+        Arc::new(
+            gateway_auth::evidence::HttpEvidenceClient::new(
+                None,
+                5,
+                gateway_auth::evidence::SourceGuard::strict(),
+            )
+            .expect("a strictly guarded evidence client"),
+        )
+    }
+
+    /// An evidence source pointing back into the deployment: the SSRF attempt, and the
+    /// canonical target of one.
+    const INTERNAL_SOURCE: &str = "http://169.254.169.254/latest/meta-data/{token}";
+
+    #[tokio::test]
+    async fn a_confined_account_denies_a_caller_whose_evidence_source_is_refused() {
+        // Refusing to dereference is a fetch failure, so ADR-001 §8's rule decides it:
+        // the account is confined, therefore deny. What must not happen is a 500 — the
+        // caller controls this URL, so a fault here would be a caller-triggered fault.
+        let engine = fake_engine().await;
+        let state = confined_state(
+            &engine,
+            confined_with(serde_json::json!({ "evidenceDigest": EXPECTED_DIGEST })),
+            None,
+            guarded_evidence_client(),
+        );
+
+        let (status, body) = send(
+            state,
+            signed_attested_from("/photos/a.jpg", "sa-1", INTERNAL_SOURCE),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&body), "AccessDenied");
+        assert!(!body.contains("InternalError"), "{body}");
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unconfined_account_is_unaffected_by_a_refused_evidence_source() {
+        // The other half, as with an outage: an ordinary S3 credential asks nothing of
+        // its evidence, so a source the gateway declines to dial costs it nothing.
+        let engine = fake_engine().await;
+        let state = confined_state(&engine, default_rules(), None, guarded_evidence_client());
+
+        let (status, body) = send(
+            state,
+            signed_attested_from("/photos/a.jpg", "sa-1", INTERNAL_SOURCE),
+        )
+        .await;
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, "engine-ok");
