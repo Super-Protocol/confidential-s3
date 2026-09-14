@@ -134,6 +134,9 @@ describe('service accounts', () => {
 
       await mint(id, {}).expect(400);
       await mint(id, { evidenceToken: '' }).expect(400);
+      // Whitespace gets past `@IsNotEmpty` and would otherwise mint an envelope carrying
+      // an empty token — which the gateway reads as evidence, and can never resolve.
+      await mint(id, { evidenceToken: '   ' }).expect(400);
       // A typo cannot be corrected after the fact — the secret is derived from the
       // envelope — so it is worth refusing here rather than as a 403 from the data plane.
       await mint(id, { evidenceToken: 'tok-abc', evidenceSource: 'evidence.example/v1' }).expect(400);

@@ -1,6 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import { buildCredentials } from '@confidential-s3/contracts';
-import { ConflictException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  InternalServerErrorException,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { QueryFailedError, Repository } from 'typeorm';
 import type { Principal } from '../auth/principal';
@@ -103,6 +109,15 @@ export class ServiceAccountsService {
     const account = await this.require(principal, id);
 
     const evidenceToken = dto.evidenceToken.trim();
+    if (!evidenceToken) {
+      // `@IsNotEmpty` passes a token of only whitespace, which trims to `''` and mints an
+      // envelope the gateway reads as carrying a token — an empty one it can dereference
+      // against nothing. For a confined account that is a credential which can only ever
+      // fail closed, handed over as a success. Same rationale as `assertEvidenceSource`:
+      // the secret is derived from the envelope, so this cannot be corrected afterwards.
+      throw new BadRequestException('evidenceToken must not be blank');
+    }
+
     const evidenceSource = dto.evidenceSource?.trim() || undefined;
     if (evidenceSource) assertEvidenceSource(evidenceSource);
 
