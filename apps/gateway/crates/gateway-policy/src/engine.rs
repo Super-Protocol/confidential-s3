@@ -556,6 +556,186 @@ mod tests {
         );
     }
 
+    /// The document a Super Protocol cloud's evidence service actually answers with.
+    ///
+    /// `namespace` + `clusterSpace`, the digest nested one level down
+    /// (`swarm-cloud-api`'s `EvidenceResponse`). Trimmed to the fields a policy could
+    /// look at; the gateway passes whatever it fetched through verbatim.
+    fn cloud_evidence(digest: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "namespace": { "name": "cs-9f2c", "containerImages": ["ghcr.io/acme/app@sha256:aa"] },
+            "clusterSpace": {
+                "id": "cs-9f2c",
+                "namespace": "cs-9f2c",
+                "evidenceReportJson": null,
+                "evidenceDigest": digest,
+                "evidenceJws": "eyJhbGciOi…",
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn simple_mode_matches_a_digest_a_swarm_cloud_nests_under_cluster_space() {
+        // The defect found in SUP-126: a policy written in the console's simple mode
+        // could not admit a real confidential application, because the cloud carries the
+        // digest at `clusterSpace.evidenceDigest` and only the top level was read. Both
+        // locations are real documents from real deployments, so both are matched.
+        let rules = vec![PolicyRule::allow("sa-1", "/s3/bkt-1/*", "read")
+            .with_conditions(serde_json::json!({ "evidenceDigest": { "one_of": [DIGEST] } }))];
+
+        assert_eq!(
+            decide(
+                rules.clone(),
+                &request(
+                    PolicyAction::Read,
+                    "a.jpg",
+                    Some(cloud_evidence(serde_json::json!(DIGEST)))
+                )
+            )
+            .await,
+            Decision::Allow
+        );
+
+        assert_eq!(
+            decide(
+                rules.clone(),
+                &request(
+                    PolicyAction::Read,
+                    "a.jpg",
+                    Some(cloud_evidence(serde_json::json!("sha256:impostor")))
+                )
+            )
+            .await,
+            Decision::Deny,
+            "a nested digest the policy does not name is still a denial"
+        );
+
+        // A cluster space that has not been attested yet answers `evidenceDigest: null`.
+        // That is the document saying it carries no digest, not a value to match.
+        assert_eq!(
+            decide(
+                rules,
+                &request(
+                    PolicyAction::Read,
+                    "a.jpg",
+                    Some(cloud_evidence(serde_json::Value::Null))
+                )
+            )
+            .await,
+            Decision::Deny
+        );
+    }
+
+    #[tokio::test]
+    async fn the_scalar_and_prefix_forms_read_the_nested_digest_too() {
+        // Simple mode writes `one_of`, but the API accepts the bare scalar and `prefix`
+        // for the same field. A policy that names the digest by either must not depend
+        // on which of the two shapes the caller's evidence service serves.
+        let scalar = vec![PolicyRule::allow("sa-1", "/s3/bkt-1/*", "read")
+            .with_conditions(serde_json::json!({ "evidenceDigest": DIGEST }))];
+        assert_eq!(
+            decide(
+                scalar,
+                &request(
+                    PolicyAction::Read,
+                    "a.jpg",
+                    Some(cloud_evidence(serde_json::json!(DIGEST)))
+                )
+            )
+            .await,
+            Decision::Allow
+        );
+
+        let prefix = vec![PolicyRule::allow("sa-1", "/s3/bkt-1/*", "read")
+            .with_conditions(serde_json::json!({ "evidenceDigest": { "prefix": "sha256:9f2c" } }))];
+        assert_eq!(
+            decide(
+                prefix,
+                &request(
+                    PolicyAction::Read,
+                    "a.jpg",
+                    Some(cloud_evidence(serde_json::json!(DIGEST)))
+                )
+            )
+            .await,
+            Decision::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn a_digest_excluded_by_not_eq_is_excluded_in_both_locations() {
+        // The one negative operator. Reading a second location must never be a way for a
+        // document to satisfy a condition that says "not this" — whichever of the two
+        // places carries the excluded digest, the answer is the same.
+        let rules = vec![PolicyRule::allow("sa-1", "/s3/bkt-1/*", "read")
+            .with_conditions(serde_json::json!({ "evidenceDigest": { "not_eq": DIGEST } }))];
+
+        assert_eq!(
+            decide(
+                rules.clone(),
+                &request(
+                    PolicyAction::Read,
+                    "a.jpg",
+                    Some(cloud_evidence(serde_json::json!(DIGEST)))
+                )
+            )
+            .await,
+            Decision::Deny
+        );
+
+        assert_eq!(
+            decide(
+                rules.clone(),
+                &request(
+                    PolicyAction::Read,
+                    "a.jpg",
+                    Some(cloud_evidence(serde_json::json!("sha256:something-else")))
+                )
+            )
+            .await,
+            Decision::Allow
+        );
+
+        // Neither location carries the field: nothing to exclude is still a denial, as
+        // every condition on a field the document does not have is.
+        assert_eq!(
+            decide(
+                rules,
+                &request(
+                    PolicyAction::Read,
+                    "a.jpg",
+                    Some(serde_json::json!({ "somethingElse": 1 }))
+                )
+            )
+            .await,
+            Decision::Deny
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_digest_is_read_from_cluster_space() {
+        // The widening is one field and two known locations, not a general "look one
+        // level down" — that would quietly make every condition match more documents
+        // than its author read it as matching. `conditions` gains a path-addressed form
+        // if a third real shape turns up, not before.
+        let rules = vec![PolicyRule::allow("sa-1", "/s3/bkt-1/*", "read")
+            .with_conditions(serde_json::json!({ "namespace": "cs-9f2c" }))];
+
+        assert_eq!(
+            decide(
+                rules,
+                &request(
+                    PolicyAction::Read,
+                    "a.jpg",
+                    Some(cloud_evidence(serde_json::json!(DIGEST)))
+                )
+            )
+            .await,
+            Decision::Deny,
+            "`clusterSpace.namespace` is not what a condition on `namespace` asked about"
+        );
+    }
+
     #[tokio::test]
     async fn an_unattested_caller_cannot_be_admitted_by_an_unconfined_sibling_rule() {
         // A confined rule and an unconfined one for different actions must not blur:
@@ -996,10 +1176,28 @@ allow {
             "the generated module must admit the digest it was generated from"
         );
 
+        // Generated from a simple policy, so it has to admit what that policy admits —
+        // including a Swarm cloud's nested digest. Switching modes in the console is a
+        // step forward, not a change of who gets in.
+        assert_eq!(
+            decide_advanced(
+                rules.clone(),
+                CONSOLE_TEMPLATE,
+                &request(
+                    PolicyAction::Read,
+                    "a.jpg",
+                    Some(cloud_evidence(serde_json::json!(DIGEST)))
+                )
+            )
+            .await,
+            Decision::Allow
+        );
+
         for evidence in [
             None,
             Some(serde_json::json!({ "evidenceDigest": "sha256:impostor" })),
             Some(serde_json::json!({ "somethingElse": 1 })),
+            Some(cloud_evidence(serde_json::json!("sha256:impostor"))),
         ] {
             assert_eq!(
                 decide_advanced(

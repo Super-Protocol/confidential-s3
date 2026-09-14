@@ -14,6 +14,13 @@ expected_digests := [
 	"sha256:9f2c4e1a",
 ]
 
+# A Super Protocol cloud's evidence service nests the digest under `clusterSpace`;
+# other services carry it at the top level. Simple mode matches either, so the module
+# generated from a simple policy admits exactly the callers that policy did.
 allow {
 	input.evidence.evidenceDigest in expected_digests
+}
+
+allow {
+	input.evidence.clusterSpace.evidenceDigest in expected_digests
 }

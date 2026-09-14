@@ -52,6 +52,16 @@ A pattern the engine cannot compile is a **denial**, not an error: `gateway-poli
 is on. It used to surface as `500 InternalError` — fail-closed, but reported as a gateway
 fault (fixed in SUP-123; still live upstream in `swarm-gatekeeper`).
 
+## Where the evidence digest is read from
+
+`evidenceDigest` is the one field the built-in model looks for in two places: the top
+level of the evidence document, and `clusterSpace.evidenceDigest` — where a Super
+Protocol cloud's evidence service nests it. A simple-mode policy naming a digest admits a
+document carrying it in either, which is what lets a policy written in the console admit
+a real confidential application (SUP-133). Nothing else is widened, and `conditions` gains
+no way to address a path: [`docs/contracts/policy-input.md`](../docs/contracts/policy-input.md)
+has the shapes, the exact semantics, and what would make us revisit that.
+
 ## The advanced-mode template
 
 `advancedRegoTemplate` generates the module the console's advanced editor opens with, and

@@ -51,6 +51,16 @@ describe('advancedRegoTemplate', () => {
     expect(rego).toContain('"sha256:def"');
   });
 
+  it('matches the digest at both locations a real evidence service puts it', () => {
+    // A Super Protocol cloud nests it under `clusterSpace`, everything else carries it
+    // at the top level, and the built-in model matches either — so a module generated
+    // from a simple policy has to admit the same callers that policy did (SUP-133).
+    const rego = advancedRegoTemplate(['sha256:abc']);
+
+    expect(rego).toContain('input.evidence.evidenceDigest in expected_digests');
+    expect(rego).toContain('input.evidence.clusterSpace.evidenceDigest in expected_digests');
+  });
+
   it('starts from a default deny', () => {
     // Anything that is not an explicit `true` denies, so a module without this is one
     // whose every rule has to be right rather than one whose gaps are refusals.
