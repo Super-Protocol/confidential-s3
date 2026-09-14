@@ -1028,6 +1028,53 @@ async fn an_upload_split_at_that_same_boundary_still_seals_whole() {
 }
 
 #[tokio::test]
+async fn an_empty_signed_chunked_upload_is_sealed_once_its_one_chunk_verifies() {
+    let backend = fake_object_store().await;
+    let app = gateway(&backend);
+    let path = format!("/{BUCKET}/empty-chunked.bin");
+
+    let stored = call(&app, chunked(&path, b"").request()).await;
+    assert_eq!(stored.status, 200, "{}", stored.text());
+
+    let read = get(&app, "empty-chunked.bin", &[]).await;
+    assert_eq!(read.status, 200);
+    assert!(read.body.is_empty());
+    assert_eq!(read.header("content-length").as_deref(), Some("0"));
+}
+
+#[tokio::test]
+async fn an_empty_object_whose_one_chunk_does_not_verify_is_refused_too() {
+    // Zero length is the one shape the held-back byte cannot cover: there is no
+    // plaintext byte to withhold, and `part_cipher_len(0, _)` is zero, so the backend's
+    // write is satisfied by a body it never polls — and the chain would never run at
+    // all. An empty object is a single final chunk, so its signature is the only thing
+    // in it to break.
+    let backend = fake_object_store().await;
+    let app = gateway(&backend);
+    let path = format!("/{BUCKET}/empty-tampered.bin");
+
+    let refused = call(&app, chunked(&path, b"").corrupt_last_signature().request()).await;
+
+    assert_eq!(refused.status, 403, "{}", refused.text());
+    assert!(
+        refused.text().contains("SignatureDoesNotMatch"),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(get(&app, "empty-tampered.bin", &[]).await.status, 404);
+    assert!(
+        call(
+            &app,
+            signed("GET", &format!("/{BUCKET}"), "list-type=2", b"", &[])
+        )
+        .await
+        .text()
+        .contains("<KeyCount>0</KeyCount>"),
+        "an empty body whose chain never verified must not become a listed object"
+    );
+}
+
+#[tokio::test]
 async fn a_signed_chunked_upload_part_assembles_into_the_object() {
     // What a Java SDK's transfer manager does for a large object: every `UploadPart` is
     // its own signed chunked request.

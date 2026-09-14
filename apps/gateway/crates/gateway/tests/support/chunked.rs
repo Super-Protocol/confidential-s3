@@ -38,6 +38,7 @@ pub struct ChunkedUpload<'a> {
     chunk_size: usize,
     trailer: Option<(&'a str, &'a str)>,
     corrupt: bool,
+    corrupt_signature: bool,
 }
 
 impl<'a> ChunkedUpload<'a> {
@@ -58,6 +59,7 @@ impl<'a> ChunkedUpload<'a> {
             chunk_size: payload.len().max(1),
             trailer: None,
             corrupt: false,
+            corrupt_signature: false,
         }
     }
 
@@ -89,6 +91,17 @@ impl<'a> ChunkedUpload<'a> {
     /// fails is a chunk's signature rather than the shape of its header.
     pub fn corrupt(mut self) -> Self {
         self.corrupt = true;
+        self
+    }
+
+    /// Break the *last* chunk's signature instead of the payload, leaving the framing
+    /// well-formed.
+    ///
+    /// The only way to break the chain of a body that has no payload bytes: an empty
+    /// object is a single final chunk, so there is nothing in it to corrupt but its
+    /// signature.
+    pub fn corrupt_last_signature(mut self) -> Self {
+        self.corrupt_signature = true;
         self
     }
 
@@ -206,6 +219,17 @@ impl<'a> ChunkedUpload<'a> {
                 .expect("a chunk header")
                 + 2;
             wire[first_chunk_data] ^= 0x40;
+        }
+        if self.corrupt_signature {
+            const MARKER: &[u8] = b"chunk-signature=";
+            let at = wire
+                .windows(MARKER.len())
+                .rposition(|window| window == MARKER)
+                .expect("a chunk signature")
+                + MARKER.len();
+            // Another hex digit, so the header still parses and what fails is the
+            // comparison rather than the shape.
+            wire[at] = if wire[at] == b'0' { b'1' } else { b'0' };
         }
 
         let uri = if self.query.is_empty() {

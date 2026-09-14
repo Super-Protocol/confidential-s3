@@ -137,6 +137,21 @@ export function corrupt(upload: Upload): Upload {
   return upload;
 }
 
+/**
+ * Break the *last* chunk's signature instead of the payload, leaving the framing
+ * well-formed.
+ *
+ * The only way to break the chain of a body that has no payload bytes: an empty object
+ * is a single final chunk, so there is nothing in it to corrupt but its signature.
+ */
+export function corruptLastSignature(upload: Upload): Upload {
+  const at = upload.body.lastIndexOf('chunk-signature=') + 'chunk-signature='.length;
+  // Another hex digit, so the header still parses and what fails is the comparison
+  // rather than the shape.
+  upload.body[at] = upload.body[at] === 0x30 ? 0x31 : 0x30;
+  return upload;
+}
+
 export function put(upload: Upload): Promise<Response> {
   return fetch(upload.url, { method: 'PUT', headers: upload.headers, body: upload.body });
 }

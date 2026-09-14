@@ -113,9 +113,10 @@ gateway verifies the chunk chain with the caller's key and forwards the decoded 
 **external-encrypted** bucket runs the same verification and seals that payload instead. Nothing is
 committed before the chain has verified to its end, in either path: the gateway withholds the last
 decoded byte until it has, which on an encrypted bucket leaves the backend's write short of a whole
-sealed chunk and so stops the index row that would make the object visible. The one refusal left is
-a *presigned* request declaring signed chunks, because AWS roots no chunk chain in a query-string
-signature. (SUP-125, SUP-129; `apps/gateway/README.md` has the table.)
+sealed chunk and so stops the index row that would make the object visible. An *empty* payload has no
+byte to withhold, so its chain is run up front instead, before anything is written. The one refusal
+left is a *presigned* request declaring signed chunks, because AWS roots no chunk chain in a
+query-string signature. (SUP-125, SUP-129; `apps/gateway/README.md` has the table.)
 
 ### 7. Tenancy and roles
 

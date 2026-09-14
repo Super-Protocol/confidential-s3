@@ -27,7 +27,7 @@ use gateway_core::GatewayError;
 
 use crate::addressing::{address, build_target_uri, Address};
 use crate::backend::ResolvedBackend;
-use crate::chunked_body::{decode_signed_chunks, VerificationOutcome};
+use crate::chunked_body::{decode_signed_chunks, verified_empty_body, VerificationOutcome};
 use crate::forwarder::forward_streaming;
 
 /// Headers that must survive re-signing because they change how the backend decodes the
@@ -87,7 +87,17 @@ pub async fn proxy_to_backend(
 
     // How the caller's payload reaches the backend: as it arrived, or decoded out of
     // its signed aws-chunked framing.
-    let payload = Payload::prepare(&parts.headers, body, chunked)?;
+    let mut payload = Payload::prepare(&parts.headers, body, chunked)?;
+
+    // The one payload the held-back byte cannot carry: an empty one leaves the outbound
+    // body with nothing to be short of, so the backend's write is satisfied without it
+    // ever being polled and a chunk chain that fails would never run. Check it here,
+    // before the backend is asked to replace the caller's own object with an empty one.
+    if let Some(outcome) = payload.verification.clone() {
+        if decoded_content_length(&parts.headers)? == 0 {
+            payload.body = verified_empty_body(payload.body, &outcome).await?;
+        }
+    }
 
     let extra_headers = headers_to_preserve(&parts.headers, payload.decoded);
 
@@ -139,9 +149,14 @@ pub async fn proxy_to_backend(
     } = payload;
     // A chunk chain that fails verification aborts the outbound body, which the
     // transport reports as a broken request. The caller must hear what actually
-    // happened rather than a bad gateway. Reading the outcome after a successful
-    // response is not a race: the body withholds its last byte until the whole chain has
-    // verified, so a response to a *complete* body cannot arrive before that.
+    // happened rather than a bad gateway.
+    //
+    // The check after a successful response is the tail of the same rule rather than a
+    // race: the body withholds its last byte until the whole chain has verified, so a
+    // response to a *complete* body cannot arrive before that, and the one payload with
+    // no byte to withhold was already run above. What it still catches is a body that
+    // keeps talking after its chain was complete — bytes past the final chunk, which the
+    // decoder rejects once the backend may already have answered.
     let failed = |outcome: &Option<VerificationOutcome>| outcome.as_ref().and_then(|o| o.take());
     let mut response = match forward_streaming(method, target_uri, headers, body).await {
         Ok(response) => response,

@@ -27,7 +27,16 @@ import {
   UploadPartCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { chunkedUpload, corrupt, crc32, errorCode, put, putInTwoWrites, type Upload } from './chunked-upload';
+import {
+  chunkedUpload,
+  corrupt,
+  corruptLastSignature,
+  crc32,
+  errorCode,
+  put,
+  putInTwoWrites,
+  type Upload,
+} from './chunked-upload';
 import { ACCOUNTS, backendClient, body, clientFor, EXTERNAL, failure, filler } from './harness';
 
 const s3 = clientFor(ACCOUNTS.full);
@@ -291,6 +300,30 @@ describe('a signed aws-chunked upload, sealed rather than forwarded', () => {
 
     const got = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
     expect(await body(got.Body)).toEqual(payload);
+  });
+
+  it('seals an empty object once its single chunk verifies', async () => {
+    const key = 'chunked/empty.bin';
+    expect((await put(upload(key, Buffer.alloc(0)))).status).toBe(200);
+
+    const got = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
+    expect(got.ContentLength).toBe(0);
+  });
+
+  it('refuses an empty object whose single chunk does not verify', async () => {
+    // Zero length is the one shape the held-back byte cannot cover: an empty object
+    // seals to no ciphertext at all, so the backend's write is satisfied without the
+    // stream ever being polled and the chain would never run. It is checked before
+    // anything is written instead.
+    const key = 'chunked/empty-tampered.bin';
+    const before = new Set(await backendKeys());
+
+    const response = await put(corruptLastSignature(upload(key, Buffer.alloc(0))));
+    expect(response.status).toBe(403);
+    expect(errorCode(await response.text())).toBe('SignatureDoesNotMatch');
+
+    expect((await failure(s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key })))).status).toBe(404);
+    expect((await backendKeys()).filter((existing) => !before.has(existing))).toHaveLength(0);
   });
 
   it('never records a part whose chain failed after its last plaintext byte', async () => {

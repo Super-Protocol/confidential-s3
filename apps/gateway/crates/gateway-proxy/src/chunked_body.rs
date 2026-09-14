@@ -24,6 +24,20 @@
 //! about why — so [`VerificationOutcome`] carries the real reason back to the handler
 //! and the client is told what actually went wrong.
 //!
+//! ## The one payload the held-back byte cannot carry
+//!
+//! A zero-length payload promises nothing, so there is nothing to be short of. The
+//! outbound body is empty, storage's write is satisfied without it ever being polled,
+//! and a chunk chain that fails is never run at all. The hold-back has no byte to work
+//! with, and the answer is not to weaken the claim but to check first:
+//! [`verified_empty_body`] and [`verified_empty_stream`] run the chain to its end before
+//! anything is written, which costs one chunk header's worth of parsing.
+//!
+//! Checking *first*, rather than writing and reporting afterwards, is the point. On the
+//! re-sign path the write lands on the caller's own key, so letting it through would
+//! replace their object with an empty one and then return 403. On the encrypted path it
+//! would leave one orphan per attempt.
+//!
 //! ## Two shapes, one invariant
 //!
 //! The re-sign path forwards an `http_body::Body` to the backend, so its wrapper is a
@@ -40,7 +54,7 @@ use std::task::{Context, Poll};
 
 use axum::body::Body;
 use bytes::Bytes;
-use futures_util::stream::{unfold, StreamExt as _};
+use futures_util::stream::{unfold, Stream, StreamExt as _};
 use http_body::{Body as HttpBody, Frame};
 
 use gateway_auth::sigv4::chunked::{ChunkedDecoder, SignedChunkedPayload};
@@ -212,6 +226,48 @@ struct Decoding {
     inner: ByteStream,
     held: HeldBack,
     input_done: bool,
+}
+
+/// Run a decoded request body whose payload is empty, and hand back what is left of it:
+/// nothing.
+///
+/// For why this exists rather than trusting the hold-back, see the module header. The
+/// caller is expected to have checked that the declared payload length is zero; for any
+/// other length the hold-back is what carries the invariant, and draining here would
+/// buffer the object.
+pub(crate) async fn verified_empty_body(
+    body: Body,
+    outcome: &VerificationOutcome,
+) -> Result<Body, GatewayError> {
+    let frames = body
+        .into_data_stream()
+        .map(|frame| frame.map_err(|error| GatewayError::Proxy(error.to_string())));
+    run_to_end(Box::pin(frames), outcome).await?;
+    Ok(Body::empty())
+}
+
+/// The same, for the path that consumes a `Stream` rather than a body.
+pub(crate) async fn verified_empty_stream(
+    stream: ByteStream,
+    outcome: &VerificationOutcome,
+) -> Result<ByteStream, GatewayError> {
+    run_to_end(stream, outcome).await?;
+    Ok(Box::pin(futures_util::stream::empty()))
+}
+
+async fn run_to_end(
+    mut frames: impl Stream<Item = Result<Bytes, GatewayError>> + Unpin,
+    outcome: &VerificationOutcome,
+) -> Result<(), GatewayError> {
+    while let Some(frame) = frames.next().await {
+        if let Err(error) = frame {
+            // The adapter has already recorded the caller's real reason when it was the
+            // framing that failed. When it was the transport, this is the only record
+            // there will be — and a body that broke must not read as a clean empty one.
+            return Err(outcome.take().unwrap_or(error));
+        }
+    }
+    Ok(())
 }
 
 struct DecodedBody {

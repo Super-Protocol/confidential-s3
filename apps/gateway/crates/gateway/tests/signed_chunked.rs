@@ -201,6 +201,24 @@ async fn an_empty_object_uploads_as_a_single_final_chunk() {
 }
 
 #[tokio::test]
+async fn an_empty_upload_whose_one_chunk_does_not_verify_stores_nothing_either() {
+    // Zero length is the one shape the held-back byte cannot cover: there is no payload
+    // byte to withhold, and the outbound `Content-Length` is zero, so the backend's
+    // write is satisfied by a body it never polls — and the chain would never run at
+    // all. On this path that would overwrite the caller's own key with an empty object.
+    let backend = fake_object_store().await;
+
+    let (status, body) = send(&backend, upload(b"", 64).corrupt_last_signature().request()).await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(error_code(&body), "SignatureDoesNotMatch");
+    assert!(
+        backend.object("a.jpg").is_none(),
+        "an empty body whose chain never verified must not replace the object"
+    );
+}
+
+#[tokio::test]
 async fn a_tampered_upload_is_refused_as_a_signature_failure_and_stores_nothing() {
     let backend = fake_object_store().await;
     let payload: Vec<u8> = (0..900u32).map(|i| (i % 97) as u8).collect();

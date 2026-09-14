@@ -21,7 +21,16 @@ import {
   PutObjectCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { chunkedUpload, corrupt, crc32, errorCode, put, putInTwoWrites, type Upload } from './chunked-upload';
+import {
+  chunkedUpload,
+  corrupt,
+  corruptLastSignature,
+  crc32,
+  errorCode,
+  put,
+  putInTwoWrites,
+  type Upload,
+} from './chunked-upload';
 import { ACCOUNTS, body, clientFor, engineClient, failure, filler, SEED } from './harness';
 
 const s3 = clientFor(ACCOUNTS.full);
@@ -103,6 +112,23 @@ describe('signed aws-chunked uploads, re-signed to the backend', () => {
 
     const got = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
     expect(await body(got.Body)).toEqual(payload);
+  });
+
+  it('refuses an empty object whose single chunk does not verify, and stores nothing', async () => {
+    // Zero length is the one shape the held-back byte cannot cover: the outbound body
+    // has nothing to be short of, so the backend's write is satisfied without it ever
+    // being polled and the chain would never run. Here that would replace the caller's
+    // own object with an empty one, so it is checked before the request is forwarded.
+    const key = 'chunked/empty-tampered.bin';
+    await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: key, Body: filler(128) }));
+
+    const response = await put(corruptLastSignature(upload(key, Buffer.alloc(0))));
+    expect(response.status).toBe(403);
+    expect(errorCode(await response.text())).toBe('SignatureDoesNotMatch');
+
+    // The object that was already there is untouched — not replaced by an empty one.
+    const got = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
+    expect(got.ContentLength).toBe(128);
   });
 
   it('refuses a body whose chunk chain does not verify, and stores nothing', async () => {

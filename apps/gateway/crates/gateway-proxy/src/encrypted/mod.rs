@@ -50,6 +50,7 @@ use gateway_crypto::{
 };
 
 use crate::backend::ResolvedBackend;
+use crate::chunked_body::verified_empty_stream;
 
 use aws_chunked::{plaintext_of, Plaintext};
 use gateway_auth::sigv4::chunked::SignedChunkedPayload;
@@ -661,11 +662,20 @@ impl EncryptedGateway {
         query: &str,
     ) -> Result<SealedPart, GatewayError> {
         let Plaintext {
-            stream,
+            mut stream,
             len: plain_len,
             verification,
         } = plaintext_of(ctx.parts, ctx.signed_chunks, body)?;
         let cipher_len = part_cipher_len(plain_len, self.chunk_size);
+
+        // The one payload the held-back byte cannot carry: an empty object seals to no
+        // ciphertext at all, so the backend's write is satisfied without the stream ever
+        // being polled and a chunk chain that fails would never run. Check it here,
+        // before anything is written — an empty object's framing is one chunk header
+        // long, so there is nothing to buffer.
+        if let (0, Some(outcome)) = (plain_len, &verification) {
+            stream = verified_empty_stream(stream, outcome).await?;
+        }
 
         // The digest accumulates as the body goes past, so the ETag costs no buffering.
         let digest = Arc::new(Mutex::new(Md5::new()));
@@ -682,9 +692,14 @@ impl EncryptedGateway {
         // A body whose framing fails verification aborts the sealed stream, which the
         // backend sees as a short write and the transport reports as a broken request.
         // The caller must hear what actually happened — that its own chunk chain did not
-        // verify — rather than a bad gateway. Reading the outcome after a *successful*
-        // response is not a race: the last plaintext byte, and therefore the last sealed
-        // chunk, is withheld until the chain has verified to its end.
+        // verify — rather than a bad gateway.
+        //
+        // The check after a *successful* response is the tail of the same rule rather
+        // than a race: the last plaintext byte, and so the last sealed chunk, is withheld
+        // until the chain has verified to its end, and the one payload with no byte to
+        // withhold was already run above. What it still catches is a body that keeps
+        // talking after its chain was complete — bytes past the final chunk, which the
+        // decoder rejects once the backend may already have answered.
         let failed = || verification.as_ref().and_then(|outcome| outcome.take());
 
         let sealed = encrypting_stream(tapped, dek.clone(), slot, self.chunk_size as usize);

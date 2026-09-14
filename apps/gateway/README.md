@@ -225,10 +225,18 @@ here than on the re-sign path: what an unverified commit would produce is not a 
 object on somebody's backend but a listed, readable object sealed under the bucket's key
 and recorded as this tenant's data.
 
-Without that byte the invariant has an end-of-stream hole, and the peer picks where it
-opens: flush the last payload byte without the CRLF that closes its chunk, and the object
-is committed while the signature that rejects it is still in flight. The same trick hides
-a bad final chunk or a bad trailer. `crates/gateway/tests/signed_chunked.rs` and
+One payload has no byte to withhold: an **empty** one. It promises nothing, so there is
+nothing to be short of — the outbound body is empty, storage's write is satisfied without
+it ever being polled, and a chunk chain that fails would never be run at all. That one is
+checked up front instead, before anything is written, which costs one chunk header's worth
+of parsing. Checking first rather than writing and reporting afterwards is the point: on
+the re-sign path the write lands on the caller's own key, so letting it through would
+replace their object with an empty one and *then* return 403.
+
+Without the held-back byte the invariant has an end-of-stream hole, and the peer picks
+where it opens: flush the last payload byte without the CRLF that closes its chunk, and
+the object is committed while the signature that rejects it is still in flight. The same
+trick hides a bad final chunk or a bad trailer. `crates/gateway/tests/signed_chunked.rs` and
 `crates/gateway/tests/encrypted.rs` split a stream at exactly that boundary — for
 `PutObject` and for `UploadPart` — and assert the 403 with nothing stored and nothing
 indexed; `tests/e2e/src/{signed-chunked,encrypted}.e2e.ts` do it again, in two writes,
