@@ -131,8 +131,15 @@ expected_digests := [
 ${list}
 ]
 
+# A Super Protocol cloud's evidence service nests the digest under \`clusterSpace\`;
+# other services carry it at the top level. Simple mode matches either, so the module
+# generated from a simple policy admits exactly the callers that policy did.
 allow {
 \tinput.evidence.evidenceDigest in expected_digests
+}
+
+allow {
+\tinput.evidence.clusterSpace.evidenceDigest in expected_digests
 }
 `;
 }

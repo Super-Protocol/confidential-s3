@@ -22,13 +22,38 @@ export const TOKENS = {
   matching: 'tok-matching',
   /** A well-formed document naming a digest no policy names. */
   impostor: 'tok-impostor',
+  /** The same expected digest, in the shape a real Swarm cloud serves. */
+  cloudMatching: 'tok-cloud-matching',
+  /** The Swarm cloud shape, naming a digest no policy names. */
+  cloudImpostor: 'tok-cloud-impostor',
   /** Unknown to the service: a revoked or expired token, answered 404. */
   unknown: 'tok-unknown',
 };
 
+/**
+ * The document a Super Protocol cloud's evidence service answers with.
+ *
+ * `swarm-cloud-api`'s `EvidenceResponse` (`/v1/evidence/:token`): the namespace and its
+ * container images, and a `clusterSpace` object carrying the digest one level down
+ * rather than at the top. Both shapes are documents the gateway really receives, which
+ * is why a simple-mode policy has to match either (SUP-133).
+ */
+const cloudDocument = (digest: string): Record<string, unknown> => ({
+  namespace: { name: 'cs-e2e', containerImages: ['ghcr.io/super-protocol/confidential-s3-api@sha256:aa'] },
+  clusterSpace: {
+    id: 'cs-e2e',
+    namespace: 'cs-e2e',
+    evidenceReportJson: null,
+    evidenceDigest: digest,
+    evidenceJws: 'eyJhbGciOiJFUzI1NiJ9.e30.sig',
+  },
+});
+
 const DOCUMENTS: Record<string, Record<string, unknown>> = {
   [TOKENS.matching]: { evidenceDigest: 'sha256:9f2c4e1a', tcbStatus: 'UpToDate' },
   [TOKENS.impostor]: { evidenceDigest: 'sha256:impostor', tcbStatus: 'UpToDate' },
+  [TOKENS.cloudMatching]: cloudDocument('sha256:9f2c4e1a'),
+  [TOKENS.cloudImpostor]: cloudDocument('sha256:impostor'),
 };
 
 /**
