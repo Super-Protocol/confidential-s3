@@ -1,16 +1,16 @@
-//! The body side of signed `aws-chunked` support (SUP-125): a request body that strips
-//! the framing off as it streams, verifying the chunk chain on the way through.
+//! Stripping `aws-chunked` framing off a body on its way through, verifying the chunk
+//! chain as it goes (SUP-125, SUP-129).
 //!
-//! Why a body wrapper rather than "read it, check it, send it": a `PutObject` may be
+//! Why a wrapper rather than "read it, check it, send it": a `PutObject` may be
 //! gigabytes, and the gateway runs inside a confidential VM with a fixed amount of
 //! memory. Nothing here holds more than one inbound frame plus at most one chunk header.
 //!
-//! The cost of streaming is that a chunk's bytes are forwarded before that chunk's
-//! signature has been checked, so a failure surfaces as an aborted outbound body. What
-//! makes that safe is the **held-back byte**: until the decoder reports the whole chain
-//! verified — last chunk signature, final chunk, trailer, declared length — this body
-//! keeps one decoded byte to itself, so the outbound body stays one byte short of the
-//! `Content-Length` the backend was promised.
+//! The cost of streaming is that a chunk's bytes leave before that chunk's signature has
+//! been checked, so a failure surfaces as an aborted outbound body. What makes that safe
+//! is the **held-back byte**: until the decoder reports the whole chain verified — last
+//! chunk signature, final chunk, trailer, declared length — [`HeldBack`] keeps one
+//! decoded byte to itself, so what leaves stays one byte short of what the backend was
+//! promised.
 //!
 //! Without it the invariant has an end-of-stream hole, and the peer controls exactly
 //! where it opens: flush the last payload byte without the CRLF that closes its chunk,
@@ -20,9 +20,19 @@
 //! makes the handler's post-response check deterministic: the response head for a
 //! complete body cannot arrive before verification has finished.
 //!
-//! An aborted body is still unhelpful on its own — the transport error says nothing
+//! An aborted stream is still unhelpful on its own — the transport error says nothing
 //! about why — so [`VerificationOutcome`] carries the real reason back to the handler
 //! and the client is told what actually went wrong.
+//!
+//! ## Two shapes, one invariant
+//!
+//! The re-sign path forwards an `http_body::Body` to the backend, so its wrapper is a
+//! body: [`decode_signed_chunks`]. The encrypted path has to seal the plaintext before
+//! anything goes anywhere, and the crypto layer consumes a `Stream` of `Bytes`, so its
+//! wrapper is a stream: [`decode_chunked_stream`]. They differ only in what they are
+//! polled through — the decoder, the held byte and the recorded outcome are [`HeldBack`],
+//! written once. A second copy of "when may this byte leave" is the last thing this
+//! should have.
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -30,10 +40,12 @@ use std::task::{Context, Poll};
 
 use axum::body::Body;
 use bytes::Bytes;
+use futures_util::stream::{unfold, StreamExt as _};
 use http_body::{Body as HttpBody, Frame};
 
 use gateway_auth::sigv4::chunked::{ChunkedDecoder, SignedChunkedPayload};
 use gateway_core::GatewayError;
+use gateway_crypto::stream::ByteStream;
 
 /// Somewhere for a mid-stream verification failure to be recorded, so the handler can
 /// report it as the 403 (or 400) it is rather than as the broken-pipe it became.
@@ -53,7 +65,83 @@ impl VerificationOutcome {
     }
 }
 
-/// Replace a signed aws-chunked body with the payload bytes inside it.
+/// A decoder, the byte it is holding back, and somewhere to say why it stopped.
+///
+/// This is the whole safety argument in one place: bytes come out of
+/// [`decode`](Self::decode) and [`finish`](Self::finish) and nowhere else, and the last
+/// one of them does not come out until [`ChunkedDecoder::is_complete`].
+pub(crate) struct HeldBack {
+    decoder: ChunkedDecoder,
+    outcome: VerificationOutcome,
+    /// The last decoded byte, withheld until the chain has verified to its end so that
+    /// the backend cannot see — and therefore cannot store — a complete body first.
+    held: Option<u8>,
+}
+
+impl HeldBack {
+    fn new(decoder: ChunkedDecoder) -> Self {
+        Self {
+            decoder,
+            outcome: VerificationOutcome::default(),
+            held: None,
+        }
+    }
+
+    /// Feed wire bytes; get back the ones that may be passed on — everything decoded so
+    /// far except its final byte, until the chain has verified to its end. Empty means
+    /// "framing only, or the one payload byte is still being held".
+    fn decode(&mut self, input: &[u8]) -> Result<Bytes, String> {
+        match self.decoder.decode(input) {
+            Ok(decoded) => Ok(self.release(decoded)),
+            Err(error) => Err(self.abort(error)),
+        }
+    }
+
+    /// The body has ended, so the chunk chain must have ended too. Verified to the end,
+    /// the byte held back for exactly this moment is released.
+    fn finish(&mut self) -> Result<Option<Bytes>, String> {
+        match self.decoder.finish() {
+            Ok(()) => Ok(self.held.take().map(|last| Bytes::copy_from_slice(&[last]))),
+            Err(error) => Err(self.abort(error)),
+        }
+    }
+
+    /// Hand out what may be handed out.
+    ///
+    /// The held byte is prepended to the next release rather than sent on its own, so
+    /// the backend sees the payload in the frames it arrived in.
+    fn release(&mut self, decoded: Vec<u8>) -> Bytes {
+        let mut out = match self.held.take() {
+            None => decoded,
+            Some(held) => {
+                let mut out = Vec::with_capacity(decoded.len() + 1);
+                out.push(held);
+                out.extend_from_slice(&decoded);
+                out
+            }
+        };
+
+        if !self.decoder.is_complete() {
+            // `pop` on an empty release simply holds nothing: there is no byte yet.
+            self.held = out.pop();
+        }
+
+        Bytes::from(out)
+    }
+
+    /// Record why the stream is being cut, and hand back the message that cuts it.
+    ///
+    /// The recorded error is the caller's real answer. What is returned here only has to
+    /// abort the outbound transfer and never reaches the client: both data paths read
+    /// the outcome before they report anything.
+    fn abort(&self, error: GatewayError) -> String {
+        let reported = error.to_string();
+        self.outcome.record(error);
+        reported
+    }
+}
+
+/// Replace a signed aws-chunked request body with the payload bytes inside it.
 ///
 /// `decoded_length` is the client's `x-amz-decoded-content-length`, which its own
 /// signature covers.
@@ -62,24 +150,73 @@ pub(crate) fn decode_signed_chunks(
     decoded_length: u64,
     body: Body,
 ) -> (Body, VerificationOutcome) {
-    let outcome = VerificationOutcome::default();
+    let held = HeldBack::new(chain.decoder(decoded_length));
+    let outcome = held.outcome.clone();
     let decoded = DecodedBody {
         inner: body,
-        decoder: chain.decoder(decoded_length),
-        outcome: outcome.clone(),
-        held: None,
+        held,
         ended: false,
     };
     (Body::new(decoded), outcome)
 }
 
+/// The same, for a path that consumes a `Stream` rather than a body: the encrypted one,
+/// which has to seal the plaintext instead of forwarding it.
+///
+/// `decoder` is what decides how much is being promised — [`ChunkedDecoder::unsigned`]
+/// strips framing and checks only the declared length, while
+/// [`SignedChunkedPayload::decoder`] verifies every link of the caller's chunk chain.
+/// Either way the last byte waits for [`ChunkedDecoder::is_complete`], so a sealed
+/// object cannot reach the backend whole before its framing has been accounted for.
+pub(crate) fn decode_chunked_stream(
+    decoder: ChunkedDecoder,
+    inner: ByteStream,
+) -> (ByteStream, VerificationOutcome) {
+    let held = HeldBack::new(decoder);
+    let outcome = held.outcome.clone();
+
+    let state = Decoding {
+        inner,
+        held,
+        input_done: false,
+    };
+    let stream = unfold(Some(state), |state| async move {
+        let mut state = state?;
+        loop {
+            if state.input_done {
+                return match state.held.finish() {
+                    Ok(None) => None,
+                    Ok(Some(last)) => Some((Ok(last), None)),
+                    Err(reported) => Some((Err(GatewayError::Proxy(reported)), None)),
+                };
+            }
+
+            match state.inner.next().await {
+                Some(Ok(bytes)) => match state.held.decode(&bytes) {
+                    // Framing only, or a payload byte still being held: nothing to
+                    // hand on yet.
+                    Ok(out) if out.is_empty() => continue,
+                    Ok(out) => return Some((Ok(out), Some(state))),
+                    Err(reported) => return Some((Err(GatewayError::Proxy(reported)), None)),
+                },
+                Some(Err(err)) => return Some((Err(err), None)),
+                None => state.input_done = true,
+            }
+        }
+    });
+
+    (Box::pin(stream), outcome)
+}
+
+struct Decoding {
+    inner: ByteStream,
+    held: HeldBack,
+    input_done: bool,
+}
+
 struct DecodedBody {
     inner: Body,
-    decoder: ChunkedDecoder,
-    outcome: VerificationOutcome,
-    /// The last decoded byte, withheld until the chain has verified to its end so that
-    /// the backend cannot see — and therefore cannot store — a complete body first.
-    held: Option<u8>,
+    held: HeldBack,
     ended: bool,
 }
 
@@ -106,16 +243,10 @@ impl HttpBody for DecodedBody {
                 // The client's body has ended, so the chunk chain must have ended too.
                 Poll::Ready(None) => {
                     self.ended = true;
-                    return match self.decoder.finish() {
-                        // Verified to the end: the byte held back for exactly this
-                        // moment completes the body the backend was promised.
-                        Ok(()) => match self.held.take() {
-                            Some(last) => {
-                                Poll::Ready(Some(Ok(Frame::data(Bytes::copy_from_slice(&[last])))))
-                            }
-                            None => Poll::Ready(None),
-                        },
-                        Err(error) => Poll::Ready(Some(Err(self.abort(error)))),
+                    return match self.held.finish() {
+                        Ok(Some(last)) => Poll::Ready(Some(Ok(Frame::data(last)))),
+                        Ok(None) => Poll::Ready(None),
+                        Err(reported) => Poll::Ready(Some(Err(axum::Error::new(reported)))),
                     };
                 }
             };
@@ -127,53 +258,17 @@ impl HttpBody for DecodedBody {
                 continue;
             };
 
-            match self.decoder.decode(data) {
-                Ok(decoded) => match self.release(decoded) {
-                    // Framing only, or a payload byte still being held: nothing to
-                    // forward yet.
-                    out if out.is_empty() => continue,
-                    out => return Poll::Ready(Some(Ok(Frame::data(out)))),
-                },
-                Err(error) => {
+            match self.held.decode(data) {
+                // Framing only, or a payload byte still being held: nothing to forward
+                // yet.
+                Ok(out) if out.is_empty() => continue,
+                Ok(out) => return Poll::Ready(Some(Ok(Frame::data(out)))),
+                Err(reported) => {
                     self.ended = true;
-                    return Poll::Ready(Some(Err(self.abort(error))));
+                    return Poll::Ready(Some(Err(axum::Error::new(reported))));
                 }
             }
         }
-    }
-}
-
-impl DecodedBody {
-    /// Hand out what may be handed out — everything decoded so far except its final
-    /// byte, until the chain has verified to its end.
-    ///
-    /// The held byte is prepended to the next release rather than sent on its own, so
-    /// the backend sees the payload in the frames it arrived in.
-    fn release(&mut self, decoded: Vec<u8>) -> Bytes {
-        let mut out = match self.held.take() {
-            None => decoded,
-            Some(held) => {
-                let mut out = Vec::with_capacity(decoded.len() + 1);
-                out.push(held);
-                out.extend_from_slice(&decoded);
-                out
-            }
-        };
-
-        if !self.decoder.is_complete() {
-            // `pop` on an empty release simply holds nothing: there is no byte yet.
-            self.held = out.pop();
-        }
-
-        Bytes::from(out)
-    }
-
-    /// Record why the stream is being cut, and turn it into the transport error that
-    /// cuts it.
-    fn abort(&self, error: GatewayError) -> axum::Error {
-        let reported = axum::Error::new(error.to_string());
-        self.outcome.record(error);
-        reported
     }
 }
 
@@ -190,9 +285,9 @@ mod tests {
     /// declares a signed aws-chunked payload, then read the chain back out of its parts.
     ///
     /// The happy path — a body that verifies and reaches a backend without its framing —
-    /// is covered end to end in `gateway/tests/signed_chunked.rs`, against a backend that
-    /// records what it received. What matters here is the other half: what a body that
-    /// does *not* verify does to the stream.
+    /// is covered end to end in `gateway/tests/signed_chunked.rs` and, for the sealing
+    /// path, in `gateway/tests/encrypted.rs`. What matters here is the other half: what a
+    /// body that does *not* verify does to the stream, in both shapes.
     fn chain() -> SignedChunkedPayload {
         let access_key = gateway_auth::AccessKeyPayload::plain("sa-1").encode();
         let secret = derive_secret_key(&access_key, "salt");
@@ -324,6 +419,79 @@ mod tests {
         let (body, outcome) = decode_signed_chunks(&chain(), 4, Body::empty());
 
         assert!(body.collect().await.is_err());
+        assert!(matches!(
+            outcome.take(),
+            Some(GatewayError::InvalidRequest(_))
+        ));
+    }
+
+    /// Everything the stream shape handed out, and whether it ended by failing.
+    async fn drain_stream(mut stream: ByteStream) -> (Vec<u8>, bool) {
+        let mut out = Vec::new();
+        while let Some(next) = stream.next().await {
+            match next {
+                Ok(bytes) => out.extend_from_slice(&bytes),
+                Err(_) => return (out, true),
+            }
+        }
+        (out, false)
+    }
+
+    fn frames(frames: impl IntoIterator<Item = Vec<u8>>) -> ByteStream {
+        let frames: Vec<Result<Bytes, GatewayError>> = frames
+            .into_iter()
+            .map(|frame| Ok(Bytes::from(frame)))
+            .collect();
+        Box::pin(futures_util::stream::iter(frames))
+    }
+
+    #[tokio::test]
+    async fn the_stream_shape_withholds_its_last_byte_at_the_same_boundary() {
+        // The same adversarial split as above, through the wrapper the encrypted path
+        // uses: every payload byte in one frame, the signature that rejects them in the
+        // next. One plaintext byte short is one sealed chunk short, so the backend's
+        // write cannot complete and no index row is ever written.
+        let head = format!("4;chunk-signature={}\r\nbody", "a".repeat(64)).into_bytes();
+        let (stream, outcome) =
+            decode_chunked_stream(chain().decoder(4), frames([head, b"\r\n".to_vec()]));
+
+        let (emitted, failed) = drain_stream(stream).await;
+        assert_eq!(
+            emitted, b"bod",
+            "the last decoded byte must not be sealed before the chain has verified"
+        );
+        assert!(failed);
+        assert!(matches!(
+            outcome.take(),
+            Some(GatewayError::SignatureInvalid)
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_stream_shape_releases_the_held_byte_when_the_body_simply_ends() {
+        // Unsigned framing that stops right after its final frame, without the CRLF some
+        // SDKs omit: `finish` accepts it, and the byte held for that moment comes out.
+        let (stream, outcome) = decode_chunked_stream(
+            ChunkedDecoder::unsigned(Some(11)),
+            frames([b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec()]),
+        );
+
+        let (emitted, failed) = drain_stream(stream).await;
+        assert_eq!(emitted, b"hello world");
+        assert!(!failed);
+        assert!(outcome.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_stream_shape_reports_why_it_stopped_rather_than_leaving_a_bare_abort() {
+        // Without the recorded outcome this would reach the caller as whatever the
+        // backend made of a short write — a 502 for a request whose own body was wrong.
+        let (stream, outcome) = decode_chunked_stream(
+            ChunkedDecoder::unsigned(Some(16)),
+            frames([b"10\r\nonly-four".to_vec()]),
+        );
+
+        assert!(drain_stream(stream).await.1);
         assert!(matches!(
             outcome.take(),
             Some(GatewayError::InvalidRequest(_))

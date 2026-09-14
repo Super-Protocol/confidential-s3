@@ -287,6 +287,9 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
                 // re-sign path wants the encoded form its signature covered.
                 key: &decode_key(&key)?,
                 operation,
+                // The same chunk chain the re-sign path gets: an encrypted bucket
+                // verifies it too, and seals only what it has verified (SUP-129).
+                signed_chunks: authed.signed_chunks.as_ref(),
             })
             .await;
     }

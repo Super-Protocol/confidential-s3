@@ -26,7 +26,7 @@
 //! what it was. That is the price of the backend owner learning nothing, and it belongs
 //! in the listing's backup guidance.
 
-pub mod aws_chunked;
+pub(crate) mod aws_chunked;
 pub mod index;
 pub mod keys;
 pub mod origin;
@@ -51,8 +51,8 @@ use gateway_crypto::{
 
 use crate::backend::ResolvedBackend;
 
-use aws_chunked::{declared_length, decode_aws_chunked, framing_of};
-use gateway_auth::sigv4::chunked::PayloadFraming;
+use aws_chunked::{plaintext_of, Plaintext};
+use gateway_auth::sigv4::chunked::SignedChunkedPayload;
 use index::{IndexedObject, IndexedPart, IndexedUpload, ListCursor, ListQuery, ObjectIndex};
 use keys::BucketKeyStore;
 use origin::{body_stream, collect, send, send_for_document, send_ok, OriginRequest};
@@ -84,6 +84,10 @@ pub struct EncryptedRequest<'a> {
     /// index is keyed by.
     pub key: &'a str,
     pub operation: Operation,
+    /// The chunk chain the authenticator extracted, present only for a body the caller
+    /// sent as signed `aws-chunked` under an `Authorization` header. Built during
+    /// authentication because that is the only place the caller's signing key exists.
+    pub signed_chunks: Option<&'a SignedChunkedPayload>,
 }
 
 /// The request without its body.
@@ -97,6 +101,7 @@ struct Context<'a> {
     bucket: &'a Bucket,
     backend: &'a ResolvedBackend,
     key: &'a str,
+    signed_chunks: Option<&'a SignedChunkedPayload>,
 }
 
 impl<'a> EncryptedRequest<'a> {
@@ -107,6 +112,7 @@ impl<'a> EncryptedRequest<'a> {
                 bucket: self.bucket,
                 backend: self.backend,
                 key: self.key,
+                signed_chunks: self.signed_chunks,
             },
             self.body,
         )
@@ -280,6 +286,7 @@ impl EncryptedGateway {
             bucket,
             backend,
             key,
+            ..
         } = *ctx;
 
         let kek = self.keys.resolve_bucket_kek(&bucket.id).await?;
@@ -288,7 +295,7 @@ impl EncryptedGateway {
         let backend_key = opaque_backend_key();
 
         let sealed = self
-            .seal_to_backend(parts, body, backend, &dek, 0, &backend_key, "")
+            .seal_to_backend(ctx, body, &dek, 0, &backend_key, "")
             .await?;
 
         let object = IndexedObject {
@@ -396,12 +403,7 @@ impl EncryptedGateway {
     async fn upload_part(&self, ctx: &Context<'_>, body: Body) -> Result<Response, GatewayError> {
         let params = Query::of(ctx.parts);
         let upload = self.require_upload(ctx, &params).await?;
-        let Context {
-            parts,
-            bucket,
-            backend,
-            ..
-        } = *ctx;
+        let Context { bucket, .. } = *ctx;
         let part_number: u32 = params
             .get("partNumber")
             .and_then(|value| value.parse().ok())
@@ -421,15 +423,7 @@ impl EncryptedGateway {
             urlencoding::encode(&upload.backend_upload_id)
         );
         let sealed = self
-            .seal_to_backend(
-                parts,
-                body,
-                backend,
-                &dek,
-                slot,
-                &upload.backend_key,
-                &query,
-            )
+            .seal_to_backend(ctx, body, &dek, slot, &upload.backend_key, &query)
             .await?;
 
         self.index
@@ -651,40 +645,33 @@ impl EncryptedGateway {
     /// The ETag is the MD5 of the *plaintext*: the ciphertext's digest would be a number
     /// the client cannot compute and cannot check anything with. It is accumulated as the
     /// body streams past, so nothing is buffered to produce it.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// **Nothing here commits anything.** The caller writes the index row — and so makes
+    /// the object or the part visible — only after this returns `Ok`, and this returns
+    /// `Ok` only when the backend accepted a write of exactly `cipher_len` bytes, which
+    /// needs every plaintext byte, which [`aws_chunked::plaintext_of`] does not release
+    /// until the body's framing has been accounted for to its end.
     async fn seal_to_backend(
         &self,
-        parts: &Parts,
+        ctx: &Context<'_>,
         body: Body,
-        backend: &ResolvedBackend,
         dek: &DataKey,
         slot: u32,
         backend_key: &str,
         query: &str,
     ) -> Result<SealedPart, GatewayError> {
-        let framing = framing_of(&parts.headers)?;
-        let plain_len = declared_length(&parts.headers, framing)?;
+        let Plaintext {
+            stream,
+            len: plain_len,
+            verification,
+        } = plaintext_of(ctx.parts, ctx.signed_chunks, body)?;
         let cipher_len = part_cipher_len(plain_len, self.chunk_size);
-
-        let raw = body_stream(body);
-        let plaintext: gateway_crypto::ByteStream = match framing {
-            PayloadFraming::Plain => raw,
-            PayloadFraming::Unsigned => Box::pin(decode_aws_chunked(raw)),
-            // `framing_of` refuses this above. Matched explicitly rather than folded
-            // into the branch that decodes, so relaxing that refusal cannot silently
-            // start sealing bodies whose chunk chain nobody checked.
-            PayloadFraming::Signed { .. } => {
-                return Err(GatewayError::NotImplemented(
-                    "a signed aws-chunked body cannot be sealed unverified".into(),
-                ))
-            }
-        };
 
         // The digest accumulates as the body goes past, so the ETag costs no buffering.
         let digest = Arc::new(Mutex::new(Md5::new()));
         let tapped: gateway_crypto::ByteStream = {
             let digest = digest.clone();
-            Box::pin(plaintext.map(move |frame| {
+            Box::pin(stream.map(move |frame| {
                 if let Ok(bytes) = &frame {
                     digest.lock().expect("poisoned").update(bytes);
                 }
@@ -692,15 +679,30 @@ impl EncryptedGateway {
             }))
         };
 
+        // A body whose framing fails verification aborts the sealed stream, which the
+        // backend sees as a short write and the transport reports as a broken request.
+        // The caller must hear what actually happened — that its own chunk chain did not
+        // verify — rather than a bad gateway. Reading the outcome after a *successful*
+        // response is not a race: the last plaintext byte, and therefore the last sealed
+        // chunk, is withheld until the chain has verified to its end.
+        let failed = || verification.as_ref().and_then(|outcome| outcome.take());
+
         let sealed = encrypting_stream(tapped, dek.clone(), slot, self.chunk_size as usize);
-        let stored = send_ok(
-            backend,
+        let stored = match send_ok(
+            ctx.backend,
             "a write",
             OriginRequest::new(http::Method::PUT, backend_key)
                 .query(query)
                 .streaming_body(Body::from_stream(sealed), cipher_len),
         )
-        .await?;
+        .await
+        {
+            Ok(stored) => stored,
+            Err(error) => return Err(failed().unwrap_or(error)),
+        };
+        if let Some(error) = failed() {
+            return Err(error);
+        }
 
         let backend_etag = stored
             .headers()

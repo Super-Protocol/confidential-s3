@@ -154,12 +154,12 @@ holding ciphertext.
   index, with S3's prefix, delimiter and continuation-token semantics.
 - **Pre-existing backend content is not adopted.** Bytes the gateway did not write are
   bytes it cannot open, so they are neither listed nor served.
-- **Signed `aws-chunked` uploads are refused** with a `NotImplemented` that names the SDK
-  switch to turn off. The chain *can* be verified now — the re-sign path does it
-  (SUP-125), with the same decoder this mode uses for unsigned framing — but an encrypted
-  write is already committed to the backend and the object index by the time a late link
-  could fail, so the trick that keeps the re-sign path honest (holding a byte back) has no
-  equivalent here yet. Lifting this is a deliberate follow-up, not a mechanical one.
+- **Signed `aws-chunked` uploads are verified before they are sealed** (SUP-129). The AWS
+  Java SDK's default `PutObject` over plain HTTP works against an encrypted bucket like
+  any other: the chunk chain is checked with the caller's own key, and the same held-back
+  byte the re-sign path uses keeps the last plaintext byte — and therefore the last sealed
+  chunk — from reaching the backend until it has. A write that fails leaves the backend's
+  PUT short, so no index row is written and the object never becomes visible.
 
 **Recovery, accepted (ADR-001 §5).** An external-encrypted bucket is unreadable without
 this deployment's database *and* its master key. The ciphertext on the backend survives
@@ -177,12 +177,18 @@ unchanged:
 | a hex SHA-256 | boto3, aws CLI | forwards the body and the hash |
 | `UNSIGNED-PAYLOAD` | presigned URLs | forwards the body |
 | `STREAMING-UNSIGNED-PAYLOAD-TRAILER` | JS SDK v3 with flexible checksums | forwards the framing; the backend decodes it (an encrypted bucket decodes it here — it has to seal the plaintext) |
-| `STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-TRAILER]` | **AWS Java SDK**, some Go setups, anything over plain HTTP with chunked signing on | decodes the framing here |
+| `STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-TRAILER]` | **AWS Java SDK**, some Go setups, anything over plain HTTP with chunked signing on | verifies the chunk chain and decodes the framing here, in both data paths |
 
 One decoder reads that framing for both data paths — `gateway_auth::sigv4::chunked`,
-with the caller's chunk chain for the re-sign path and with none at all for the encrypted
-one. Two implementations of chunk framing would be two places for a divergence to become
-a security bug.
+with the caller's chunk chain when there is one and with none at all for unsigned
+framing — and one wrapper decides when a decoded byte may leave,
+`gateway_proxy::chunked_body`, in the two shapes the paths need: a body for the re-sign
+proxy, which forwards it, and a stream for the encrypted path, which seals it. Two
+implementations of either would be two places for a divergence to become a security bug.
+
+A presigned request is the one case still refused: its signature lives in the query
+string, AWS roots no chunk chain in one, and there would be nothing to verify the frames
+against.
 
 The last mode cannot be forwarded. Its body is `aws-chunked`-framed, and every chunk
 carries a signature chained from the caller's *seed* signature under the caller's own
@@ -190,9 +196,10 @@ signing key — which re-signing for the backend replaces, so the backend would 
 different chunk signatures and refuse a request the gateway had already admitted. So the
 gateway terminates that framing itself: it verifies the chain with the caller's key (the
 same integrity check the backend would have done), strips the framing, and forwards the
-payload at its decoded length with the framing headers removed.
+payload at its decoded length with the framing headers removed. An encrypted bucket runs
+the same verification and seals the payload instead of forwarding it.
 
-Two consequences worth knowing:
+Two consequences worth knowing, on the re-sign path:
 
 - The outbound request is `UNSIGNED-PAYLOAD`. A hash cannot be stated for bytes that have
   not arrived yet, and an object is not buffered to compute one; the payload is
@@ -205,19 +212,27 @@ Two consequences worth knowing:
 
 Verification is streaming: a chunk's bytes leave before that chunk's signature has been
 checked. What keeps that safe is the **held-back byte** — until the chain has verified to
-its end, the gateway keeps one decoded byte to itself, so the outbound body stays one byte
-short of the `Content-Length` the backend was promised. A backend therefore never holds a
-complete body, and so can never commit an object, whose chain has not verified; a failure
-leaves it with a short body and nothing stored, and the caller gets
-`SignatureDoesNotMatch` rather than a transport error.
+its end, the gateway keeps one decoded byte to itself, so what leaves stays one byte short
+of what storage was promised. A backend therefore never holds a complete body, and so can
+never commit an object, whose chain has not verified; a failure leaves it with a short
+body and nothing stored, and the caller gets `SignatureDoesNotMatch` rather than a
+transport error.
+
+On an encrypted bucket the same byte does the same job one layer down. One plaintext byte
+short is at least one *sealed chunk* short, so the backend's write cannot complete, so the
+index row that would make the object visible is never written. That ordering matters more
+here than on the re-sign path: what an unverified commit would produce is not a stray
+object on somebody's backend but a listed, readable object sealed under the bucket's key
+and recorded as this tenant's data.
 
 Without that byte the invariant has an end-of-stream hole, and the peer picks where it
 opens: flush the last payload byte without the CRLF that closes its chunk, and the object
 is committed while the signature that rejects it is still in flight. The same trick hides
-a bad final chunk or a bad trailer. `crates/gateway/tests/signed_chunked.rs` splits a
-stream at exactly that boundary and asserts the 403 with nothing stored;
-`tests/e2e/src/signed-chunked.e2e.ts` does it again, in two writes, against a real
-Garage.
+a bad final chunk or a bad trailer. `crates/gateway/tests/signed_chunked.rs` and
+`crates/gateway/tests/encrypted.rs` split a stream at exactly that boundary — for
+`PutObject` and for `UploadPart` — and assert the 403 with nothing stored and nothing
+indexed; `tests/e2e/src/{signed-chunked,encrypted}.e2e.ts` do it again, in two writes,
+against a real Garage and a real MinIO.
 
 ## Build and test
 

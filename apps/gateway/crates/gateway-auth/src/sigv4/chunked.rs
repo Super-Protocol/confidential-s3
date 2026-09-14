@@ -41,13 +41,14 @@
 //! body therefore fails verification, and the declared decoded length is enforced
 //! exactly — a caller cannot send more or fewer bytes than it signed for.
 //!
-//! Verification is streaming, so a chunk's bytes leave for the backend before that
-//! chunk's signature has been checked. Nothing unverified can be *committed*, because
-//! the caller of this decoder withholds the last decoded byte until
-//! [`ChunkedDecoder::is_complete`] — the whole chain, trailer included — says so.
-//! Until then the outbound body is one byte short of the `Content-Length` the backend
-//! was promised, so a backend cannot complete, and therefore cannot store, an object
-//! whose chain has not verified to its end. See `gateway_proxy::chunked_body`.
+//! Verification is streaming, so a chunk's bytes leave before that chunk's signature has
+//! been checked. Nothing unverified can be *committed*, because the caller of this
+//! decoder withholds the last decoded byte until [`ChunkedDecoder::is_complete`] — the
+//! whole chain, trailer included — says so. Until then what leaves is one byte short of
+//! what storage was promised: on the re-sign path, short of the `Content-Length` the
+//! backend was given; on the encrypted path, short of a whole sealed chunk, so the
+//! backend's write cannot complete and the index row that would make the object visible
+//! is never written. See `gateway_proxy::chunked_body`, which owns that rule for both.
 
 use http::request::Parts;
 use sha2::{Digest as _, Sha256};
@@ -231,11 +232,12 @@ enum Step {
 /// Feed it whatever arrives with [`decode`](Self::decode) — frame boundaries mean
 /// nothing to the framing — and call [`finish`](Self::finish) when the body ends.
 ///
-/// The two data paths meet here. [`SignedChunkedPayload::decoder`] builds the verifying
-/// form for the re-sign proxy; [`ChunkedDecoder::unsigned`] the plain framing stripper
-/// the encrypted path needs to reach the plaintext it has to seal. Sharing one parser is
-/// deliberate: two implementations of chunk framing would be two places for a
-/// divergence to become a security bug.
+/// The two data paths meet here, and each uses both forms.
+/// [`SignedChunkedPayload::decoder`] verifies the caller's chunk chain — the re-sign
+/// proxy forwards what it yields, the encrypted path seals it — while
+/// [`ChunkedDecoder::unsigned`] only strips framing nobody signed anything over. Sharing
+/// one parser is deliberate: two implementations of chunk framing would be two places
+/// for a divergence to become a security bug.
 pub struct ChunkedDecoder {
     /// `None` for unsigned framing: there is no chain, so there is nothing to verify
     /// and the per-chunk signature is not even required to be there.
