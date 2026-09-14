@@ -1,5 +1,15 @@
 import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
-import { createAccessKey, createInternalBucket, expect, s3Endpoint, test, uniqueName } from './fixtures';
+import { type EvidenceService, startEvidenceService, TOKENS } from '../../support/evidence-service';
+import {
+  createAccessKey,
+  createInternalBucket,
+  deploymentEvidenceSource,
+  expect,
+  mintAttestedCredentials,
+  s3Endpoint,
+  test,
+  uniqueName,
+} from './fixtures';
 
 /**
  * The policy editor of ADR-001 §8, judged by the thing that matters: whether the data
@@ -10,16 +20,31 @@ import { createAccessKey, createInternalBucket, expect, s3Endpoint, test, unique
  * form saved" would pass just as happily if the console generated a policy the gateway
  * could not read.
  *
- * The callers here are unattested, because the console has no way to issue a credential
- * carrying somebody's evidence token — the secret is derived from the access key, so the
- * two have to be minted together. Admitting an attested caller is covered against real
- * evidence in `tests/e2e/src/confinement.e2e.ts`, where the suite knows the salts; that
- * the generated Rego compiles at all is pinned by `contracts`' template fixture and the
- * gateway test that compiles it.
+ * The attested cases mint their caller's credential through the console too, which is
+ * the half of the flow that makes a confined key usable: the evidence token rides inside
+ * the access key and the secret is derived from it, so only the deployment that holds
+ * the salt can issue the pair. The evidence service is a stand-in
+ * (`tests/support/evidence-service.ts`), started in-process and named by the credential
+ * itself — nothing about it is configured into the stack. That the generated Rego
+ * compiles at all is pinned by `contracts`' template fixture and the gateway test that
+ * compiles it.
  */
 
-/** The digest the cases confine to. Any value works; callers need not come from a marketplace. */
+/**
+ * The digest the cases confine to — the one the stand-in service's `matching` token
+ * attests. Any value works; callers need not come from a marketplace.
+ */
 const DIGEST = 'sha256:9f2c4e1a';
+
+let evidence: EvidenceService;
+
+test.beforeAll(async () => {
+  evidence = await startEvidenceService();
+});
+
+test.afterAll(async () => {
+  await evidence?.close();
+});
 
 /** An S3 client for the credential the console issued. */
 function clientFor(credentials: { accessKey: string; secretKey: string }): S3Client {
@@ -151,4 +176,90 @@ test('removing confinement puts the key back to admitting any client', async ({ 
   await expect(page.getByText('not set')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Remove confinement' })).toHaveCount(0);
   expect(await status(client.send(new PutObjectCommand({ Bucket: bucket, Key: 'b.txt', Body: 'x' })))).toBe(200);
+});
+
+test('a credential minted for an attested caller is admitted where the plain one is refused', async ({ page }) => {
+  const { bucket, credentials: plain } = await grantedKey(page, 'attested');
+
+  await page.getByRole('tab', { name: 'Simple' }).click();
+  await page.getByLabel('Expected evidence digests').fill(DIGEST);
+  await page.getByRole('button', { name: 'Save policy' }).click();
+  await expect(page.getByText('Confinement policy saved.')).toBeVisible();
+
+  // The key's ordinary credential brings no evidence, and the policy now refuses it —
+  // which is the state that used to be a dead end: nothing in the console could issue a
+  // credential this key would admit.
+  expect(await status(clientFor(plain).send(new PutObjectCommand({ Bucket: bucket, Key: 'a.txt', Body: 'x' })))).toBe(
+    403,
+  );
+
+  await page.reload();
+  const attested = await mintAttestedCredentials(page, { token: TOKENS.matching, source: evidence.source });
+
+  // Same service account, same grants, same policy — admitted, because its envelope
+  // carries evidence the gateway fetched and the policy accepts.
+  expect(
+    await status(clientFor(attested).send(new PutObjectCommand({ Bucket: bucket, Key: 'a.txt', Body: 'x' }))),
+  ).toBe(200);
+  expect(await status(clientFor(attested).send(new GetObjectCommand({ Bucket: bucket, Key: 'a.txt' })))).toBe(200);
+
+  // And the plain credential is still the one it was: minting does not rotate the salt,
+  // so this is a denial by policy rather than a broken secret.
+  expect(await status(clientFor(plain).send(new GetObjectCommand({ Bucket: bucket, Key: 'a.txt' })))).toBe(403);
+});
+
+test('a minted credential whose evidence names another digest is refused', async ({ page }) => {
+  const { bucket } = await grantedKey(page, 'impostor');
+
+  await page.getByRole('tab', { name: 'Simple' }).click();
+  await page.getByLabel('Expected evidence digests').fill(DIGEST);
+  await page.getByRole('button', { name: 'Save policy' }).click();
+  await expect(page.getByText('Confinement policy saved.')).toBeVisible();
+
+  await page.reload();
+  const impostor = await mintAttestedCredentials(page, { token: TOKENS.impostor, source: evidence.source });
+
+  // Carrying evidence is not the same as carrying the right evidence: the console mints
+  // for whatever token it is given, and the policy is what decides.
+  expect(await status(clientFor(impostor).send(new GetObjectCommand({ Bucket: bucket, Key: 'a.txt' })))).toBe(403);
+});
+
+test('a minted credential fails closed when its evidence service is unreachable', async ({ page }) => {
+  const { bucket } = await grantedKey(page, 'failclosed');
+
+  await page.getByRole('tab', { name: 'Simple' }).click();
+  await page.getByLabel('Expected evidence digests').fill(DIGEST);
+  await page.getByRole('button', { name: 'Save policy' }).click();
+  await expect(page.getByText('Confinement policy saved.')).toBeVisible();
+
+  await page.reload();
+  // A source nothing listens on, and a token no other case uses: the gateway caches on
+  // the token *and* the source, so this really does reach a failing fetch.
+  const unreachable = await mintAttestedCredentials(page, {
+    token: 'tok-console-outage',
+    source: 'http://127.0.0.1:1/evidence/{token}',
+  });
+
+  expect(await status(clientFor(unreachable).send(new GetObjectCommand({ Bucket: bucket, Key: 'a.txt' })))).toBe(403);
+});
+
+test('the console refuses to mint without a token, and the API refuses a source it could not fetch', async ({
+  page,
+}) => {
+  await grantedKey(page, 'minting-input');
+
+  // The deployment names its cloud's evidence service and the form starts there, so the
+  // common case is a token and nothing else to fill in.
+  await expect(page.getByLabel('Evidence service')).toHaveValue(deploymentEvidenceSource());
+
+  // An empty token would mint the plain credential under a heading promising attestation.
+  await page.getByRole('button', { name: 'Mint credential' }).click();
+  await expect(page.getByText(/Paste the caller/)).toBeVisible();
+
+  // The secret is derived from the envelope, so a typo here cannot be corrected after
+  // the fact — only re-minted. It is worth refusing before the credential exists.
+  await page.getByLabel('Evidence token').fill(TOKENS.matching);
+  await page.getByLabel('Evidence service').fill('evidence.example/v1/{token}');
+  await page.getByRole('button', { name: 'Mint credential' }).click();
+  await expect(page.getByText(/absolute http\(s\) URL/)).toBeVisible();
 });

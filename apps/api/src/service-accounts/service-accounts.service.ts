@@ -1,15 +1,23 @@
 import { randomBytes } from 'node:crypto';
 import { buildCredentials } from '@confidential-s3/contracts';
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { QueryFailedError, Repository } from 'typeorm';
 import type { Principal } from '../auth/principal';
 import { ServiceAccount } from '../db/entities';
-import type { CreateServiceAccountDto, UpdateServiceAccountDto } from './dto/service-account.dto';
+import type {
+  CreateServiceAccountDto,
+  MintAttestedCredentialsDto,
+  UpdateServiceAccountDto,
+} from './dto/service-account.dto';
+import { assertEvidenceSource } from './evidence-source';
 import { type CredentialsView, type ServiceAccountView, toServiceAccountView } from './service-account.view';
 
 const UNIQUE_VIOLATION = '23505';
 const SALT_BYTES = 32;
+
+/** What an attested envelope carries beyond the service-account id. */
+type Evidence = { evidenceToken: string; evidenceSource?: string };
 
 @Injectable()
 export class ServiceAccountsService {
@@ -78,6 +86,29 @@ export class ServiceAccountsService {
     return this.withCredentials(await this.accounts.save(account), salt);
   }
 
+  /**
+   * Mint a credential carrying a caller's attestation evidence.
+   *
+   * `secret_key = HMAC-SHA256(salt, access_key)` and the token lives *inside* the access
+   * key (ADR-001 §2), so a holder of a plain credential cannot add its token and keep
+   * signing — the secret it has verifies only the envelope it was minted for. Only the
+   * control plane knows the salt, so only the control plane can mint the pair, which is
+   * what this is.
+   *
+   * The salt is untouched. One salt yields a different secret for every envelope, so an
+   * account can hand out an attested credential and the plain one it already issued at
+   * the same time; rotation is still the single act that invalidates both.
+   */
+  async mintAttested(principal: Principal, id: string, dto: MintAttestedCredentialsDto): Promise<CredentialsView> {
+    const account = await this.require(principal, id);
+
+    const evidenceToken = dto.evidenceToken.trim();
+    const evidenceSource = dto.evidenceSource?.trim() || undefined;
+    if (evidenceSource) assertEvidenceSource(evidenceSource);
+
+    return this.withCredentials(account, await this.saltOf(account.id), { evidenceToken, evidenceSource });
+  }
+
   async remove(principal: Principal, id: string): Promise<void> {
     const account = await this.require(principal, id);
     await this.accounts.remove(account);
@@ -95,11 +126,27 @@ export class ServiceAccountsService {
     return account;
   }
 
-  private withCredentials(account: ServiceAccount, salt: string): CredentialsView {
-    // No evidence token: the credential a service account is issued is an ordinary S3
-    // one. A confined caller adds its own token to the envelope, which is why the secret
-    // is bound to the access key rather than issued alongside it.
-    const { accessKey, secretKey } = buildCredentials({ saId: account.id }, salt);
+  /**
+   * Read the salt on its own. `salt` is `select: false`, so no ordinary read of a
+   * service account can leak it — including the `require` above, which is why minting
+   * against an existing salt needs this second query.
+   */
+  private async saltOf(id: string): Promise<string> {
+    const row = await this.accounts.findOne({ where: { id }, select: { id: true, salt: true } });
+    if (!row) {
+      // `require` just found it; a row that vanished in between is not a 404 to hand
+      // back as though the caller had asked for something that never existed.
+      throw new InternalServerErrorException(`service account ${id} disappeared while minting a credential`);
+    }
+    return row.salt;
+  }
+
+  /**
+   * Default: no evidence in the envelope, which is an ordinary S3 credential and what
+   * most service accounts should hold. `evidence` is passed only by {@link mintAttested}.
+   */
+  private withCredentials(account: ServiceAccount, salt: string, evidence?: Evidence): CredentialsView {
+    const { accessKey, secretKey } = buildCredentials({ saId: account.id, ...evidence }, salt);
     return { serviceAccount: toServiceAccountView(account), accessKey, secretKey };
   }
 
