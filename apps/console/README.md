@@ -51,8 +51,9 @@ holds two route handlers that stream a body in either direction, and upload uses
 | --- | --- |
 | `API_BASE_URL` | The control plane, as the console reaches it. Defaults to `http://localhost:3000/api`. Server-side only. |
 | `S3_PUBLIC_ENDPOINT` | The S3 endpoint shown to users on the overview, so they can point a client at it. Optional. |
+| `EVIDENCE_SOURCE_URL` | This cloud's evidence service, pre-filled into the attested-credential form. Optional, and editable there — a caller may attest somewhere else. |
 
-Neither is `NEXT_PUBLIC_`: that would bake them into the client bundle at build time and
+None of these is `NEXT_PUBLIC_`: that would bake them into the client bundle at build time and
 make one image unusable across two deployments.
 
 ## Deployment
@@ -67,6 +68,10 @@ the API as well is fine — nothing here depends on the browser being able to re
 
 ## Extension points
 
+- **Attested credentials** (ADR-001 §2, SUP-126). `components/service-accounts/attested-credential-card.tsx`
+  mints a credential whose access-key envelope carries a caller's evidence token. It sits
+  beside the policy editor because the two are halves of one decision: a confined key
+  with no attested credential admits nobody.
 - **Confinement policy editor** (ADR-001 §8, SUP-123). `components/service-accounts/confinement-card.tsx`
   reads the policy the API already serves and states what it means; the simple-mode digest
   form and the Rego editor land in that card.

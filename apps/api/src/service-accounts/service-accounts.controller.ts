@@ -4,7 +4,12 @@ import type { Principal } from '../auth/principal';
 import { ConfinementService } from './confinement.service';
 import { SetConfinementDto } from './dto/confinement.dto';
 import { GrantParams, ServiceAccountParams } from './dto/params.dto';
-import { CreateServiceAccountDto, SetGrantDto, UpdateServiceAccountDto } from './dto/service-account.dto';
+import {
+  CreateServiceAccountDto,
+  MintAttestedCredentialsDto,
+  SetGrantDto,
+  UpdateServiceAccountDto,
+} from './dto/service-account.dto';
 import { GrantsService } from './grants.service';
 import type { ConfinementView, CredentialsView, GrantView, ServiceAccountView } from './service-account.view';
 import { ServiceAccountsService } from './service-accounts.service';
@@ -59,6 +64,24 @@ export class ServiceAccountsController {
   @HttpCode(HttpStatus.OK)
   rotateKey(@CurrentUser() principal: Principal, @Param() params: ServiceAccountParams): Promise<CredentialsView> {
     return this.accounts.rotateKey(principal, params.id);
+  }
+
+  /**
+   * Mint an additional credential whose envelope carries a caller's evidence token.
+   *
+   * Not a rotation: the salt is untouched, so credentials already issued for this
+   * account keep working. What it hands back is a second, narrower key for the same
+   * account — narrower because a confinement policy can admit it and refuse the plain
+   * one, which is the point of the whole flow.
+   */
+  @Post(':id/credentials')
+  @HttpCode(HttpStatus.OK)
+  mintAttested(
+    @CurrentUser() principal: Principal,
+    @Param() params: ServiceAccountParams,
+    @Body() dto: MintAttestedCredentialsDto,
+  ): Promise<CredentialsView> {
+    return this.accounts.mintAttested(principal, params.id, dto);
   }
 
   @Get(':id/grants')

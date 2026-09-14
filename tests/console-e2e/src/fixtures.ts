@@ -24,6 +24,15 @@ export const test = base.extend<Record<never, never>>({
 
 export { expect };
 
+/** What `run.sh` gave the console as its deployment's evidence service. */
+export function deploymentEvidenceSource(): string {
+  const source = process.env.CONSOLE_E2E_EVIDENCE_SOURCE;
+  if (!source) {
+    throw new Error('CONSOLE_E2E_EVIDENCE_SOURCE is not set — run this suite through tests/console-e2e/run.sh');
+  }
+  return source;
+}
+
 /** The gateway's S3 endpoint, for the cases that check a policy the console just wrote. */
 export function s3Endpoint(): string {
   const endpoint = process.env.CONSOLE_E2E_S3_ENDPOINT;
@@ -33,20 +42,15 @@ export function s3Endpoint(): string {
   return endpoint;
 }
 
+export type IssuedCredentials = { accessKey: string; secretKey: string };
+
 /**
- * Create an access key through the UI and return the credentials the dialog shows once.
+ * Read the display-once dialog and dismiss it.
  *
  * The secret exists nowhere else — only the salt is stored — so every case that needs to
- * sign a request has to capture it here.
+ * sign a request has to capture it the moment it is minted, whichever flow minted it.
  */
-export async function createAccessKey(page: Page, name: string): Promise<{ accessKey: string; secretKey: string }> {
-  await page.goto('/service-accounts');
-  await page.getByRole('button', { name: 'New access key' }).click();
-
-  const form = page.getByRole('dialog');
-  await form.getByLabel('Name', { exact: true }).fill(name);
-  await form.getByRole('button', { name: 'Create', exact: true }).click();
-
+export async function captureIssuedCredentials(page: Page): Promise<IssuedCredentials> {
   const shown = page.getByRole('dialog').filter({ hasText: 'Copy the secret key now' });
   await expect(shown).toBeVisible();
   const accessKey = await shown.getByTestId('access-key').innerText();
@@ -54,6 +58,36 @@ export async function createAccessKey(page: Page, name: string): Promise<{ acces
   await shown.getByRole('button', { name: 'I have copied it' }).click();
 
   return { accessKey, secretKey };
+}
+
+/** Create an access key through the UI and return the credentials the dialog shows once. */
+export async function createAccessKey(page: Page, name: string): Promise<IssuedCredentials> {
+  await page.goto('/service-accounts');
+  await page.getByRole('button', { name: 'New access key' }).click();
+
+  const form = page.getByRole('dialog');
+  await form.getByLabel('Name', { exact: true }).fill(name);
+  await form.getByRole('button', { name: 'Create', exact: true }).click();
+
+  return captureIssuedCredentials(page);
+}
+
+/**
+ * Mint a credential carrying a caller's evidence, from the account's own page.
+ *
+ * The caller has to be on that page already: this is the other half of the confinement
+ * flow and the card sits beside the policy editor, which is where a case that uses it
+ * has just been.
+ */
+export async function mintAttestedCredentials(
+  page: Page,
+  evidence: { token: string; source: string },
+): Promise<IssuedCredentials> {
+  await page.getByLabel('Evidence token').fill(evidence.token);
+  await page.getByLabel('Evidence service').fill(evidence.source);
+  await page.getByRole('button', { name: 'Mint credential' }).click();
+
+  return captureIssuedCredentials(page);
 }
 
 /** Create a bucket through the UI and return to its page. */
