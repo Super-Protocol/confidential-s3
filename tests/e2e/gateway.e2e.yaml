@@ -17,3 +17,12 @@ encryption:
   # chunk and the range arithmetic is never exercised. 64 KiB is the configured minimum
   # and makes a 5 MiB multipart part eighty chunks, which is the point.
   chunk_size: 65536
+
+evidence:
+  # The stand-in evidence service (`tests/support/evidence-service.ts`) is on loopback and
+  # has no certificate, and the SSRF guard refuses both by default (SUP-127). Naming it —
+  # rather than setting `allow_private_addresses` — is what keeps the guard live for every
+  # *other* loopback source, which is what `confinement.e2e.ts` asserts on. The port is
+  # fixed there because this file names it.
+  allow_http: true
+  allowed_hosts: ['127.0.0.1:59120']

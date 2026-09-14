@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use gateway_auth::evidence::SourceGuard;
 use gateway_core::{GatewayError, MasterKey};
 use gateway_proxy::InternalEngine;
 
@@ -168,6 +169,29 @@ pub struct EvidenceConfig {
     pub ttl_seconds: u64,
     pub max_entries: u64,
     pub timeout_seconds: u64,
+    /// Accept `http://` evidence sources as well as `https://`.
+    ///
+    /// Off in a deployment. The evidence document is what decides whether a caller is
+    /// admitted, and over plain HTTP anyone on the path writes it. On for the end-to-end
+    /// suites, whose stand-in evidence service has no certificate.
+    pub allow_http: bool,
+    /// Accept an evidence source that resolves to a loopback, link-local, private or
+    /// otherwise non-public address.
+    ///
+    /// Off in a deployment: this is the SSRF guard (SUP-127). The source is
+    /// caller-supplied by design (ADR-001 §2), so with this on an authenticated caller
+    /// can point the gateway's own HTTP client at the cloud metadata service or at
+    /// anything else the confidential environment can reach. Prefer naming the internal
+    /// host in `allowed_hosts` over turning this on.
+    pub allow_private_addresses: bool,
+    /// The only evidence sources this deployment will dereference, as `host` or
+    /// `host:port` entries. Empty means any public host.
+    ///
+    /// The stricter posture: with entries here, a caller cannot name an endpoint the
+    /// operator did not. An entry also overrides the address check above — listing
+    /// `evidence.internal:8443` is how an operator says their evidence service really is
+    /// on the internal network, without opening every other internal address with it.
+    pub allowed_hosts: Vec<String>,
 }
 
 impl Default for EvidenceConfig {
@@ -177,6 +201,9 @@ impl Default for EvidenceConfig {
             ttl_seconds: 300,
             max_entries: 10_000,
             timeout_seconds: 5,
+            allow_http: false,
+            allow_private_addresses: false,
+            allowed_hosts: Vec::new(),
         }
     }
 }
@@ -184,6 +211,14 @@ impl Default for EvidenceConfig {
 impl EvidenceConfig {
     pub fn ttl(&self) -> Duration {
         Duration::from_secs(self.ttl_seconds)
+    }
+
+    /// What the evidence client is allowed to dial.
+    pub fn guard(&self) -> Result<SourceGuard, GatewayError> {
+        SourceGuard::strict()
+            .allow_http(self.allow_http)
+            .allow_private_addresses(self.allow_private_addresses)
+            .with_allowed_hosts(&self.allowed_hosts)
     }
 }
 
@@ -316,6 +351,10 @@ impl Config {
                 MIN_CHUNK_SIZE, MAX_CHUNK_SIZE, self.encryption.chunk_size
             )));
         }
+
+        // Same reason: a malformed `evidence.allowed_hosts` entry would otherwise become
+        // an allowlist that refuses every caller, first noticed by a confined tenant.
+        self.evidence.guard()?;
 
         Ok(ResolvedConfig {
             server: self.server.clone(),
@@ -529,5 +568,60 @@ master_key: 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
             Config::from_yaml("server: [unclosed"),
             Err(GatewayError::Config(_))
         ));
+    }
+
+    #[test]
+    fn the_evidence_guard_defaults_to_refusing_the_deployments_own_network() {
+        // A file that says nothing about evidence gets the strict posture, not the
+        // permissive one the port arrived with (SUP-127).
+        let env: HashMap<String, String> = HashMap::new();
+        let resolved = Config::from_yaml(FULL)
+            .unwrap()
+            .resolve(&|name| env.get(name).cloned())
+            .unwrap();
+
+        assert!(!resolved.evidence.allow_http);
+        assert!(!resolved.evidence.allow_private_addresses);
+        assert!(resolved.evidence.allowed_hosts.is_empty());
+
+        let guard = resolved.evidence.guard().unwrap();
+        assert!(guard
+            .check("http://169.254.169.254/latest/meta-data/x")
+            .is_err());
+        assert!(guard
+            .check("https://evidence.example/v1/evidence/x")
+            .is_ok());
+    }
+
+    #[test]
+    fn the_evidence_relaxations_are_read_from_the_file() {
+        let yaml =
+            format!("{FULL}evidence:\n  allow_http: true\n  allowed_hosts: ['127.0.0.1:59120']\n");
+        let env: HashMap<String, String> = HashMap::new();
+        let resolved = Config::from_yaml(&yaml)
+            .unwrap()
+            .resolve(&|name| env.get(name).cloned())
+            .unwrap();
+
+        let guard = resolved.evidence.guard().unwrap();
+        assert!(guard.check("http://127.0.0.1:59120/evidence/x").is_ok());
+        // The relaxation is exactly as wide as it was written: another port on the same
+        // loopback host is still a refused source.
+        assert!(guard.check("http://127.0.0.1:59121/evidence/x").is_err());
+        assert!(guard.check("http://169.254.169.254/x").is_err());
+    }
+
+    #[test]
+    fn a_malformed_evidence_allowlist_is_refused_at_startup() {
+        // Otherwise it is an allowlist matching nothing: every confined account starts
+        // denying every caller, and the file that did it looks fine.
+        let yaml = format!("{FULL}evidence:\n  allowed_hosts: ['https://evidence.example/v1']\n");
+        let env: HashMap<String, String> = HashMap::new();
+        let err = Config::from_yaml(&yaml)
+            .unwrap()
+            .resolve(&|name| env.get(name).cloned())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("evidence.allowed_hosts"), "{err}");
     }
 }

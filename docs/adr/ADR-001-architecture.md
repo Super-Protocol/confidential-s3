@@ -143,6 +143,13 @@ late link in the chain could fail it. (SUP-125; `apps/gateway/README.md` has the
 - Where evidence comes from is the caller's problem by design: the credential's embedded
   `evidence_source` URL is dereferenced by the gateway; the resulting document is matched against
   the policy. Deny on fetch failure whenever a confinement policy is set.
+- That URL being caller-supplied makes the fetch an SSRF surface, so what the gateway will dial is
+  bounded (SUP-127): public HTTPS only, no source resolving into the deployment's own network
+  (loopback, link-local — the cloud metadata service — private or CGNAT), no credentials in the
+  URL, no redirects followed. An operator may name an explicit `evidence.allowed_hosts` allowlist,
+  which is the stricter posture and the way to permit an evidence service that really is on an
+  internal address. A refused source is a fetch failure and takes the rule above: denied for a
+  confined account, ignored for an unconfined one.
 
 ### 9. Repository conventions
 

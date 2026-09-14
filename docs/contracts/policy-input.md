@@ -67,7 +67,10 @@ field is guaranteed: callers need not come from the marketplace.
 purpose:
 
 - the credential carried no evidence token at all;
-- it carried one the gateway could not dereference.
+- it carried one the gateway could not dereference — the service was unreachable or refused
+  the token, or the `evidence_source` it named is one this gateway will not dial at all
+  (SUP-127: the source is caller-supplied, so it is bounded to public HTTPS outside the
+  deployment's own network, or to `evidence.allowed_hosts` where the operator set one).
 
 Either way there is nothing to check, so a confined grant denies. The second case is also
 refused before evaluation, with the reason in the gateway's log — ADR-001 §8: *deny on
@@ -126,5 +129,6 @@ rejects such a pattern at the API too, so the console cannot save one.
 | The built-in model | `contracts/policy/s3.rego` |
 | Evaluation, and deny-on-failure | `apps/gateway/crates/gateway-policy/src/engine.rs` |
 | Deny on evidence-fetch failure | `apps/gateway/crates/gateway/src/server.rs` |
+| What an `evidence_source` may be | `apps/gateway/crates/gateway-auth/src/evidence/guard.rs` |
 | Simple-mode schema | `contracts/policy/conditions.schema.json` |
 | Where the policy is stored | [control-plane-state.md](control-plane-state.md) |
