@@ -6,6 +6,8 @@
 
 pub mod cache;
 pub mod client;
+pub mod guard;
 
 pub use cache::EvidenceCache;
 pub use client::{EvidenceClient, HttpEvidenceClient};
+pub use guard::SourceGuard;
