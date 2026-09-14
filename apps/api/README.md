@@ -100,6 +100,7 @@ readiness checks the database, liveness does not.
 | GET/POST | `/service-accounts` | any | POST returns the credentials, once |
 | GET/PATCH/DELETE | `/service-accounts/:id` | any | |
 | POST | `/service-accounts/:id/keys` | any | rotate; the old secret stops working at once |
+| POST | `/service-accounts/:id/credentials` | any | mint an attested credential; the salt is untouched, so existing ones keep working |
 | GET | `/service-accounts/:id/grants` | any | |
 | PUT/DELETE | `/service-accounts/:id/grants/:bucketId` | any | PUT is an upsert |
 | GET/PUT/DELETE | `/service-accounts/:id/policy` | any | 404 while unconfined, which is the default |

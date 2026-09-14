@@ -80,6 +80,83 @@ describe('service accounts', () => {
     expect(deriveSecretKey(created.accessKey, after.salt)).toBe(created.secretKey);
   });
 
+  describe('minting for an attested caller', () => {
+    const mint = (id: string, body: unknown) =>
+      harness.http().post(`/api/service-accounts/${id}/credentials`).set(auth()).send(body);
+
+    it('packs the evidence into the envelope and derives the secret from it', async () => {
+      const { body: plain } = await createAccount();
+      const id = plain.serviceAccount.id;
+
+      const { body: attested } = await mint(id, {
+        evidenceToken: 'tok-abc',
+        evidenceSource: 'https://evidence.example/v1/{token}',
+      }).expect(200);
+
+      expect(decodeAccessKey(attested.accessKey)).toEqual({
+        saId: id,
+        evidenceToken: 'tok-abc',
+        evidenceSource: 'https://evidence.example/v1/{token}',
+      });
+
+      // The whole reason this is a control-plane endpoint: the secret is bound to the
+      // envelope, so the holder of the plain credential could not have produced it.
+      const [row] = await harness.dataSource.query('SELECT salt FROM service_accounts WHERE id = $1', [id]);
+      expect(deriveSecretKey(attested.accessKey, row.salt)).toBe(attested.secretKey);
+      expect(attested.secretKey).not.toBe(plain.secretKey);
+    });
+
+    it('leaves the salt alone, so the plain credential keeps working', async () => {
+      const { body: plain } = await createAccount();
+      const id = plain.serviceAccount.id;
+      const [before] = await harness.dataSource.query('SELECT salt FROM service_accounts WHERE id = $1', [id]);
+
+      await mint(id, { evidenceToken: 'tok-abc' }).expect(200);
+
+      const [after] = await harness.dataSource.query('SELECT salt FROM service_accounts WHERE id = $1', [id]);
+      expect(after.salt).toBe(before.salt);
+      expect(deriveSecretKey(plain.accessKey, after.salt)).toBe(plain.secretKey);
+    });
+
+    it('omits the source when none is given, leaving the gateway its own default', async () => {
+      const { body: plain } = await createAccount();
+      const { body: attested } = await mint(plain.serviceAccount.id, { evidenceToken: 'tok-abc' }).expect(200);
+
+      expect(decodeAccessKey(attested.accessKey)).toEqual({
+        saId: plain.serviceAccount.id,
+        evidenceToken: 'tok-abc',
+      });
+    });
+
+    it('refuses a token that is missing or empty, and a source that could never be fetched', async () => {
+      const { body: plain } = await createAccount();
+      const id = plain.serviceAccount.id;
+
+      await mint(id, {}).expect(400);
+      await mint(id, { evidenceToken: '' }).expect(400);
+      // Whitespace gets past `@IsNotEmpty` and would otherwise mint an envelope carrying
+      // an empty token — which the gateway reads as evidence, and can never resolve.
+      await mint(id, { evidenceToken: '   ' }).expect(400);
+      // A typo cannot be corrected after the fact — the secret is derived from the
+      // envelope — so it is worth refusing here rather than as a 403 from the data plane.
+      await mint(id, { evidenceToken: 'tok-abc', evidenceSource: 'evidence.example/v1' }).expect(400);
+      await mint(id, { evidenceToken: 'tok-abc', evidenceSource: 'file:///etc/passwd' }).expect(400);
+    });
+
+    it('will not mint for an account of another workspace', async () => {
+      const [other] = await harness.dataSource.query(
+        `INSERT INTO workspaces (name, slug) VALUES ('Other', 'other-mint') RETURNING id`,
+      );
+      const [theirs] = await harness.dataSource.query(
+        `INSERT INTO service_accounts (workspace_id, name, salt, enabled, key_issued_at)
+         VALUES ($1, 'theirs', 'salt', true, now()) RETURNING id`,
+        [other.id],
+      );
+
+      await mint(theirs.id, { evidenceToken: 'tok-abc' }).expect(404);
+    });
+  });
+
   it('refuses a duplicate name within the workspace', async () => {
     await createAccount('robot');
     await harness.http().post('/api/service-accounts').set(auth()).send({ name: 'robot' }).expect(409);

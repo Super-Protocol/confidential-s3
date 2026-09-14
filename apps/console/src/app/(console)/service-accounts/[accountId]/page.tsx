@@ -6,10 +6,12 @@ import { notFound } from 'next/navigation';
 import { ConfirmAction } from '../../../../components/confirm-action';
 import { PageHeader } from '../../../../components/page-header';
 import { deleteAccountAction, setAccountEnabledAction } from '../../../../components/service-accounts/actions';
+import { AttestedCredentialCard } from '../../../../components/service-accounts/attested-credential-card';
 import { ConfinementCard } from '../../../../components/service-accounts/confinement-card';
 import { GrantsEditor } from '../../../../components/service-accounts/grants-editor';
 import { RotateKeyButton } from '../../../../components/service-accounts/rotate-key-button';
 import { ApiError, api } from '../../../../lib/api';
+import { defaultEvidenceSource } from '../../../../lib/deployment';
 import { formatDate } from '../../../../lib/format';
 import type { Bucket, ServiceAccount } from '../../../../lib/types';
 
@@ -94,9 +96,20 @@ export default async function ServiceAccountPage({ params }: PageProps) {
           <GrantsEditor accountId={account.id} buckets={buckets} grants={account.grants} />
         </section>
 
+        {/*
+          The policy and the credential that satisfies it are halves of one decision:
+          confining a key without minting an attested credential for it locks every
+          caller out, and the reverse issues evidence nothing consults. They sit together
+          so neither is done alone by accident.
+        */}
         <section className="flex flex-col gap-3">
           <h2 className="font-semibold text-sm">Confinement</h2>
           <ConfinementCard accountId={account.id} confinement={account.confinement} />
+          <AttestedCredentialCard
+            accountId={account.id}
+            defaultEvidenceSource={defaultEvidenceSource()}
+            confined={account.confinement !== null}
+          />
         </section>
       </div>
     </>

@@ -8,11 +8,13 @@
 #   docker build -f console.dockerfile -t confidential-s3-console .
 #   docker run --rm -p 4300:4300 \
 #     -e API_BASE_URL=http://api:3000/api \
-#     -e S3_PUBLIC_ENDPOINT=https://s3.example.com confidential-s3-console
+#     -e S3_PUBLIC_ENDPOINT=https://s3.example.com \
+#     -e EVIDENCE_SOURCE_URL=https://cloud.example/evidence/{token} confidential-s3-console
 #
 # The build takes no configuration. The console is a back-end-for-front-end: the
-# browser only ever talks to this server, which reads `API_BASE_URL` and
-# `S3_PUBLIC_ENDPOINT` from its environment per request — so **one published
+# browser only ever talks to this server, which reads `API_BASE_URL`,
+# `S3_PUBLIC_ENDPOINT` and `EVIDENCE_SOURCE_URL` from its environment per
+# request — so **one published
 # digest serves any hostname**, which is what lets a listing pin the image and
 # still let the customer choose their own address at deploy time.
 

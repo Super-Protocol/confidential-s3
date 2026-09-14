@@ -50,6 +50,38 @@ export async function rotateKeyAction(previous: FormState, formData: FormData): 
   return succeeded(previous, credentials);
 }
 
+/**
+ * Mint a second credential for the same key, carrying a caller's evidence token.
+ *
+ * Not a rotation — the credentials already in use keep working. It exists because the
+ * secret is derived from the access key and the token rides inside it (ADR-001 §2): a
+ * caller cannot add its own evidence to a credential it holds, so the control plane has
+ * to mint the pair together. Like every other minting path, the secret comes back once.
+ */
+export async function mintAttestedCredentialsAction(previous: FormState, formData: FormData): Promise<FormState> {
+  const id = String(formData.get('accountId') ?? '');
+  const evidenceToken = String(formData.get('evidenceToken') ?? '').trim();
+  const evidenceSource = String(formData.get('evidenceSource') ?? '').trim();
+
+  if (!evidenceToken) {
+    // Without a token the envelope is the plain credential the key already has, minted
+    // under a heading that promises attestation. Refuse rather than issue that.
+    return failed(previous, null, 'Paste the caller’s evidence token.');
+  }
+
+  let credentials: Credentials;
+  try {
+    credentials = await api<Credentials>(`/service-accounts/${id}/credentials`, {
+      method: 'POST',
+      body: { evidenceToken, evidenceSource: evidenceSource || undefined },
+    });
+  } catch (error) {
+    return failed(previous, error, 'The attested credential could not be minted.');
+  }
+
+  return succeeded(previous, credentials);
+}
+
 export async function setAccountEnabledAction(previous: FormState, formData: FormData): Promise<FormState> {
   const id = String(formData.get('accountId') ?? '');
   const enabled = formData.get('enabled') === 'true';

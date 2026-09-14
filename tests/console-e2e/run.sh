@@ -26,6 +26,11 @@ API_PORT="${CONSOLE_E2E_API_PORT:-3010}"
 GATEWAY_PORT=59110
 
 export CONSOLE_E2E_ADMIN_EMAIL="${CONSOLE_E2E_ADMIN_EMAIL:-admin@example.com}"
+# What a deployment would name as its cloud's evidence service, pre-filled into the
+# attested-credential form. Deliberately not the stand-in service the confinement cases
+# start: those name their own source in the credential, and one case checks that this is
+# what the field offers before anybody edits it.
+export CONSOLE_E2E_EVIDENCE_SOURCE="${CONSOLE_E2E_EVIDENCE_SOURCE:-https://evidence.console-e2e.invalid/v1/{token}}"
 export CONSOLE_E2E_BOOTSTRAP_TOKEN="${CONSOLE_E2E_BOOTSTRAP_TOKEN:-console-e2e-bootstrap-token}"
 # 32 bytes. Only ever used here; a deployment generates its own as a marketplace parameter.
 MASTER_KEY="Y29uc29sZS1lMmUtbWFzdGVyLWtleS0zMi1ieXRlcyE="
@@ -178,6 +183,7 @@ PORT="${CONSOLE_E2E_CONSOLE_PORT}" \
 HOSTNAME=127.0.0.1 \
 API_BASE_URL="http://127.0.0.1:${API_PORT}/api" \
 S3_PUBLIC_ENDPOINT="http://127.0.0.1:${GATEWAY_PORT}" \
+EVIDENCE_SOURCE_URL="${CONSOLE_E2E_EVIDENCE_SOURCE}" \
   node "${STANDALONE}/server.js" >"${LOG_DIR}/console.log" 2>&1 &
 PIDS+=($!)
 wait_for 'the console' 90 curl -fsS "http://127.0.0.1:${CONSOLE_E2E_CONSOLE_PORT}/login"
