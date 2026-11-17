@@ -1,6 +1,6 @@
 # The stateful pieces the data plane sits in front of. Brought up by `run.sh`, which also
-# bootstraps Garage, creates the external buckets in MinIO and seeds the control-plane
-# relations.
+# bootstraps both Garages, creates the external buckets on the external one and seeds the
+# control-plane relations.
 #
 # All of them bind to high, non-default ports so that running the suite never collides
 # with a Postgres or an S3 a developer already has running.
@@ -42,19 +42,17 @@ services:
   # directly to prove that existing content is readable through the gateway as-is, and
   # reads from it directly to prove that an external bucket's bytes really left.
   #
-  # quay.io, not Docker Hub: MinIO's Hub repository is no longer publicly pullable.
-  minio:
-    image: quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z
-    command: server /data
-    environment:
-      MINIO_ROOT_USER: '${E2E_MINIO_ACCESS_KEY:-external-root}'
-      MINIO_ROOT_PASSWORD: '${E2E_MINIO_SECRET_KEY:-external-root-secret}'
+  # A second Garage rather than a MinIO: MinIO has withdrawn public image distribution —
+  # first from Docker Hub, then from quay.io, which now answers 401 to anonymous pulls
+  # (SUP-761) — and the suite needs nothing MinIO-specific from the stand-in, only plain
+  # path-style S3 with static credentials. `run.sh` gives it its own storage layout and
+  # imports the `E2E_EXTERNAL_*` credentials into it.
+  external-s3:
+    image: dxflrs/garage:v1.0.1
+    volumes:
+      - ./garage/external.toml:/etc/garage.toml:ro
     ports:
-      - '${E2E_MINIO_PORT:-59000}:9000'
-    healthcheck:
-      test: ['CMD', 'mc', 'ready', 'local']
-      interval: 1s
-      timeout: 3s
-      retries: 40
+      - '${E2E_EXTERNAL_PORT:-59000}:3900'
     tmpfs:
-      - /data
+      - /var/lib/garage/meta
+      - /var/lib/garage/data

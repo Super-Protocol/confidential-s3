@@ -46,7 +46,7 @@ apps/api         NestJS control plane; owns the PostgreSQL schema
 apps/console     Next.js console, on the @confidential-router/ui design system
 libs/ui          that design system, vendored — see its README before editing
 contracts/       formats shared across languages: Rego model, JSON schemas, test vectors
-tests/e2e        the AWS SDK against the real gateway, Garage, MinIO and PostgreSQL
+tests/e2e        the AWS SDK against the real gateway, two Garages and PostgreSQL
 tests/images     the three published container images, as a stack
 deploy/          what a deployment needs and the source tree does not
 docs/adr/        accepted architecture decisions

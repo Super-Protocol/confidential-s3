@@ -4,7 +4,7 @@
  * Everything here goes through SigV4 verification, the policy decision and the re-sign
  * proxy, and lands in real storage — a real Garage for an internal bucket (including the
  * bucket itself, which does not exist in the engine until the first request touches it),
- * and a real MinIO standing in for somebody else's S3 for an external one.
+ * and a second real Garage standing in for somebody else's S3 for an external one.
  *
  * The whole file runs once per served bucket mode. That is the claim external mode has
  * to meet: the same suite, the same assertions, a different backend.
