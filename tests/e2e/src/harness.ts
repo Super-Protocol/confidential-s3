@@ -77,7 +77,7 @@ export const EXPECTED_DIGEST = 'sha256:9f2c4e1a';
 
 export const REGION = 'us-east-1';
 
-function endpoint(name: 'E2E_ENDPOINT' | 'E2E_GARAGE_ENDPOINT' | 'E2E_MINIO_ENDPOINT'): string {
+function endpoint(name: 'E2E_ENDPOINT' | 'E2E_GARAGE_ENDPOINT' | 'E2E_EXTERNAL_ENDPOINT'): string {
   const value = process.env[name];
   if (!value) {
     throw new Error(`${name} is not set — run this suite through tests/e2e/run.sh`);
@@ -144,11 +144,11 @@ export function engineClient(): S3Client {
 export function backendClient(): S3Client {
   return new S3Client({
     region: 'us-east-1',
-    endpoint: endpoint('E2E_MINIO_ENDPOINT'),
+    endpoint: endpoint('E2E_EXTERNAL_ENDPOINT'),
     forcePathStyle: true,
     credentials: {
-      accessKeyId: process.env.E2E_MINIO_ACCESS_KEY ?? '',
-      secretAccessKey: process.env.E2E_MINIO_SECRET_KEY ?? '',
+      accessKeyId: process.env.E2E_EXTERNAL_ACCESS_KEY ?? '',
+      secretAccessKey: process.env.E2E_EXTERNAL_SECRET_KEY ?? '',
     },
   });
 }
