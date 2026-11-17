@@ -12,3 +12,17 @@ database:
 
 internal_engine:
   region: garage
+
+evidence:
+  # The stand-in evidence service (`tests/support/evidence-service.ts`) is on loopback and
+  # has no certificate, and the SSRF guard refuses both by default (SUP-127). Naming it —
+  # rather than setting `allow_private_addresses` — is what keeps the guard live for every
+  # *other* loopback source, which is what `confinement.spec.ts` asserts on: the
+  # fail-closed case mints against `127.0.0.1:1` and must still be refused. The port is
+  # fixed there because this file names it.
+  #
+  # Keep this in step with `tests/e2e/gateway.e2e.yaml`: both suites drive the same
+  # stand-in, so a change to the evidence posture has to land in both files or one of
+  # them goes red (SUP-137).
+  allow_http: true
+  allowed_hosts: ['127.0.0.1:59120']

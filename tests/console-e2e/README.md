@@ -30,8 +30,9 @@ views come from.
 
 ## Layout
 
-- `run.sh` — the bring-up. Ports are high and fixed so this suite and `tests/e2e` can run
-  at once; logs land in `logs/` and are printed on failure.
+- `run.sh` — the bring-up. Ports are high and fixed so this suite and `tests/e2e` keep out
+  of each other's way; logs land in `logs/` and are printed on failure. The one thing they
+  cannot both hold at once is the stand-in evidence service's `59120` (below).
 - `bootstrap.setup.ts` — redeems the deployment's bootstrap token through the UI and saves
   the session every other spec runs with. It is the suite's setup because it is also the
   only way into a fresh deployment: if it fails, nothing else can run, which is exactly
@@ -39,5 +40,12 @@ views come from.
 - `fixtures.ts` — the shared session, and `uniqueName` — every case shares one deployment
   and a bucket name is unique across the whole of it, so fixed names would make the second
   run fail for a reason that has nothing to do with the code.
+- `gateway.console-e2e.yaml` — the gateway's config. Its `evidence:` block relaxes the
+  SSRF guard for the one loopback host the stand-in attestation service listens on, and
+  **has to stay in step with `tests/e2e/gateway.e2e.yaml`**: the two suites share
+  `tests/support/evidence-service.ts`, so a change to the evidence posture that lands in
+  only one config turns the other suite red. That is exactly how SUP-127 left this suite
+  broken on `develop` until SUP-137 — the guard was doing its job, and only the data
+  plane's config had been told about the stand-in.
 
 One worker, serially: one deployment, one workspace, one bucket namespace.
