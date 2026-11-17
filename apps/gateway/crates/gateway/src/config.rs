@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use gateway_auth::evidence::SourceGuard;
+use gateway_auth::evidence::{SourceGuard, DEFAULT_MAX_BODY_BYTES};
 use gateway_core::{GatewayError, MasterKey};
 use gateway_proxy::InternalEngine;
 
@@ -184,6 +184,14 @@ pub struct EvidenceConfig {
     /// anything else the confidential environment can reach. Prefer naming the internal
     /// host in `allowed_hosts` over turning this on.
     pub allow_private_addresses: bool,
+    /// How much of an evidence response this gateway will read, in bytes.
+    ///
+    /// The evidence source is caller-supplied (ADR-001 §2), so the endpoint that decides
+    /// where the request goes also decides how much comes back. Without a ceiling one
+    /// request can hold the gateway's memory and a connection for as long as
+    /// `timeout_seconds` allows, as often as a caller repeats it. An attestation
+    /// document is a few KiB; the default is far above that and far below a problem.
+    pub max_body_bytes: usize,
     /// The only evidence sources this deployment will dereference, as `host` or
     /// `host:port` entries. Empty means any public host.
     ///
@@ -203,6 +211,7 @@ impl Default for EvidenceConfig {
             timeout_seconds: 5,
             allow_http: false,
             allow_private_addresses: false,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             allowed_hosts: Vec::new(),
         }
     }
@@ -250,6 +259,10 @@ const MIN_CHUNK_SIZE: u32 = 64 * 1024;
 /// The largest. A chunk is the unit a range GET fetches *whole*, and it is also the
 /// largest buffer the seal and open paths hold.
 const MAX_CHUNK_SIZE: u32 = 64 * 1024 * 1024;
+
+/// The smallest evidence body cap a deployment can mean. Anything under this refuses
+/// every real attestation document, so it is a typo rather than a policy.
+const MIN_EVIDENCE_BODY_BYTES: usize = 1024;
 
 /// A configuration with every required value present.
 #[derive(Clone)]
@@ -355,6 +368,16 @@ impl Config {
         // Same reason: a malformed `evidence.allowed_hosts` entry would otherwise become
         // an allowlist that refuses every caller, first noticed by a confined tenant.
         self.evidence.guard()?;
+
+        // And a cap too small to hold any real attestation document is the same outage
+        // wearing a different hat — every confined account denied, for a reason that
+        // only shows up in a fetch-failure log line.
+        if self.evidence.max_body_bytes < MIN_EVIDENCE_BODY_BYTES {
+            return Err(GatewayError::Config(format!(
+                "evidence.max_body_bytes must be at least {} bytes, not {}",
+                MIN_EVIDENCE_BODY_BYTES, self.evidence.max_body_bytes
+            )));
+        }
 
         Ok(ResolvedConfig {
             server: self.server.clone(),
@@ -583,6 +606,7 @@ master_key: 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
         assert!(!resolved.evidence.allow_http);
         assert!(!resolved.evidence.allow_private_addresses);
         assert!(resolved.evidence.allowed_hosts.is_empty());
+        assert_eq!(resolved.evidence.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
 
         let guard = resolved.evidence.guard().unwrap();
         assert!(guard
@@ -609,6 +633,30 @@ master_key: 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
         // loopback host is still a refused source.
         assert!(guard.check("http://127.0.0.1:59121/evidence/x").is_err());
         assert!(guard.check("http://169.254.169.254/x").is_err());
+    }
+
+    #[test]
+    fn the_evidence_body_cap_is_read_from_the_file_and_sanity_checked() {
+        // The caller names the evidence endpoint, so the endpoint decides how much comes
+        // back (SUP-134). A deployment may size the ceiling; it may not remove it, and a
+        // ceiling no real attestation document fits under is a typo, caught here rather
+        // than by a confined tenant whose every caller is suddenly denied.
+        let env: HashMap<String, String> = HashMap::new();
+        let resolve = |yaml: &str| {
+            Config::from_yaml(yaml)
+                .unwrap()
+                .resolve(&|name| env.get(name).cloned())
+        };
+
+        let resolved = resolve(&format!("{FULL}evidence:\n  max_body_bytes: 65536\n")).unwrap();
+        assert_eq!(resolved.evidence.max_body_bytes, 65536);
+
+        for nonsense in [0, 1, MIN_EVIDENCE_BODY_BYTES - 1] {
+            let err = resolve(&format!("{FULL}evidence:\n  max_body_bytes: {nonsense}\n"))
+                .expect_err("a cap nothing fits under")
+                .to_string();
+            assert!(err.contains("evidence.max_body_bytes"), "{err}");
+        }
     }
 
     #[test]

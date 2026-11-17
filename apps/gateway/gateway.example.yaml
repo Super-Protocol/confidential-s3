@@ -74,6 +74,16 @@ evidence:
   # did not, and an entry here also overrides the address check above.
   allowed_hosts: []
 
+  # ── How much the gateway is willing to read back (SUP-134) ─────────────────────
+  #
+  # The same caller who chooses the endpoint chooses its response. Without a ceiling one
+  # request can stream at this gateway until `timeout_seconds` above runs out, holding
+  # memory and a connection the whole time, as often as a caller cares to repeat it. The
+  # limit is applied as the body arrives, and a declared `Content-Length` over it is
+  # refused before any body is read. An attestation document is a few KiB, so the default
+  # is roomy; an oversized response is an evidence-fetch failure like any other.
+  max_body_bytes: 262144
+
 encryption:
   # Plaintext bytes per AES-256-GCM chunk, for external-encrypted buckets (ADR-001 §5).
   #

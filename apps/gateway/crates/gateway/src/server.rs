@@ -133,6 +133,7 @@ pub async fn build_resolved(config: &ResolvedConfig) -> Result<Router, GatewayEr
     let evidence_client = Arc::new(HttpEvidenceClient::new(
         config.evidence.default_url.clone(),
         config.evidence.timeout_seconds,
+        config.evidence.max_body_bytes,
         config.evidence.guard()?,
     )?);
     let evidence_cache = Arc::new(EvidenceCache::new(
@@ -1270,10 +1271,118 @@ mod tests {
             gateway_auth::evidence::HttpEvidenceClient::new(
                 None,
                 5,
+                gateway_auth::evidence::DEFAULT_MAX_BODY_BYTES,
                 gateway_auth::evidence::SourceGuard::strict(),
             )
             .expect("a strictly guarded evidence client"),
         )
+    }
+
+    /// The same client, with a cap a test can exceed and a guard that will dial the
+    /// loopback service below. The cap is the thing under test, so the client has to be
+    /// the one that enforces it.
+    fn capped_evidence_client() -> Arc<dyn gateway_auth::evidence::EvidenceClient> {
+        Arc::new(
+            gateway_auth::evidence::HttpEvidenceClient::new(
+                None,
+                30,
+                EVIDENCE_CAP,
+                gateway_auth::evidence::SourceGuard::strict()
+                    .allow_http(true)
+                    .allow_private_addresses(true),
+            )
+            .expect("a capped evidence client"),
+        )
+    }
+
+    const EVIDENCE_CAP: usize = 4096;
+
+    /// An evidence service on loopback that answers every token with a document far over
+    /// [`EVIDENCE_CAP`]. Returns the source template a credential would carry.
+    async fn oversized_evidence_service() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let port = listener.local_addr().expect("a bound address").port();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match socket.read(&mut byte).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => head.push(byte[0]),
+                        }
+                    }
+                    let body = format!(
+                        r#"{{"evidenceDigest":"{}","padding":"{}"}}"#,
+                        EXPECTED_DIGEST,
+                        "x".repeat(EVIDENCE_CAP * 4)
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+
+        format!("http://127.0.0.1:{port}/evidence/{{token}}")
+    }
+
+    #[tokio::test]
+    async fn a_confined_account_denies_a_caller_whose_evidence_is_oversized() {
+        // SUP-134. The document this service returns *would* satisfy the policy — it
+        // carries the expected digest — but it is never read, because reading it is what
+        // the cap refuses. So the fetch failed, and ADR-001 §8 decides the rest: the
+        // account is confined, therefore deny, and not with a 500 the caller triggered.
+        let source = oversized_evidence_service().await;
+        let engine = fake_engine().await;
+        let state = confined_state(
+            &engine,
+            confined_with(serde_json::json!({ "evidenceDigest": EXPECTED_DIGEST })),
+            None,
+            capped_evidence_client(),
+        );
+
+        let (status, body) = send(
+            state,
+            signed_attested_from("/photos/a.jpg", "sa-1", &source),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&body), "AccessDenied");
+        assert!(!body.contains("InternalError"), "{body}");
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unconfined_account_is_unaffected_by_an_oversized_evidence_response() {
+        // The other half of the same rule: an ordinary S3 credential asks nothing of its
+        // evidence, so a response the gateway declined to read costs it nothing.
+        let source = oversized_evidence_service().await;
+        let engine = fake_engine().await;
+        let state = confined_state(&engine, default_rules(), None, capped_evidence_client());
+
+        let (status, body) = send(
+            state,
+            signed_attested_from("/photos/a.jpg", "sa-1", &source),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "engine-ok");
     }
 
     /// An evidence source pointing back into the deployment: the SSRF attempt, and the
