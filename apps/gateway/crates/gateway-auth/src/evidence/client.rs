@@ -3,10 +3,11 @@
 //!
 //! Changes from the source: `GatekeeperError` → `GatewayError`; `default_url` is now
 //! optional, because in Confidential S3 the evidence source is normally carried by the
-//! caller's own credential (ADR-001 §8) and there may be no deployment-wide default; and
+//! caller's own credential (ADR-001 §8) and there may be no deployment-wide default;
 //! every URL is vetted by a [`SourceGuard`] before it is dialled (SUP-127) — the source
-//! is caller-supplied, so without that the client is an SSRF primitive. The same hazard
-//! is still in the source.
+//! is caller-supplied, so without that the client is an SSRF primitive; and the response
+//! body is capped (SUP-134), because the endpoint the caller named also decides how much
+//! it sends back. Both hazards are still in the source.
 
 use std::time::Duration;
 
@@ -15,6 +16,13 @@ use async_trait::async_trait;
 use gateway_core::GatewayError;
 
 use super::guard::{guarded_resolver, SourceGuard};
+
+/// How much of an evidence response the gateway will read, when a deployment does not say.
+///
+/// An attestation document is small — the Swarm cloud shape SUP-133 matches against is a
+/// few KiB of JSON — so this is roomy for the thing it is sized for and still far below
+/// what a caller-named endpoint could otherwise spend of the gateway's memory.
+pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024;
 
 /// Fetches an attestation document by evidence token.
 #[async_trait]
@@ -36,6 +44,7 @@ pub struct HttpEvidenceClient {
     default_url: Option<String>,
     guard: SourceGuard,
     http: reqwest::Client,
+    max_body_bytes: usize,
     timeout_secs: u64,
 }
 
@@ -46,6 +55,7 @@ impl HttpEvidenceClient {
     pub fn new(
         default_url: Option<String>,
         timeout_secs: u64,
+        max_body_bytes: usize,
         guard: SourceGuard,
     ) -> Result<Self, GatewayError> {
         if let Some(template) = default_url.as_deref() {
@@ -79,8 +89,50 @@ impl HttpEvidenceClient {
             default_url,
             guard,
             http,
+            max_body_bytes,
             timeout_secs,
         })
+    }
+
+    /// Read the response body, refusing the moment it passes the cap.
+    ///
+    /// The caller names the endpoint (ADR-001 §2), so the endpoint decides how much it
+    /// sends: buffering first and measuring afterwards would let one request hold the
+    /// gateway's memory for as long as the timeout allows, a connection with it. So the
+    /// limit is enforced as the body arrives, and a declared `Content-Length` over it is
+    /// refused before any of the body is read at all.
+    ///
+    /// An oversized response is an evidence-*fetch failure* like an unreachable service:
+    /// `GatewayError::Auth`, reported on the identity, fatal only for a confined account
+    /// (ADR-001 §8), never a 500.
+    async fn read_capped_body(&self, mut resp: reqwest::Response) -> Result<Vec<u8>, GatewayError> {
+        if let Some(declared) = resp.content_length() {
+            if declared > self.max_body_bytes as u64 {
+                return Err(GatewayError::Auth(format!(
+                    "evidence response declares {declared} bytes, over the {} byte cap (evidence.max_body_bytes)",
+                    self.max_body_bytes
+                )));
+            }
+        }
+
+        // At most the cap, and only what was declared when the service said: a response
+        // with no `Content-Length` must not be able to reserve the cap by announcing it.
+        let mut body = Vec::with_capacity(resp.content_length().unwrap_or(0) as usize);
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| GatewayError::Auth(format!("evidence fetch failed: {}", chain(&e))))?
+        {
+            if body.len() + chunk.len() > self.max_body_bytes {
+                return Err(GatewayError::Auth(format!(
+                    "evidence response exceeds the {} byte cap (evidence.max_body_bytes)",
+                    self.max_body_bytes
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+
+        Ok(body)
     }
 
     fn build_url(template: &str, token: &str) -> String {
@@ -129,8 +181,9 @@ impl EvidenceClient for HttpEvidenceClient {
             )));
         }
 
-        resp.json()
-            .await
+        let body = self.read_capped_body(resp).await?;
+
+        serde_json::from_slice(&body)
             .map_err(|e| GatewayError::Auth(format!("evidence response parse failed: {}", e)))
     }
 }
@@ -156,8 +209,116 @@ fn chain(error: &reqwest::Error) -> String {
 mod tests {
     use super::*;
 
+    use std::time::Instant;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     fn client(guard: SourceGuard) -> HttpEvidenceClient {
-        HttpEvidenceClient::new(None, 5, guard).expect("a client with no default url")
+        HttpEvidenceClient::new(None, 5, DEFAULT_MAX_BODY_BYTES, guard)
+            .expect("a client with no default url")
+    }
+
+    /// A guard as a test harness has to have it: the stand-in evidence service below is
+    /// plain HTTP on loopback, which is the one thing SUP-127's guard exists to refuse.
+    fn loopback_guard() -> SourceGuard {
+        SourceGuard::strict()
+            .allow_http(true)
+            .allow_private_addresses(true)
+    }
+
+    /// A client that will read at most `cap` bytes of an evidence response.
+    fn capped_client(cap: usize) -> HttpEvidenceClient {
+        HttpEvidenceClient::new(None, 30, cap, loopback_guard()).expect("a capped client")
+    }
+
+    /// Answer one request on loopback with `response` — raw bytes, so a test writes the
+    /// framing it means: a declared `Content-Length`, a chunked body, or headers and
+    /// then nothing. Returns the source template to hand to `fetch`.
+    async fn evidence_service(response: Vec<u8>) -> String {
+        serve(move |mut socket| async move {
+            let _ = socket.write_all(&response).await;
+            let _ = socket.flush().await;
+            // Held open, so a client that is still reading is waiting on the body rather
+            // than seeing the stream end.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        })
+        .await
+    }
+
+    /// The same, for a service that never stops sending: a chunked body with no end.
+    /// A cap applied after buffering would read this until the request timeout.
+    async fn endless_evidence_service() -> String {
+        serve(|mut socket| async move {
+            let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if socket.write_all(head).await.is_err() {
+                return;
+            }
+            let chunk = format!("{:x}\r\n{}\r\n", 1024, "x".repeat(1024));
+            while socket.write_all(chunk.as_bytes()).await.is_ok() {}
+        })
+        .await
+    }
+
+    async fn serve<F, Fut>(respond: F) -> String
+    where
+        F: FnOnce(tokio::net::TcpStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let port = listener.local_addr().expect("a bound address").port();
+
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            // Drain the request head first: answering into a socket whose request is
+            // still being written is how this races on some stacks.
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match socket.read(&mut byte).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => head.push(byte[0]),
+                }
+            }
+            respond(socket).await;
+        });
+
+        format!("http://127.0.0.1:{port}/evidence/{{token}}")
+    }
+
+    /// `{"evidence": "xxx…"}`, exactly `len` bytes long.
+    fn json_of_length(len: usize) -> String {
+        let envelope = r#"{"evidence":""}"#;
+        let padding = len
+            .checked_sub(envelope.len())
+            .expect("a length that fits the envelope");
+        format!(r#"{{"evidence":"{}"}}"#, "x".repeat(padding))
+    }
+
+    fn with_content_length(body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_bytes()
+    }
+
+    /// The same body, framed so its size is only known as it arrives.
+    fn chunked(body: &str) -> Vec<u8> {
+        let mut framed =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_vec();
+        for piece in body.as_bytes().chunks(16) {
+            framed.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+            framed.extend_from_slice(piece);
+            framed.extend_from_slice(b"\r\n");
+        }
+        framed.extend_from_slice(b"0\r\n\r\n");
+        framed
     }
 
     #[test]
@@ -229,6 +390,7 @@ mod tests {
         let rejected = HttpEvidenceClient::new(
             Some("http://169.254.169.254/latest/meta-data/{token}".into()),
             5,
+            DEFAULT_MAX_BODY_BYTES,
             SourceGuard::strict(),
         )
         .expect_err("a refused default");
@@ -238,6 +400,7 @@ mod tests {
         assert!(HttpEvidenceClient::new(
             Some("http://10.0.0.5/evidence/{token}".into()),
             5,
+            DEFAULT_MAX_BODY_BYTES,
             SourceGuard::strict()
                 .allow_http(true)
                 .allow_private_addresses(true),
@@ -260,6 +423,118 @@ mod tests {
         assert!(
             failed.to_string().contains("loopback"),
             "the refusal should name the class it refused on: {failed}"
+        );
+    }
+
+    // --- SUP-134: the response body cap -------------------------------------------
+    //
+    // The caller names the evidence endpoint, so the endpoint's *response* is as much
+    // the caller's choice as its address was. A body with no ceiling is a request that
+    // holds gateway memory and a connection until the timeout, repeatable as often as
+    // the caller likes.
+
+    const CAP: usize = 512;
+
+    #[tokio::test]
+    async fn a_body_at_the_cap_is_accepted() {
+        let body = json_of_length(CAP);
+        let source = evidence_service(with_content_length(&body)).await;
+
+        let document = capped_client(CAP)
+            .fetch("tok", Some(&source))
+            .await
+            .expect("a body exactly at the cap");
+
+        assert_eq!(document["evidence"].as_str().map(str::len), Some(CAP - 15));
+    }
+
+    #[tokio::test]
+    async fn a_body_one_byte_over_the_cap_is_refused() {
+        let body = json_of_length(CAP + 1);
+        let source = evidence_service(with_content_length(&body)).await;
+
+        let failed = capped_client(CAP)
+            .fetch("tok", Some(&source))
+            .await
+            .expect_err("a body one byte over the cap");
+
+        assert!(matches!(failed, GatewayError::Auth(_)), "{failed:?}");
+        assert!(
+            failed.to_string().contains("evidence.max_body_bytes"),
+            "the refusal should name the setting that decided it: {failed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_undeclared_body_is_measured_as_it_arrives() {
+        // Chunked, so `Content-Length` says nothing and the only place left to enforce
+        // the cap is the read itself. One byte either side of the boundary again,
+        // because that boundary is the behaviour.
+        let at_the_cap = json_of_length(CAP);
+        let source = evidence_service(chunked(&at_the_cap)).await;
+        assert!(capped_client(CAP).fetch("tok", Some(&source)).await.is_ok());
+
+        let over = json_of_length(CAP + 1);
+        let source = evidence_service(chunked(&over)).await;
+        let failed = capped_client(CAP)
+            .fetch("tok", Some(&source))
+            .await
+            .expect_err("an undeclared body over the cap");
+        assert!(
+            failed.to_string().contains("evidence.max_body_bytes"),
+            "{failed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_endless_response_is_cut_off_rather_than_buffered() {
+        // The case the cap exists for: a service that streams for as long as it is read.
+        // The client's own timeout is 30s, so returning promptly is the evidence that
+        // the limit is enforced while streaming rather than applied to a finished body.
+        let source = endless_evidence_service().await;
+
+        let started = Instant::now();
+        let failed = capped_client(CAP)
+            .fetch("tok", Some(&source))
+            .await
+            .expect_err("an endless response");
+
+        assert!(matches!(failed, GatewayError::Auth(_)), "{failed:?}");
+        assert!(
+            failed.to_string().contains("evidence.max_body_bytes"),
+            "{failed}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the stream should be cut off at the cap, not read to the timeout: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_declared_length_over_the_cap_is_refused_before_the_body_is_read() {
+        // Headers promising 64 MiB, and then nothing on the wire at all. A client that
+        // waits for the body it was promised sits here until its 30s timeout; one that
+        // reads the declared length first refuses immediately.
+        let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 67108864\r\n\r\n";
+        let source = evidence_service(head.to_vec()).await;
+
+        let failed = tokio::time::timeout(
+            Duration::from_secs(5),
+            capped_client(CAP).fetch("tok", Some(&source)),
+        )
+        .await
+        .expect("the declared length should be refused without waiting for the body")
+        .expect_err("a declared length over the cap");
+
+        assert!(matches!(failed, GatewayError::Auth(_)), "{failed:?}");
+        assert!(
+            failed.to_string().contains("67108864"),
+            "the refusal should name what was declared: {failed}"
+        );
+        assert!(
+            failed.to_string().contains("evidence.max_body_bytes"),
+            "{failed}"
         );
     }
 }
