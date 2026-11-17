@@ -2,8 +2,8 @@
  * Prepare the "external" S3 backend and emit the control-plane rows that point at it.
  *
  * Two things have to happen before the external-mode specs can run, and both need
- * material that only exists at run time — the port MinIO landed on and the master key
- * this run generated:
+ * material that only exists at run time — the port the external S3 landed on and the
+ * master key this run generated:
  *
  * 1. The buckets have to exist *on the backend*. External mode never creates them: a
  *    registered back storage belongs to the tenant, and the gateway writing into it
@@ -31,12 +31,12 @@ function required(name) {
   return value;
 }
 
-const endpoint = required('E2E_MINIO_ENDPOINT');
-const accessKeyId = required('E2E_MINIO_ACCESS_KEY');
-const secretAccessKey = required('E2E_MINIO_SECRET_KEY');
+const endpoint = required('E2E_EXTERNAL_ENDPOINT');
+const accessKeyId = required('E2E_EXTERNAL_ACCESS_KEY');
+const secretAccessKey = required('E2E_EXTERNAL_SECRET_KEY');
 const masterKey = Buffer.from(required('E2E_MASTER_KEY'), 'hex');
 
-const minio = new S3Client({
+const backend = new S3Client({
   region: 'us-east-1',
   endpoint,
   forcePathStyle: true,
@@ -44,7 +44,7 @@ const minio = new S3Client({
 });
 
 for (const bucket of EXTERNAL_BUCKETS) {
-  await minio.send(new CreateBucketCommand({ Bucket: bucket.backendBucket }));
+  await backend.send(new CreateBucketCommand({ Bucket: bucket.backendBucket }));
 }
 
 const quote = (value) => `'${value.replaceAll("'", "''")}'`;
@@ -68,7 +68,7 @@ const rows = EXTERNAL_BUCKETS.map(
       quote(bucket.backendBucket),
       quote(endpoint),
       quote('us-east-1'),
-      // MinIO is addressed path-style: the suite reaches it over 127.0.0.1, where
+      // The backend is addressed path-style: the suite reaches it over 127.0.0.1, where
       // `bucket.127.0.0.1` is not a name anything resolves.
       'TRUE',
       quote(seal(masterKey, 'back_storage.access_key_id', accessKeyId)),

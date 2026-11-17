@@ -117,8 +117,9 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
 
-      # Brings up PostgreSQL and Garage, bootstraps the engine, seeds the control-plane
-      # relations, starts the gateway binary and runs the AWS SDK against it.
+      # Brings up PostgreSQL and two Garages — the internal engine and the stand-in for
+      # somebody else's S3 — bootstraps them, seeds the control-plane relations, starts
+      # the gateway binary and runs the AWS SDK against it.
       - name: End-to-end
         run: ./tests/e2e/run.sh
 
