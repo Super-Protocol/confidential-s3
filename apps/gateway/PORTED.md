@@ -121,8 +121,12 @@ upstream:
   consulted at all. A refusal travels the fetch-failure channel above, so the fail-closed
   contract is unchanged. Relaxations (`evidence.allow_http`,
   `evidence.allow_private_addresses`, `evidence.allowed_hosts`) are off by default and
-  validated at startup. **The same hazard is still in the source**, which dereferences
-  the caller's URL unconditionally.
+  validated at startup. The response is bounded as well as the destination (SUP-134): at
+  most `evidence.max_body_bytes`, measured as the body arrives and refused on a declared
+  `Content-Length` over the cap before any of it is read, so a caller-named endpoint
+  cannot stream at the gateway until the fetch timeout. **Both hazards are still in the
+  source**, which dereferences the caller's URL unconditionally and reads whatever it
+  answers with.
 
 ## Not a port: stage 3's own additions
 

@@ -1,0 +1,30 @@
+# The Garage that stands in for somebody else's S3 in the end-to-end suite. A second
+# single-node cluster, deliberately separate from the engine's: the external-mode specs
+# prove that bytes left Confidential S3 and landed on a backend it only reaches over the
+# network, which one shared instance could never show.
+#
+# Not a deployment configuration: one replica, in-memory volumes, and a fixed RPC secret
+# that only ever exists here. It differs from the engine's secret so the two clusters
+# cannot be talked into joining each other.
+
+metadata_dir = "/var/lib/garage/meta"
+data_dir = "/var/lib/garage/data"
+db_engine = "sqlite"
+
+replication_factor = 1
+
+rpc_bind_addr = "[::]:3901"
+rpc_public_addr = "127.0.0.1:3901"
+rpc_secret = "7ccc88cf521d78175961d9d8955d329abf952dc742f14b76e1b0ef2bc6cc0ed1"
+
+[s3_api]
+# The region the tenant's S3 claims to be in. `bootstrap-external.mjs` writes it into
+# `gateway_buckets.region`, so the gateway signs its backend requests with it and the
+# backend has to agree — "garage", as the engine uses, would be rejected here.
+s3_region = "us-east-1"
+api_bind_addr = "[::]:3900"
+root_domain = ".s3.external.localhost"
+
+[admin]
+api_bind_addr = "[::]:3903"
+admin_token = "e2e-external-admin-token"

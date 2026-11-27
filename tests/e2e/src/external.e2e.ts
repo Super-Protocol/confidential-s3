@@ -8,8 +8,8 @@
  * direction.
  *
  * `tenant-*` buckets belong to the "tenant" here: the suite reaches them with the
- * backend's own root credential, exactly as their owner would, with no Confidential S3
- * in the way.
+ * backend's own credential, exactly as their owner would, with no Confidential S3 in the
+ * way.
  */
 
 import { readFileSync } from 'node:fs';
@@ -105,8 +105,8 @@ describe("the backend's credential", () => {
     await s3.send(new PutObjectCommand({ Bucket: EXTERNAL.outsourced.name, Key: 'logged.txt', Body: 'x' }));
     const log = readFileSync(logPath as string, 'utf8');
 
-    expect(log).not.toContain(process.env.E2E_MINIO_SECRET_KEY);
-    expect(log).not.toContain(process.env.E2E_MINIO_ACCESS_KEY);
+    expect(log).not.toContain(process.env.E2E_EXTERNAL_SECRET_KEY);
+    expect(log).not.toContain(process.env.E2E_EXTERNAL_ACCESS_KEY);
     expect(log).not.toContain(process.env.E2E_MASTER_KEY);
   });
 });

@@ -33,11 +33,13 @@ use gateway_core::GatewayError;
 
 /// What an allowlist entry names.
 ///
-/// An address is kept **parsed**, because one address has many spellings and the URL
-/// parser picks its own: `2606:4700:0:0:0:0:0:1111` in the config and `[2606:4700::1111]`
-/// in a credential are one destination, and comparing the two as text says otherwise.
-/// That failure is closed rather than open — the entry simply never matches — so it is a
-/// config footgun rather than a hole, which is exactly why it is worth removing.
+/// An address is kept **parsed**, and a domain is put through the same URL parser the
+/// host it will be compared against came out of. One host has many spellings and the
+/// parser picks one: `2606:4700:0:0:0:0:0:1111` and `[2606:4700::1111]`, `0x7f.1` and
+/// `127.0.0.1`, `EVIDENCE.Example` and `evidence.example` are each one destination, and
+/// comparing the two spellings as text says otherwise. Such a failure is closed rather
+/// than open — the entry simply never matches, so the allowlist refuses everyone — which
+/// makes it a config footgun rather than a hole, and worth removing all the same.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NamedHost {
     Address(IpAddr),
@@ -73,7 +75,16 @@ impl AllowedHost {
         }
         let host = match host.parse::<IpAddr>() {
             Ok(address) => NamedHost::Address(address),
-            Err(_) => NamedHost::Domain(host.to_ascii_lowercase()),
+            // Not an address as written — but several spellings of an IPv4 address are
+            // not (`0x7f.1`, `010.0.0.5`, `2130706433`), and the URL parser folds every
+            // one of them into the dotted-quad a URL's host arrives as. Putting the
+            // entry through that same parser is what makes the two comparable; it also
+            // lowercases and punycodes a domain, and rejects an entry that is not a
+            // usable host at all rather than storing one nothing ever matches.
+            Err(_) => match canonical_host(host)? {
+                CanonicalHost::Address(address) => NamedHost::Address(address),
+                CanonicalHost::Domain(domain) => NamedHost::Domain(domain),
+            },
         };
         Ok(Self { host, port })
     }
@@ -92,6 +103,49 @@ impl AllowedHost {
             NamedHost::Domain(domain) => domain.eq_ignore_ascii_case(host),
         }
     }
+}
+
+/// A host entry as the URL parser settles it.
+enum CanonicalHost {
+    Address(IpAddr),
+    Domain(String),
+}
+
+/// Normalize an allowlist host through the parser that produced the host it will be
+/// compared against.
+///
+/// The entry is a bare host, so it is parsed as the authority of a URL with nothing else
+/// in it; anything that survives with a path, query, port or userinfo attached was not a
+/// bare host, and saying so is better than storing whatever the parser made of it.
+fn canonical_host(host: &str) -> Result<CanonicalHost, GatewayError> {
+    let url = Url::parse(&format!("https://{host}/"))
+        .map_err(|e| bad_config(format!("{host:?} is not a usable host ({e})")))?;
+
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(bad_config(format!(
+            "{host:?} is not a bare host; entries are `host` or `host:port`"
+        )));
+    }
+
+    let Some(canonical) = url.host_str() else {
+        return Err(bad_config(format!("{host:?} names no host")));
+    };
+    // `host_str` brackets an IPv6 literal, as it does everywhere else.
+    let canonical = canonical
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(canonical);
+
+    Ok(match canonical.parse::<IpAddr>() {
+        Ok(address) => CanonicalHost::Address(address),
+        Err(_) => CanonicalHost::Domain(canonical.to_ascii_lowercase()),
+    })
 }
 
 /// Split `host`, `host:port`, `[v6]` or `[v6]:port`.
@@ -654,6 +708,46 @@ mod tests {
         assert!(guard.is_named("2606:4700::1111"));
         assert!(guard.is_named("EVIDENCE.INTERNAL"));
         assert!(!guard.is_named("2606:4700::3333"));
+    }
+
+    #[test]
+    fn an_allowlist_entry_is_normalized_the_way_a_url_host_is() {
+        // The IPv6 case above, in the spellings the URL parser folds for IPv4 and for a
+        // domain. `0x7f.1` and `2130706434` are addresses a URL arrives as `127.0.0.1`
+        // and `127.0.0.2`; an entry left as written would be read as a domain name that
+        // no host ever matches, and an allowlist that matches nothing refuses everyone.
+        let guard = SourceGuard::strict()
+            .with_allowed_hosts(&["0x7f.1", "2130706434:8443", "EVIDENCE.Example"])
+            .expect("valid entries, written the long way round");
+
+        assert!(guard.check("https://127.0.0.1/e").is_ok());
+        assert!(guard.check("https://0x7f.1/e").is_ok());
+        assert!(guard.check("https://127.0.0.2:8443/e").is_ok());
+        // Still the entry's own port, and still no other address.
+        assert!(guard.check("https://127.0.0.2/e").is_err());
+        assert!(guard.check("https://127.0.0.3/e").is_err());
+
+        // A domain is folded the same way, in both directions.
+        assert!(guard.check("https://evidence.example/e").is_ok());
+        assert!(guard.check("https://Evidence.EXAMPLE/e").is_ok());
+        assert!(guard.is_named("evidence.example"));
+    }
+
+    #[test]
+    fn an_allowlist_entry_that_is_not_a_bare_host_is_a_config_error() {
+        // Each of these parses as *something*, and storing whatever the parser made of
+        // it would be an entry that quietly means a different endpoint than it reads as.
+        for entry in [
+            "user@evidence.example",
+            "evidence.example?v=1",
+            "evidence.example#frag",
+            "evidence example",
+        ] {
+            let rejected = SourceGuard::strict()
+                .with_allowed_hosts(&[entry])
+                .expect_err(entry);
+            assert!(matches!(rejected, GatewayError::Config(_)), "{rejected:?}");
+        }
     }
 
     #[test]

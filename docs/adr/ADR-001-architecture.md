@@ -154,6 +154,10 @@ query-string signature. (SUP-125, SUP-129; `apps/gateway/README.md` has the tabl
   which is the stricter posture and the way to permit an evidence service that really is on an
   internal address. A refused source is a fetch failure and takes the rule above: denied for a
   confined account, ignored for an unconfined one.
+- The same caller also chooses what comes back, so the response body is capped at
+  `evidence.max_body_bytes` (SUP-134), enforced as the body streams rather than after it is
+  buffered — otherwise one request holds gateway memory and a connection until the fetch timeout.
+  An oversized response is a fetch failure like any other.
 
 ### 9. Repository conventions
 
