@@ -8,7 +8,8 @@
  * What is left is everything that is only true of *this* mode: that the tenant's own view
  * of their backend shows nothing but opaque names and ciphertext, that a range GET reads
  * back correctly across chunk and part boundaries, that pre-existing backend content is
- * not adopted, and that no key material ever reaches a log.
+ * not adopted, that a signed `aws-chunked` body is sealed only once its chain has
+ * verified, and that no key material ever reaches a log.
  *
  * `tenant-sealed` is the tenant's own bucket here: the suite reaches it with the
  * backend's root credential, exactly as its owner would, with no Confidential S3 in the
@@ -25,6 +26,17 @@ import {
   PutObjectCommand,
   UploadPartCommand,
 } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import {
+  chunkedUpload,
+  corrupt,
+  corruptLastSignature,
+  crc32,
+  errorCode,
+  put,
+  putInTwoWrites,
+  type Upload,
+} from './chunked-upload';
 import { ACCOUNTS, backendClient, body, clientFor, EXTERNAL, failure, filler } from './harness';
 
 const s3 = clientFor(ACCOUNTS.full);
@@ -214,5 +226,151 @@ describe('key material', () => {
     // Nor the wrapped forms, which are only useful with the master key but have no
     // business being printed either.
     expect(log).not.toContain('v1:bucket.kek:');
+  });
+});
+
+/** A signed chunked upload to the encrypted bucket. */
+const upload = (key: string, payload: Buffer, extra: Partial<Parameters<typeof chunkedUpload>[0]> = {}): Upload =>
+  chunkedUpload({ bucket: BUCKET, key, payload, ...extra });
+
+describe('a signed aws-chunked upload, sealed rather than forwarded', () => {
+  // The AWS Java SDK's default `PutObject` over plain HTTP. This bucket mode cannot
+  // forward the framing — it has to seal the plaintext inside it — so the gateway
+  // verifies the chunk chain with the caller's own key and seals what it verified
+  // (SUP-129).
+  //
+  // An exact multiple of the chunk size, deliberately: a plaintext that ends mid-chunk is
+  // held back by the sealing layer's own buffering anyway, so a split there would pass
+  // whether or not the last byte is withheld. Whole chunks are where the hole is.
+  const payload = filler(2 * CHUNK);
+
+  it('seals the payload, not the framing, and reads it back byte for byte', async () => {
+    const key = 'chunked/java-sdk.bin';
+    const framed = upload(key, payload, { chunkSize: 9_000 });
+    // The framed body really is longer than the payload — sealing the frames would store
+    // an object with the chunk headers baked into it.
+    expect(framed.body.length).toBeGreaterThan(payload.length);
+
+    expect((await put(framed)).status).toBe(200);
+
+    const got = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
+    expect(got.ContentLength).toBe(payload.length);
+    expect(await body(got.Body)).toEqual(payload);
+  });
+
+  it('accepts an upload whose checksum arrives in a signed trailer', async () => {
+    const checksummed = Buffer.from('a checksummed confidential upload');
+    const response = await put(
+      upload('chunked/trailer.txt', checksummed, {
+        chunkSize: 8,
+        trailer: { name: 'x-amz-checksum-crc32', value: crc32(checksummed) },
+      }),
+    );
+    expect(response.status).toBe(200);
+
+    const got = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: 'chunked/trailer.txt' }));
+    expect((await body(got.Body)).toString()).toBe(checksummed.toString());
+  });
+
+  it('seals nothing when the chain fails only after the last plaintext byte is out', async () => {
+    // The adversarial boundary: every plaintext byte is flushed, then the failing
+    // signature arrives. The gateway holds the last decoded byte back until the whole
+    // chain has verified, so the sealed length is never satisfied, the backend's write
+    // never completes, and no index row is written.
+    const key = 'chunked/split-tampered.bin';
+    const before = new Set(await backendKeys());
+
+    const response = await putInTwoWrites(corrupt(upload(key, payload)), payload.length);
+    expect(response.status).toBe(403);
+    expect(errorCode(await response.text())).toBe('SignatureDoesNotMatch');
+
+    // Nothing in the index…
+    expect((await failure(s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key })))).status).toBe(404);
+    // …and nothing new on the tenant's own backend either.
+    expect((await backendKeys()).filter((existing) => !before.has(existing))).toHaveLength(0);
+  });
+
+  it('still seals a valid upload split at that same boundary', async () => {
+    // The other half of the held-back byte: it must be released, and released in order,
+    // once the chain does verify — otherwise every honest chunked upload is short by one.
+    const key = 'chunked/split-valid.bin';
+
+    const response = await putInTwoWrites(upload(key, payload), payload.length);
+    expect(response.status).toBe(200);
+
+    const got = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
+    expect(await body(got.Body)).toEqual(payload);
+  });
+
+  it('seals an empty object once its single chunk verifies', async () => {
+    const key = 'chunked/empty.bin';
+    expect((await put(upload(key, Buffer.alloc(0)))).status).toBe(200);
+
+    const got = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
+    expect(got.ContentLength).toBe(0);
+  });
+
+  it('refuses an empty object whose single chunk does not verify', async () => {
+    // Zero length is the one shape the held-back byte cannot cover: an empty object
+    // seals to no ciphertext at all, so the backend's write is satisfied without the
+    // stream ever being polled and the chain would never run. It is checked before
+    // anything is written instead.
+    const key = 'chunked/empty-tampered.bin';
+    const before = new Set(await backendKeys());
+
+    const response = await put(corruptLastSignature(upload(key, Buffer.alloc(0))));
+    expect(response.status).toBe(403);
+    expect(errorCode(await response.text())).toBe('SignatureDoesNotMatch');
+
+    expect((await failure(s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key })))).status).toBe(404);
+    expect((await backendKeys()).filter((existing) => !before.has(existing))).toHaveLength(0);
+  });
+
+  it('never records a part whose chain failed after its last plaintext byte', async () => {
+    // The same hazard one level down: a part that sealed completely before its tail
+    // failed would be recorded against a slot, and could then be named by
+    // `CompleteMultipartUpload`.
+    const key = 'chunked/split-part.bin';
+    const created = await s3.send(new CreateMultipartUploadCommand({ Bucket: BUCKET, Key: key }));
+    const uploadId = created.UploadId ?? '';
+
+    const part = upload(key, payload, { query: { partNumber: '1', uploadId } });
+    const response = await putInTwoWrites(corrupt(part), payload.length);
+    expect(response.status).toBe(403);
+
+    const completed = await failure(
+      s3.send(
+        new CompleteMultipartUploadCommand({
+          Bucket: BUCKET,
+          Key: key,
+          UploadId: uploadId,
+          MultipartUpload: { Parts: [{ PartNumber: 1, ETag: '"anything"' }] },
+        }),
+      ),
+    );
+    expect(completed.code).toBe('InvalidPart');
+    expect((await failure(s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key })))).status).toBe(404);
+  });
+
+  it('refuses signed chunks on a presigned URL rather than sealing them', async () => {
+    // A presigned signature lives in the query string and AWS roots no chunk chain in
+    // it, so there is nothing to verify the frames against — and this mode will not seal
+    // frames it cannot check.
+    const url = await getSignedUrl(s3, new PutObjectCommand({ Bucket: BUCKET, Key: 'chunked/presigned.bin' }), {
+      expiresIn: 300,
+    });
+
+    const response = await fetch(url, {
+      method: 'PUT',
+      headers: {
+        'x-amz-content-sha256': 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD',
+        'content-encoding': 'aws-chunked',
+        'x-amz-decoded-content-length': '4',
+      },
+      body: 'body',
+    });
+
+    expect(response.status).toBe(501);
+    expect(errorCode(await response.text())).toBe('NotImplemented');
   });
 });

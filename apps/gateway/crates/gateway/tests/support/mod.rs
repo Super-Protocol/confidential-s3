@@ -14,7 +14,12 @@
 //! Every test binary that declares `mod support` compiles its own copy, and each one
 //! uses a different part of it — `encrypted.rs` reads bytes back, `signed_chunked.rs`
 //! reads the headers a write arrived with — so an accessor is always unused somewhere.
+//!
+//! [`chunked`] is the other half: the client side of a signed `aws-chunked` upload, which
+//! both suites drive because both data paths have to read that framing.
 #![allow(dead_code)]
+
+pub mod chunked;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
