@@ -35,10 +35,12 @@ use gateway_proxy::{
     BackStorage, BucketProvisioner, ControlPlaneBackendResolver, EncryptedGateway,
     InMemoryBackStorages, InMemoryBucketKeys, InMemoryObjectIndex, InternalEngine,
 };
+use support::chunked::ChunkedUpload;
 use support::{fake_object_store, FakeObjectStore};
 
 const SALT: &str = "per-service-account-salt";
 const HOST: &str = "s3.confidential.local";
+const REGION: &str = "us-east-1";
 const SA: &str = "sa-1";
 const BUCKET: &str = "sealed";
 const BUCKET_ID: &str = "bkt-enc";
@@ -147,7 +149,7 @@ fn signed_as(
         host: HOST,
         access_key: &access_key,
         secret_key: &secret,
-        region: "us-east-1",
+        region: REGION,
         payload_hash,
         extra_headers: &[],
     });
@@ -851,29 +853,308 @@ async fn an_upload_id_from_another_key_cannot_be_used_to_write_this_one() {
     );
 }
 
+/// A signed `aws-chunked` upload of `payload` to `path`, the way the AWS Java SDK sends
+/// one: every frame's signature chained from the request's own.
+fn chunked<'a>(path: &'a str, payload: &'a [u8]) -> ChunkedUpload<'a> {
+    ChunkedUpload::new(HOST, REGION, (SA, SALT), path, payload)
+}
+
+/// The upload id of a fresh multipart upload on `key`.
+async fn start_upload(app: &Router, key: &str) -> String {
+    let created = call(
+        app,
+        signed("POST", &format!("/{BUCKET}/{key}"), "uploads", b"", &[]),
+    )
+    .await;
+    assert_eq!(created.status, 200, "{}", created.text());
+    between(&created.text(), "<UploadId>", "</UploadId>")
+}
+
+/// `CompleteMultipartUpload` naming one part.
+async fn complete_with_part(app: &Router, key: &str, upload_id: &str, etag: &str) -> Answer {
+    let completion = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    call(
+        app,
+        signed(
+            "POST",
+            &format!("/{BUCKET}/{key}"),
+            &format!("uploadId={upload_id}"),
+            completion.as_bytes(),
+            &[("content-type", "application/xml")],
+        ),
+    )
+    .await
+}
+
 #[tokio::test]
-async fn a_signed_chunked_upload_is_refused_before_anything_is_written() {
-    // The body framing the gateway cannot verify. Refusing it in words the caller can
-    // act on beats sealing a payload whose integrity nobody checked (SUP-125).
+async fn a_signed_chunked_upload_is_sealed_and_reads_back_byte_for_byte() {
+    // The AWS Java SDK's default `PutObject` over plain HTTP. The framing cannot be
+    // forwarded here — an encrypted bucket has to seal the plaintext inside it — so the
+    // gateway verifies the chain with the caller's own key and seals what it verified.
     let backend = fake_object_store().await;
     let app = gateway(&backend);
+    // Several chunks' worth at CHUNK = 64, in frames that do not line up with them.
+    let payload = filler(300);
+    let path = format!("/{BUCKET}/java/report.bin");
+
+    let stored = call(&app, chunked(&path, &payload).chunk_size(70).request()).await;
+    assert_eq!(stored.status, 200, "{}", stored.text());
+    assert!(stored.header("etag").is_some());
+
+    let read = get(&app, "java/report.bin", &[]).await;
+    assert_eq!(read.status, 200);
+    assert_eq!(read.body, payload);
+    assert_eq!(read.header("content-length").as_deref(), Some("300"));
+
+    // The framing was stripped before sealing, not baked into the object: what the
+    // backend holds is the payload's ciphertext and one tag per chunk, nothing more.
+    let keys = backend.keys();
+    assert_eq!(keys.len(), 1);
+    assert!(keys[0].starts_with(ENCRYPTED_PREFIX), "{keys:?}");
+    assert_eq!(backend.all_bytes().len(), 300 + 5 * 16);
+}
+
+#[tokio::test]
+async fn an_upload_whose_checksum_arrives_in_a_signed_trailer_is_sealed_too() {
+    // What an SDK sends with flexible checksums enabled over plain HTTP. The trailer is
+    // the chain's last link, and it is not payload: sealing it would lengthen the object.
+    let backend = fake_object_store().await;
+    let app = gateway(&backend);
+    let payload = b"a checksummed confidential upload".to_vec();
+    let path = format!("/{BUCKET}/trailer.txt");
+
+    let stored = call(
+        &app,
+        chunked(&path, &payload)
+            .chunk_size(8)
+            .trailer("x-amz-checksum-crc32", "wdBDMA==")
+            .request(),
+    )
+    .await;
+    assert_eq!(stored.status, 200, "{}", stored.text());
+
+    let read = get(&app, "trailer.txt", &[]).await;
+    assert_eq!(read.body, payload);
+}
+
+#[tokio::test]
+async fn a_tampered_signed_chunked_upload_is_refused_and_nothing_is_sealed() {
+    let backend = fake_object_store().await;
+    let app = gateway(&backend);
+    let payload = filler(400);
+    let path = format!("/{BUCKET}/tampered.bin");
 
     let refused = call(
         &app,
-        signed_as(
-            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
-            "PUT",
-            &format!("/{BUCKET}/streamed.bin"),
-            "",
-            b"anything",
+        chunked(&path, &payload).chunk_size(100).corrupt().request(),
+    )
+    .await;
+
+    // The caller hears about its own signature, not about the storage backend — the
+    // decoder's verdict has to travel past the aborted stream to say so.
+    assert_eq!(refused.status, 403, "{}", refused.text());
+    assert!(
+        refused.text().contains("SignatureDoesNotMatch"),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(get(&app, "tampered.bin", &[]).await.status, 404);
+    assert!(backend.all_bytes().is_empty());
+}
+
+#[tokio::test]
+async fn a_chain_that_fails_only_after_its_last_plaintext_byte_is_never_indexed() {
+    // The adversarial boundary SUP-125 found, in the shape it takes here: the peer
+    // flushes every plaintext byte, waits, and only then sends the framing that rejects
+    // them. Without the held-back byte the sealed length derived from
+    // `x-amz-decoded-content-length` would already be satisfied, the backend's write
+    // would return, and `put_object` would write the index row — making a visible object,
+    // sealed under the bucket's key and recorded as this tenant's data, whose chunk chain
+    // never verified.
+    let backend = fake_object_store().await;
+    let app = gateway(&backend);
+    // An exact multiple of CHUNK, deliberately: a plaintext that ends mid-chunk is held
+    // back by `encrypting_stream`'s own buffering anyway, and would pass this test
+    // whether or not the byte is withheld. Whole chunks are where the hole is.
+    let payload = filler(5 * CHUNK as usize);
+    let path = format!("/{BUCKET}/split-tampered.bin");
+
+    let refused = call(
+        &app,
+        chunked(&path, &payload)
+            .corrupt()
+            .split_at_last_payload_byte(),
+    )
+    .await;
+
+    assert_eq!(refused.status, 403, "{}", refused.text());
+    assert!(
+        refused.text().contains("SignatureDoesNotMatch"),
+        "{}",
+        refused.text()
+    );
+    // Nothing in the index…
+    assert_eq!(get(&app, "split-tampered.bin", &[]).await.status, 404);
+    assert!(
+        call(
+            &app,
+            signed("GET", &format!("/{BUCKET}"), "list-type=2", b"", &[])
+        )
+        .await
+        .text()
+        .contains("<KeyCount>0</KeyCount>"),
+        "a body that failed verification must not become a listed object"
+    );
+    // …and nothing readable on the backend: at worst an orphan nobody points at.
+    assert!(backend.all_bytes().is_empty());
+}
+
+#[tokio::test]
+async fn an_upload_split_at_that_same_boundary_still_seals_whole() {
+    // The other half of the held-back byte: it must be released, and released in order,
+    // when the chain does verify — otherwise every honest chunked upload is short by one.
+    let backend = fake_object_store().await;
+    let app = gateway(&backend);
+    let payload = filler(5 * CHUNK as usize);
+    let path = format!("/{BUCKET}/split-valid.bin");
+
+    let stored = call(&app, chunked(&path, &payload).split_at_last_payload_byte()).await;
+    assert_eq!(stored.status, 200, "{}", stored.text());
+
+    let read = get(&app, "split-valid.bin", &[]).await;
+    assert_eq!(read.body, payload);
+}
+
+#[tokio::test]
+async fn an_empty_signed_chunked_upload_is_sealed_once_its_one_chunk_verifies() {
+    let backend = fake_object_store().await;
+    let app = gateway(&backend);
+    let path = format!("/{BUCKET}/empty-chunked.bin");
+
+    let stored = call(&app, chunked(&path, b"").request()).await;
+    assert_eq!(stored.status, 200, "{}", stored.text());
+
+    let read = get(&app, "empty-chunked.bin", &[]).await;
+    assert_eq!(read.status, 200);
+    assert!(read.body.is_empty());
+    assert_eq!(read.header("content-length").as_deref(), Some("0"));
+}
+
+#[tokio::test]
+async fn an_empty_object_whose_one_chunk_does_not_verify_is_refused_too() {
+    // Zero length is the one shape the held-back byte cannot cover: there is no
+    // plaintext byte to withhold, and `part_cipher_len(0, _)` is zero, so the backend's
+    // write is satisfied by a body it never polls — and the chain would never run at
+    // all. An empty object is a single final chunk, so its signature is the only thing
+    // in it to break.
+    let backend = fake_object_store().await;
+    let app = gateway(&backend);
+    let path = format!("/{BUCKET}/empty-tampered.bin");
+
+    let refused = call(&app, chunked(&path, b"").corrupt_last_signature().request()).await;
+
+    assert_eq!(refused.status, 403, "{}", refused.text());
+    assert!(
+        refused.text().contains("SignatureDoesNotMatch"),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(get(&app, "empty-tampered.bin", &[]).await.status, 404);
+    assert!(
+        call(
+            &app,
+            signed("GET", &format!("/{BUCKET}"), "list-type=2", b"", &[])
+        )
+        .await
+        .text()
+        .contains("<KeyCount>0</KeyCount>"),
+        "an empty body whose chain never verified must not become a listed object"
+    );
+}
+
+#[tokio::test]
+async fn a_signed_chunked_upload_part_assembles_into_the_object() {
+    // What a Java SDK's transfer manager does for a large object: every `UploadPart` is
+    // its own signed chunked request.
+    let backend = fake_object_store().await;
+    let app = gateway(&backend);
+    let key = "multipart/chunked.bin";
+    let upload_id = start_upload(&app, key).await;
+
+    let payload = filler(200);
+    let path = format!("/{BUCKET}/{key}");
+    let query = format!("partNumber=1&uploadId={upload_id}");
+    let uploaded = call(
+        &app,
+        chunked(&path, &payload)
+            .chunk_size(60)
+            .query(&query)
+            .request(),
+    )
+    .await;
+    assert_eq!(uploaded.status, 200, "{}", uploaded.text());
+
+    let completed =
+        complete_with_part(&app, key, &upload_id, &uploaded.header("etag").unwrap()).await;
+    assert_eq!(completed.status, 200, "{}", completed.text());
+
+    let read = get(&app, key, &[]).await;
+    assert_eq!(read.body, payload);
+}
+
+#[tokio::test]
+async fn a_part_whose_chain_fails_late_is_never_recorded_against_a_slot() {
+    // The same hazard one level down. A part that sealed completely before its tail
+    // failed would be recorded against a slot — and could then be named by
+    // `CompleteMultipartUpload`, which is how it would become a visible object.
+    let backend = fake_object_store().await;
+    let app = gateway(&backend);
+    let key = "multipart/tampered.bin";
+    let upload_id = start_upload(&app, key).await;
+
+    let payload = filler(5 * CHUNK as usize);
+    let path = format!("/{BUCKET}/{key}");
+    let query = format!("partNumber=1&uploadId={upload_id}");
+    let refused = call(
+        &app,
+        chunked(&path, &payload)
+            .query(&query)
+            .corrupt()
+            .split_at_last_payload_byte(),
+    )
+    .await;
+    assert_eq!(refused.status, 403, "{}", refused.text());
+
+    // The slot was consumed, but no part row points at it, so there is nothing to name.
+    let listed = call(
+        &app,
+        signed(
+            "GET",
+            &format!("/{BUCKET}/{key}"),
+            &format!("uploadId={upload_id}"),
+            b"",
             &[],
         ),
     )
     .await;
-    assert_eq!(refused.status, 501);
-    assert!(refused.text().contains("chunked"), "{}", refused.text());
-    assert!(backend.keys().is_empty());
+    assert!(!listed.text().contains("<Part>"), "{}", listed.text());
+
+    let completed = complete_with_part(&app, key, &upload_id, "\"anything\"").await;
+    assert_eq!(completed.status, 400, "{}", completed.text());
+    assert!(
+        completed.text().contains("InvalidPart"),
+        "{}",
+        completed.text()
+    );
+    assert_eq!(get(&app, key, &[]).await.status, 404);
 }
+
+// A *presigned* request that declares signed chunks has no chain to verify them
+// against, and is refused rather than sealed. There is no presigned request builder here
+// — that decision is unit-tested in `gateway_proxy::encrypted::aws_chunked` and driven
+// against a real SDK-signed URL in `tests/e2e/src/encrypted.e2e.ts`.
 
 #[tokio::test]
 async fn an_unsigned_chunked_upload_is_unwrapped_before_it_is_sealed() {
