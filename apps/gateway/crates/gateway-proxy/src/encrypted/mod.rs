@@ -52,6 +52,7 @@ use gateway_crypto::{
 
 use crate::backend::ResolvedBackend;
 use crate::bulk_delete::MAX_DELETE_KEYS;
+use crate::checksum::{verify_content_md5, verify_content_sha256};
 use crate::chunked_body::verified_empty_stream;
 
 use aws_chunked::{plaintext_of, Plaintext};
@@ -622,6 +623,14 @@ impl EncryptedGateway {
         let params = Query::of(ctx.parts);
         let upload = self.require_upload(ctx, &params).await?;
         let body = collect(body, MAX_REQUEST_DOCUMENT).await?;
+        // This mode has always been the only party that sees the client's completion
+        // document — it builds its own for the backend — so the checks a forwarded body
+        // got from the backend never happened here at all. Same two as the re-sign path's
+        // rewrite (`crate::multipart`), and for the same reason: these are the headers
+        // that describe *this document*. An `x-amz-checksum-*` on a completion describes
+        // the assembled object and is no claim about the XML (SUP-999).
+        verify_content_sha256(&ctx.parts.headers, &body)?;
+        verify_content_md5(&ctx.parts.headers, &body)?;
         let requested = xml::parse_complete_request(&body)?;
 
         let uploaded = self.index.list_parts(&upload.id).await?;
@@ -655,16 +664,11 @@ impl EncryptedGateway {
             chosen.push(found.clone());
         }
 
-        let mut completion =
-            String::from(r#"<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload>"#);
-        for part in &chosen {
-            completion.push_str(&format!(
-                "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
-                part.part_number,
-                gateway_core::xml::escape(&part.backend_etag)
-            ));
-        }
-        completion.push_str("</CompleteMultipartUpload>");
+        let completion = xml::complete_request(
+            chosen
+                .iter()
+                .map(|part| (part.part_number, part.backend_etag.as_str())),
+        );
 
         send_ok(
             ctx.backend,

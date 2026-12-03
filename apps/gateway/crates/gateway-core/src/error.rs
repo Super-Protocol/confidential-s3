@@ -137,6 +137,16 @@ pub enum GatewayError {
     #[error("the content digest does not match the body")]
     BadDigest,
 
+    /// An `x-amz-content-sha256` stating a full-payload hex digest that is not the hash
+    /// of the body that arrived.
+    ///
+    /// SigV4 signs the *declared* value; nothing in the signature compares it with the
+    /// bytes. A forwarded body is held to it by the backend, which was given the
+    /// client's own hash — so this is reported only where the gateway is the one party
+    /// that sees the body, and would otherwise be nobody's check at all (SUP-999).
+    #[error("the body does not match the x-amz-content-sha256 it was signed with")]
+    ContentSha256Mismatch,
+
     /// A `Range` that names no byte of the object. The one range failure S3 reports;
     /// everything else it clamps or ignores.
     #[error("the requested range is not satisfiable")]
@@ -307,6 +317,13 @@ impl GatewayError {
                 StatusCode::BAD_REQUEST,
                 "BadDigest",
                 "The Content-MD5 you specified did not match what we received.".into(),
+            ),
+            GatewayError::ContentSha256Mismatch => (
+                StatusCode::BAD_REQUEST,
+                "XAmzContentSHA256Mismatch",
+                "The provided 'x-amz-content-sha256' header does not match what was \
+                 computed."
+                    .into(),
             ),
             GatewayError::InvalidRange => (
                 StatusCode::RANGE_NOT_SATISFIABLE,
