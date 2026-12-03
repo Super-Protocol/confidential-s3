@@ -425,6 +425,44 @@ async fn paging_sees_every_key_exactly_once_even_across_a_rolled_up_folder() {
 }
 
 #[tokio::test]
+async fn a_listing_of_nothing_is_not_truncated() {
+    let pool = with_pool!(pool);
+    let store = store(&pool);
+    let bucket = encrypted_bucket(&pool).await;
+
+    for key in ["a.txt", "b.txt"] {
+        store.put_object(&bucket, &object(key, 1)).await.unwrap();
+    }
+
+    // A truncated empty page carries no cursor to resume after, so a client paging until
+    // `IsTruncated` is false never terminates. `max_keys` of 0 is the one query that can
+    // produce one, and it asked for nothing. `InMemoryObjectIndex` answers the same way.
+    let page = store.list_objects(&bucket, &flat("", 0)).await.unwrap();
+    assert!(page.objects.is_empty());
+    assert!(page.common_prefixes.is_empty());
+    assert!(!page.is_truncated);
+    assert_eq!(page.next, None);
+
+    // And a resumed one must not hand back the cursor it was given: that is the token the
+    // client would send again, forever.
+    let resumed = store
+        .list_objects(
+            &bucket,
+            &ListQuery {
+                after: Some(ListCursor {
+                    key: "a.txt".into(),
+                    skip_prefix: false,
+                }),
+                ..flat("", 0)
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!resumed.is_truncated);
+    assert_eq!(resumed.next, None);
+}
+
+#[tokio::test]
 async fn start_after_resumes_where_a_client_says_rather_than_at_the_beginning() {
     let pool = with_pool!(pool);
     let store = store(&pool);
