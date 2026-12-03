@@ -111,6 +111,19 @@ describe.each(LOCKED_BUCKETS)('the versioned presentation of a $mode lock bucket
     expect(listed.Versions?.[0]?.VersionId).toBe(current);
   });
 
+  it('serves a version-qualified read whose If-Match agrees with it', async () => {
+    // The id is a condition on the stored bytes, not a hint: a plaintext read that names
+    // one is forwarded with `If-Match` on the ETag the id was verified against, so a
+    // client's own `If-Match` for those same bytes has to still be served (ADR-002 §1.1).
+    const read = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+    const current = read.VersionId as string;
+
+    const served = await s3.send(
+      new GetObjectCommand({ Bucket: bucket, Key: key, VersionId: current, IfMatch: read.ETag }),
+    );
+    expect(served.VersionId).toBe(current);
+  });
+
   it('answers NoSuchVersion for an id that is not the current version', async () => {
     for (const versionId of ['r9Qh2v1pL0sYc8KmTbN4wXeZ', 'null']) {
       const refused = await failure(s3.send(new GetObjectCommand({ Bucket: bucket, Key: key, VersionId: versionId })));
@@ -156,6 +169,37 @@ describe.each(LOCKED_BUCKETS)('the versioned presentation of a $mode lock bucket
     expect(listed.DeleteMarkers ?? []).toHaveLength(0);
   });
 });
+
+// Plaintext only: the `external_encrypted` path serves the object from the index and has
+// never honoured a conditional header at all, so there is no client `If-Match` there to
+// contradict and nothing for the gateway to decide. That gap is older than this surface and
+// is not narrowed here.
+describe.each(LOCKED_BUCKETS.filter(({ mode }) => mode !== 'external-encrypted'))(
+  'a contradictory If-Match on a version-qualified read of a $mode bucket',
+  ({ bucket }) => {
+    const key = `versioning/${bucket}.txt`;
+
+    it('is answered rather than quietly loosened', async () => {
+      // The gateway replaces `If-Match` with the ETag the version id was verified against.
+      // `If-Match` is a disjunction, so that is only equivalent when the client's own list
+      // contains it — when it does not, the request cannot succeed, and the gateway gives
+      // it the 412 the backend would have.
+      const read = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+      const refused = await failure(
+        s3.send(
+          new GetObjectCommand({
+            Bucket: bucket,
+            Key: key,
+            VersionId: read.VersionId,
+            IfMatch: '"not-this-object"',
+          }),
+        ),
+      );
+      expect(refused.status).toBe(412);
+      expect(refused.code).toBe('PreconditionFailed');
+    });
+  },
+);
 
 describe('a bucket created without Object Lock', () => {
   const key = 'versioning/plain.txt';

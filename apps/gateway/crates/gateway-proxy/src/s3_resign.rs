@@ -354,12 +354,19 @@ fn headers_to_preserve(headers: &http::HeaderMap, decoded: bool) -> Vec<(String,
 ///   `X-Amz-Algorithm`, `X-Amz-Credential`, `X-Amz-Signature` and friends. We re-sign with
 ///   header auth, and a backend that sees both forms answers "multiple authentication
 ///   types".
-/// - **`versionId`.** ADR-002 §1: the version id is this gateway's, minted over what
-///   identifies the stored bytes, and the pipeline has already checked that it names the
-///   object's current version. Forwarding it would hand a backend an id from a namespace
-///   it has never heard of — refused outright by a backend with versioning off, and on an
+/// - **A `?versionId=` in the query.** ADR-002 §1: the version id is this gateway's, minted
+///   over what identifies the stored bytes, and the pipeline has already checked that it
+///   names the object's current version and made the read conditional on the ETag it was
+///   checked against. Forwarding the id itself would hand a backend one from a namespace it
+///   has never heard of — refused outright by a backend with versioning off, and on an
 ///   `external` bucket over a real versioned S3 it would address a version of *that*
 ///   bucket's history, which this deployment neither records nor reports.
+///
+///   **Only the query.** A `DeleteObjects` body's per-entry `<VersionId>` is forwarded
+///   verbatim with the rest of that document, so the gateway's id does reach the backend
+///   there. SUP-993 owns `DeleteObjects` — it turns the batch into a per-key decision on
+///   every mode — and validating the id per entry and stripping it before forwarding
+///   belongs with that change, not with this one.
 fn strip_presigned_query_params(query: &str) -> String {
     if query.is_empty() {
         return String::new();

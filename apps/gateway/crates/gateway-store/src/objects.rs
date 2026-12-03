@@ -171,10 +171,32 @@ impl ObjectIndex for PostgresControlPlane {
         &self,
         bucket_id: &str,
         key: &str,
+        expected_backend_key: Option<&str>,
         now: i64,
     ) -> Result<IndexedDelete, GatewayError> {
         let mut tx = self.pool.begin().await.map_err(store_error)?;
         self.lock_key(&mut tx, bucket_id, key).await?;
+
+        // Inside the advisory lock, so the comparison and the delete are one decision
+        // (ADR-002 §1.1). The `?versionId=` check that produced `expected_backend_key` ran
+        // a round trip earlier; a delete merely *preceded* by it destroys whatever an
+        // overwrite put at the key in between, which is the one failure in this feature
+        // that loses data nobody asked to lose.
+        if let Some(expected) = expected_backend_key {
+            let current: Option<String> = sqlx::query_scalar(
+                "SELECT backend_key FROM encrypted_objects \
+                 WHERE bucket_id = $1::uuid AND object_key = $2",
+            )
+            .bind(bucket_id)
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(store_error)?;
+            if current.as_deref() != Some(expected) {
+                tx.rollback().await.map_err(store_error)?;
+                return Ok(IndexedDelete::VersionMismatch);
+            }
+        }
 
         if is_protected(&mut tx, bucket_id, key, now).await? {
             tx.rollback().await.map_err(store_error)?;

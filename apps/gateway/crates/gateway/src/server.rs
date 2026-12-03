@@ -85,7 +85,7 @@ use gateway_policy::{PolicyEngine, PolicyStore, SubjectPolicy};
 use gateway_proxy::{
     proxy_to_backend, BackendResolver, BucketProvisioner, ControlPlaneBackendResolver,
     EncryptedGateway, EncryptedRequest, LockRequest, LockStore, ObjectIndex, ObjectLockGateway,
-    VersioningGateway, VersionsRequest,
+    VersionGuard, VersioningGateway, VersionsRequest,
 };
 use gateway_store::{PostgresControlPlane, StoreConfig};
 
@@ -282,7 +282,7 @@ async fn s3(State(state): State<AppState>, request: Request) -> Response {
 }
 
 async fn handle_s3(state: AppState, request: Request) -> Result<Response, GatewayError> {
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
 
     // 1. Who is this, and did they really sign this request?
     let authed = state.authenticator.authenticate(&parts).await?;
@@ -369,16 +369,23 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
     //     request naming a version that is not the current one must not touch the one that
     //     is. An empty value is treated as absent — it names nothing, and refusing it
     //     would be a 404 for a query parameter a client sent by accident.
+    //
+    //     The check is not the guarantee. It is a round trip of its own, and an operation
+    //     that merely *follows* it hands an overwrite landing in between exactly what
+    //     §1.1 forbids — the new bytes under the old id, or worse, a delete of the new
+    //     object. So the guard carries the discriminator it verified against, and each
+    //     path below makes its own operation conditional on it.
     let requested_version =
         gateway_core::s3::param(&query, "versionId").filter(|id| !id.is_empty());
-    if let Some(requested) = &requested_version {
-        if version_qualified(operation) {
+    let version_guard = match &requested_version {
+        Some(requested) if version_qualified(operation) => Some(
             state
                 .versions
                 .require_current_version(&bucket, Some(&backend), &decoded_key, &key, requested)
-                .await?;
-        }
-    }
+                .await?,
+        ),
+        _ => None,
+    };
 
     // 6b. The three versioning verbs (ADR-002 §1), answered from what the gateway already
     //     knows about the bucket — on *every* bucket, not only a lock-enabled one, because
@@ -460,13 +467,18 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
     // 6f. The id of the version a delete is about to remove (ADR-002 §5). Minted now:
     //     after the refusal, so a delete that is going to be denied does not pay for it,
     //     and before the delete, because afterwards there is nothing left to mint it from.
-    let deleted_version = if bucket.lock.enabled && operation == Operation::DeleteObject {
-        state
-            .versions
-            .current_version_id(&bucket, Some(&backend), &decoded_key, &key)
-            .await?
-    } else {
-        None
+    //
+    //     A version-qualified delete has already established it in 6a and is conditional on
+    //     it, so it reports the id it was given rather than paying for a second `HEAD`.
+    let known_version = match (&requested_version, version_guard.is_some()) {
+        (Some(requested), true) => Some(requested.clone()),
+        _ if bucket.lock.enabled && operation == Operation::DeleteObject => {
+            state
+                .versions
+                .current_version_id(&bucket, Some(&backend), &decoded_key, &key)
+                .await?
+        }
+        _ => None,
     };
 
     // An encrypted bucket has nothing on the backend to forward a request to: the names
@@ -489,17 +501,37 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
                 // Written inside the index transaction on this mode, which is what makes
                 // the commit and the lock one event.
                 requested_lock,
+                // Compared where the row is read, and for a delete inside the per-key
+                // advisory-lock transaction — so the version check and the operation it
+                // guards are one decision on this mode (ADR-002 §1.1).
+                expected_backend_key: version_guard
+                    .as_ref()
+                    .and_then(|guard| guard.backend_key())
+                    .map(str::to_string),
             })
             .await?
     } else {
-        proxy_to_backend(
+        // The re-sign path has one conditional, and `If-Match` with the ETag the version
+        // id was verified against is exactly the condition the id *is*. A GET or a HEAD is
+        // therefore held to it by the backend; a `412` means the version went away between
+        // the check and the read, which is `NoSuchVersion`.
+        //
+        // `DeleteObject` gets no such guard: Garage has no conditional delete, so the
+        // window stays open on `internal` and `external` and is recorded in
+        // `apps/gateway/README.md` beside the retention one rather than left implied.
+        let guarded = guard_with_if_match(&mut parts, operation, version_guard.as_ref())?;
+        let response = proxy_to_backend(
             parts.clone(),
             Body::new(body),
             &backend,
             &key,
             authed.signed_chunks.as_ref(),
         )
-        .await?
+        .await?;
+        if guarded && response.status() == axum::http::StatusCode::PRECONDITION_FAILED {
+            return Err(GatewayError::NoSuchVersion);
+        }
+        response
     };
 
     // 7. The lock the write asked for, now that there is an object to attach it to, and
@@ -533,10 +565,46 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
         &bucket,
         &decoded_key,
         operation,
-        deleted_version,
+        known_version,
         response,
     )
     .await
+}
+
+/// Make a plaintext read conditional on the ETag its `?versionId=` was verified against.
+///
+/// Returns whether an `If-Match` was installed, which is what makes a backend `412`
+/// readable as `NoSuchVersion` rather than as the client's own precondition failing.
+///
+/// A client that sent its *own* `If-Match` is not quietly loosened. `If-Match` is a
+/// disjunction, so replacing a list with one entry is equivalent only when that entry is in
+/// it; when it is not, the request is one that cannot succeed and gets the `412` the backend
+/// would have given it.
+fn guard_with_if_match(
+    parts: &mut axum::http::request::Parts,
+    operation: Operation,
+    guard: Option<&VersionGuard>,
+) -> Result<bool, GatewayError> {
+    if !matches!(operation, Operation::GetObject | Operation::HeadObject) {
+        return Ok(false);
+    }
+    let Some(etag) = guard.and_then(|guard| guard.etag()) else {
+        return Ok(false);
+    };
+
+    let sent = parts
+        .headers
+        .get(axum::http::header::IF_MATCH)
+        .and_then(|value| value.to_str().ok());
+    if !gateway_proxy::versions::if_match_admits(sent, etag) {
+        return Err(GatewayError::PreconditionFailed);
+    }
+
+    let value = axum::http::HeaderValue::from_str(etag).map_err(|_| {
+        GatewayError::Backend("the backend reported an ETag that is not a header value".into())
+    })?;
+    parts.headers.insert(axum::http::header::IF_MATCH, value);
+    Ok(true)
 }
 
 /// Whether `?versionId=` qualifies this operation (ADR-002 §2).
@@ -566,10 +634,16 @@ fn version_qualified(operation: Operation) -> bool {
 /// specific object, and on no response of any other bucket — which is what AWS does for an
 /// unversioned bucket.
 ///
-/// `removed` is the id minted before a delete, since afterwards the object it named is
-/// gone. Everything else is minted from what the response already carries: the ETag on the
-/// two plaintext modes, which costs nothing, and one index read on an encrypted bucket,
-/// whose discriminator is the `backend_key` only the index holds.
+/// `known` is the id this request has already established: the one a `?versionId=` was
+/// verified against and the operation was held to, or — for a delete that named no version
+/// — the one minted before the object went away. It is reported verbatim where it exists,
+/// which is both cheaper and more honest than minting again: a second mint is a second read
+/// of a key another writer may have moved on by now, and reporting *that* id for bytes
+/// served under the old one is the §1.1 property broken in the response headers.
+///
+/// Everything else is minted from what the response already carries: the ETag on the two
+/// plaintext modes, which costs nothing, and one index read on an encrypted bucket, whose
+/// discriminator is the `backend_key` only the index holds.
 ///
 /// `x-amz-delete-marker` is never sent, because this product has no delete markers to
 /// report (ADR-002 §1.2).
@@ -578,7 +652,7 @@ async fn report_version_id(
     bucket: &Bucket,
     key: &str,
     operation: Operation,
-    removed: Option<String>,
+    known: Option<String>,
     response: Response,
 ) -> Result<Response, GatewayError> {
     if !bucket.lock.enabled || !response.status().is_success() {
@@ -587,9 +661,12 @@ async fn report_version_id(
 
     match operation {
         // A delete reports the version it removed, which was read before it was removed.
-        Operation::DeleteObject => Ok(with_version_id(response, removed)),
+        Operation::DeleteObject => Ok(with_version_id(response, known)),
 
         Operation::GetObject | Operation::HeadObject | Operation::PutObject => {
+            if known.is_some() {
+                return Ok(with_version_id(response, known));
+            }
             let etag = response
                 .headers()
                 .get(axum::http::header::ETAG)
@@ -1420,6 +1497,81 @@ mod tests {
         }
     }
 
+    /// The same fake backend, with an overwrite landing **between** the version check and
+    /// the operation it guards — the race ADR-002 §1.1 forbids, and the one a backup tool
+    /// walks into whenever it prunes by stored version id while something rewrites the key.
+    ///
+    /// The `HEAD` is the version check; answering it flips the object's ETag, so whatever
+    /// runs next is looking at different bytes. `If-Match` is honoured as a real backend
+    /// honours it, which is what gives the gateway a `412` to turn into `NoSuchVersion`.
+    async fn fake_engine_overwritten_after_the_check() -> FakeEngine {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let signers = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let overwritten = Arc::new(AtomicUsize::new(0));
+        let (s, k, c) = (seen.clone(), signers.clone(), calls.clone());
+
+        let app = Router::new().fallback(any(move |req: Request| {
+            let (s, k, c, overwritten) = (s.clone(), k.clone(), c.clone(), overwritten.clone());
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                let query = req
+                    .uri()
+                    .query()
+                    .map(|q| format!("?{q}"))
+                    .unwrap_or_default();
+                s.lock()
+                    .unwrap()
+                    .push(format!("{} {}{}", req.method(), req.uri().path(), query));
+                k.lock().unwrap().push(signer_of(req.headers()));
+
+                let etag = if overwritten.load(Ordering::SeqCst) == 0 {
+                    BACKEND_ETAG
+                } else {
+                    OVERWRITTEN_ETAG
+                };
+                // The version check is a HEAD; the rewrite lands the moment it is answered.
+                if req.method() == http::Method::HEAD {
+                    overwritten.store(1, Ordering::SeqCst);
+                }
+                let if_match = req
+                    .headers()
+                    .get(http::header::IF_MATCH)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                if let Some(wanted) = if_match {
+                    if wanted != etag {
+                        return (
+                            StatusCode::PRECONDITION_FAILED,
+                            "<?xml version=\"1.0\"?><Error><Code>PreconditionFailed</Code></Error>"
+                                .to_string(),
+                        )
+                            .into_response();
+                    }
+                }
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::ETAG, etag)],
+                    "engine-ok".to_string(),
+                )
+                    .into_response()
+            }
+        }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        FakeEngine {
+            endpoint: format!("http://{}", addr),
+            seen,
+            signers,
+            calls,
+        }
+    }
+
     struct AlwaysReady;
 
     #[async_trait]
@@ -1480,6 +1632,18 @@ mod tests {
         }
     }
 
+    /// A lock-enabled bucket in the one mode the gateway *serves*: its version id comes
+    /// from the object index rather than from a backend ETag, so it is a second
+    /// implementation of §1.1 and needs its own coverage.
+    fn locked_encrypted_bucket(workspace: &str, name: &str, id: &str) -> Bucket {
+        Bucket {
+            mode: BucketMode::ExternalEncrypted,
+            back_storage_id: Some("bs-1".into()),
+            backend_bucket: Some(BACKEND_BUCKET.into()),
+            ..locked_bucket(workspace, name, id)
+        }
+    }
+
     fn iam() -> InMemoryIam {
         InMemoryIam::new()
             .with_service_account(gateway_auth::ServiceAccount {
@@ -1493,6 +1657,7 @@ mod tests {
             .with_bucket(bucket("ws-2", "theirs", "bkt-3"))
             .with_bucket(external_bucket("ws-1", "outsourced", "bkt-4"))
             .with_bucket(locked_bucket("ws-1", "vault", "bkt-5"))
+            .with_bucket(locked_encrypted_bucket("ws-1", "sealed-vault", "bkt-6"))
     }
 
     /// What the control plane materializes for a service account granted read, write and
@@ -1528,6 +1693,8 @@ mod tests {
     /// (ADR-002 §1.1), so a test can tell "a different object" from "the same one".
     const BACKEND_ETAG: &str = "\"d41d8cd98f00b204e9800998ecf8427e\"";
     const COMPLETED_ETAG: &str = "\"3858f62230ac3c915f300c664312c11f-2\"";
+    /// What the object's ETag becomes once the racing overwrite has landed.
+    const OVERWRITTEN_ETAG: &str = "\"0cc175b9c0f1b6a831c399e269772661\"";
 
     /// The gateway with its internal engine and the external bucket's back storage on
     /// two different servers, so a request landing on the wrong one is visible.
@@ -1603,6 +1770,69 @@ mod tests {
         state
     }
 
+    /// The same state, with one object index shared by the encrypted data path and by
+    /// everything else that reads it — the versioning and lock surfaces.
+    ///
+    /// Production wires all three to the same `PostgresControlPlane`; two in-memory
+    /// instances would be a bucket whose contents depend on which surface is asking.
+    fn state_with_index(
+        engine: &FakeEngine,
+        rules: Vec<PolicyRule>,
+        index: Arc<gateway_proxy::InMemoryObjectIndex>,
+    ) -> AppState {
+        let mut state = state_with_external(engine, engine, rules);
+        state.backends = Arc::new(ControlPlaneBackendResolver::new(
+            InternalEngine {
+                endpoint: engine.endpoint.clone(),
+                access_key: ENGINE_ACCESS_KEY.into(),
+                secret_key: "SK1".into(),
+                region: "garage".into(),
+            },
+            Arc::new(
+                InMemoryBackStorages::new()
+                    .with_bucket("bkt-4", back_storage(&engine.endpoint))
+                    .with_bucket("bkt-6", back_storage(&engine.endpoint)),
+            ),
+        ));
+        state.encrypted = Arc::new(EncryptedGateway::new(
+            index.clone(),
+            Arc::new(gateway_proxy::InMemoryBucketKeys::new()),
+            gateway_crypto::DEFAULT_CHUNK_SIZE,
+        ));
+        state.versions = Arc::new(VersioningGateway::new(index.clone(), test_version_ids()));
+        state.object_lock = Arc::new(gateway_proxy::ObjectLockGateway::new(
+            state.locks.clone(),
+            index,
+        ));
+        state
+    }
+
+    /// An object in the index, as the encrypted write path would have left it — empty, so
+    /// a `GET` of it never asks the backend for ciphertext there is none of.
+    async fn indexed(index: &gateway_proxy::InMemoryObjectIndex, key: &str, backend_key: &str) {
+        use gateway_proxy::{IndexedObject, ObjectIndex as _};
+        index
+            .put_object(
+                "bkt-6",
+                &IndexedObject {
+                    object_key: key.into(),
+                    backend_key: backend_key.into(),
+                    size: 0,
+                    content_type: None,
+                    etag: "\"d41d8cd98f00b204e9800998ecf8427e\"".into(),
+                    layout: gateway_crypto::ObjectLayout {
+                        chunk_size: 65536,
+                        parts: Vec::new(),
+                    },
+                    wrapped_dek: "wrapped".into(),
+                    user_metadata: Default::default(),
+                    last_modified: "2026-12-01T10:00:00.000Z".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
     fn granted(engine: &FakeEngine) -> AppState {
         state_with(engine, default_rules())
     }
@@ -1674,6 +1904,14 @@ mod tests {
                     .iter()
                     .chain(lock_actions.iter())
                     .map(|action| PolicyRule::allow("sa-1", "/s3/bkt-5/**", action)),
+            )
+            // `sealed-vault`, the lock-enabled encrypted bucket: granted identically,
+            // because the lock and versioning surfaces are not where the modes differ.
+            .chain(
+                ["read", "write", "delete", "list"]
+                    .iter()
+                    .chain(lock_actions.iter())
+                    .map(|action| PolicyRule::allow("sa-1", "/s3/bkt-6/**", action)),
             )
             .chain(
                 lock_actions
@@ -2577,6 +2815,183 @@ mod tests {
         let (_, headers, _) =
             send_response(state(), signed("GET", "/photos/a.jpg", "", "sa-1")).await;
         assert!(version_id_of(&headers).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_read_is_held_to_the_version_it_asked_for_when_an_overwrite_lands_mid_request() {
+        // ADR-002 §1.1's first property, on the plaintext modes. The check is a round trip
+        // of its own, so a read that merely *follows* it serves whatever the overwrite put
+        // there — under the old id, which is the property broken in the one way a client
+        // cannot detect. `If-Match` with the verified ETag is what makes the backend decide
+        // it, and its `412` is what this turns into `NoSuchVersion`.
+        let engine = fake_engine_overwritten_after_the_check().await;
+        let state = || state_with(&engine, vault_rules(&[]));
+
+        // The id of the bytes that are there now. No HEAD in this request, so nothing has
+        // been overwritten yet.
+        let (_, headers, _) = send_response(state(), signed("GET", VAULT, "", "sa-1")).await;
+        let current = version_id_of(&headers).expect("a lock bucket reports its version");
+
+        for method in ["GET", "HEAD"] {
+            let (status, body) = send(
+                state(),
+                signed(method, VAULT, &format!("versionId={current}"), "sa-1"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method}: {body}");
+            // A HEAD carries no body, so only the GET has a code to read.
+            if method == "GET" {
+                assert_eq!(error_code(&body), "NoSuchVersion");
+            }
+        }
+
+        // The request the backend was asked is the conditional one — that is the whole
+        // mechanism, and a forwarded read without it would have answered `200`.
+        assert!(
+            engine
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|seen| seen.starts_with("GET /bkt-5/a.jpg")),
+            "{:?}",
+            engine.seen.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clients_own_if_match_is_answered_rather_than_quietly_loosened() {
+        // `If-Match` is a disjunction, so replacing a client's list with the one ETag the
+        // version id was verified against is equivalent only when it is in that list. When
+        // it is not, the request cannot succeed and gets the `412` the backend would have
+        // given it — not a `200` for a condition nobody evaluated.
+        let engine = fake_engine().await;
+        let state = || state_with(&engine, vault_rules(&[]));
+
+        let (_, headers, _) = send_response(state(), signed("GET", VAULT, "", "sa-1")).await;
+        let current = version_id_of(&headers).unwrap();
+
+        let (status, body) = send(
+            state(),
+            signed_with(
+                "GET",
+                VAULT,
+                &format!("versionId={current}"),
+                "sa-1",
+                &[("if-match", "\"someone-elses-etag\"")],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+        assert_eq!(error_code(&body), "PreconditionFailed");
+
+        // And an `If-Match` that does admit it is served, because the two conditions agree.
+        let (status, _) = send(
+            state(),
+            signed_with(
+                "GET",
+                VAULT,
+                &format!("versionId={current}"),
+                "sa-1",
+                &[("if-match", BACKEND_ETAG)],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_bucket_holds_a_version_qualified_read_and_delete_to_its_own_version() {
+        // The same property on the mode the gateway *serves*, where the discriminator is
+        // the `backend_key` and the comparison happens where the index row is read — and,
+        // for the delete, inside the per-key advisory-lock transaction, so the check and
+        // the delete are one decision rather than two.
+        let engine = fake_engine().await;
+        let index = Arc::new(gateway_proxy::InMemoryObjectIndex::new());
+        let state = || state_with_index(&engine, vault_rules(&[]), index.clone());
+        const KEY: &str = "/sealed-vault/a.jpg";
+
+        indexed(&index, "a.jpg", "__swarm_encrypted/1").await;
+        let (status, headers, body) = send_response(state(), signed("HEAD", KEY, "", "sa-1")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let stale = version_id_of(&headers).expect("an encrypted lock bucket reports its version");
+
+        // The rewrite lands: same key, new ciphertext under a new backend key.
+        indexed(&index, "a.jpg", "__swarm_encrypted/2").await;
+
+        for method in ["GET", "HEAD", "DELETE"] {
+            let (status, body) = send(
+                state(),
+                signed(method, KEY, &format!("versionId={stale}"), "sa-1"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method}: {body}");
+            // A HEAD carries no body, so only the other two have a code to read.
+            if method != "HEAD" {
+                assert_eq!(error_code(&body), "NoSuchVersion", "{method}");
+            }
+        }
+
+        // The object the rewrite wrote is still there — the expensive half of the race:
+        // a backup tool pruning by stored version id must not destroy it.
+        use gateway_proxy::ObjectIndex as _;
+        assert_eq!(
+            index
+                .get_object("bkt-6", "a.jpg")
+                .await
+                .unwrap()
+                .expect("the rewritten object survives a stale delete")
+                .backend_key,
+            "__swarm_encrypted/2"
+        );
+
+        // And the id that does name the current version still works, on the read and on
+        // the delete, so the guard refuses staleness rather than everything.
+        let (_, headers, _) = send_response(state(), signed("HEAD", KEY, "", "sa-1")).await;
+        let current = version_id_of(&headers).unwrap();
+        assert_ne!(current, stale);
+        let (status, _) = send(
+            state(),
+            signed("DELETE", KEY, &format!("versionId={current}"), "sa-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(index.get_object("bkt-6", "a.jpg").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_version_qualified_delete_pays_for_one_backend_head_and_not_two() {
+        // 6a establishes the id and the delete is conditional on it, so 6f reports the id
+        // it was given rather than reading the key again — which would also be a second
+        // chance to report an id for bytes the delete did not remove.
+        let engine = fake_engine().await;
+        let state = || state_with(&engine, vault_rules(&[]));
+
+        let (_, headers, _) = send_response(state(), signed("GET", VAULT, "", "sa-1")).await;
+        let current = version_id_of(&headers).unwrap();
+        engine.seen.lock().unwrap().clear();
+
+        let (status, headers, _) = send_response(
+            state(),
+            signed("DELETE", VAULT, &format!("versionId={current}"), "sa-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(version_id_of(&headers).as_deref(), Some(current.as_str()));
+        assert_eq!(
+            engine
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|seen| seen.starts_with("HEAD /bkt-5/a.jpg"))
+                .count(),
+            1,
+            "{:?}",
+            engine.seen.lock().unwrap()
+        );
     }
 
     #[tokio::test]

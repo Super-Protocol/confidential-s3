@@ -241,11 +241,35 @@ accepted and means the same position (a key has one version), and a `NextKeyMark
 a `CommonPrefix` resumes *past* that whole run.
 
 `?versionId=` costs one backend `HEAD` on a plaintext bucket, because validating it needs
-the object's ETag — paid only by a request that names a version. One exception is written
-down rather than discovered: **a `DeleteObjects` entry's `<VersionId>` is accepted and not
-validated.** Checking one would need the object's ETag per key, and the batch is still
-forwarded whole rather than decided per key; SUP-993 is what makes `DeleteObjects` a per-key
-decision on every mode, and the check belongs with it.
+the object's ETag — paid only by a request that names a version.
+
+**The check alone would not be the guarantee.** It is a round trip of its own, and an
+operation that merely *follows* it hands an overwrite landing in between exactly what §1.1
+forbids: the new bytes under the old id, or a delete of the new object. So the verified
+discriminator is carried into the operation, and each path makes its own operation
+conditional on it:
+
+| Mode | Operation | What holds it to the version |
+| --- | --- | --- |
+| `internal`, `external` | `GetObject`, `HeadObject` | `If-Match` with the verified ETag; a backend `412` becomes `404 NoSuchVersion` |
+| `internal`, `external` | `DeleteObject` | nothing — see the race below |
+| `external_encrypted` | `GetObject`, `HeadObject` | the `backend_key`, compared where the index row is read |
+| `external_encrypted` | `DeleteObject` | the `backend_key`, compared **inside** the per-key advisory-lock transaction that deletes |
+
+A client's own `If-Match` is not quietly loosened: `If-Match` is a disjunction, so replacing
+its list with the one verified ETag is equivalent only when that ETag is in the list. When it
+is not, the request is one that cannot succeed and the gateway answers the
+`412 PreconditionFailed` the backend would have given it. That decision is a plaintext one,
+because only the plaintext paths replace the header — an `external_encrypted` bucket serves
+the object from the index and ignores conditional headers altogether, which is older than
+this surface and is not narrowed by it.
+
+One exception is written down rather than discovered: **a `DeleteObjects` entry's
+`<VersionId>` is accepted and not validated** — and, on a plaintext bucket, forwarded to the
+backend with the rest of the body. Checking one would need the object's ETag per key, and the
+batch is still forwarded whole rather than decided per key; SUP-993 is what makes
+`DeleteObjects` a per-key decision on every mode, and both the validation and the stripping
+belong with it.
 
 #### A race this does not close, on `internal` and `external`
 
@@ -277,6 +301,34 @@ duration of a multi-gigabyte upload — worse than the race it fixes.
 The client-visible consequence, which the console must not imply otherwise: **set the lock,
 then verify what it protects.** That is the only sequence that is safe against a concurrent
 writer on a plaintext bucket.
+
+#### And the same window on a version-qualified `DeleteObject`
+
+`DELETE /{bucket}/{key}?versionId=…` verifies the id against the object's current ETag and
+then deletes. On a plaintext bucket there is nothing to make the delete conditional on: S3's
+API has no conditional delete and Garage offers none, so an overwrite landing between the
+check and the delete means the **new** object is removed under the old version's id.
+
+**This window is accepted on `internal` and `external`, and closed on `external_encrypted`**
+— there the comparison runs inside the same per-key advisory-lock transaction as the delete,
+so the two are one decision. What is done about it on the plaintext modes:
+
+- the check is the last thing before the request is forwarded, so the window is that one hop
+  and no more;
+- `GetObject` and `HeadObject` *are* conditional, through `If-Match`, so a version-qualified
+  **read** never serves the wrong bytes on any mode. The window is the delete alone;
+- it is written here rather than implied, because the caller that walks into it is an
+  ordinary one: a backup tool pruning by stored version id while something rewrites the same
+  key is its normal behaviour, not an exotic race.
+
+A client that cannot accept the window has the same two answers as for the retention race:
+use an `internal` or `external_encrypted` bucket, or do not delete by version id concurrently
+with writes to the same key.
+
+The retention and legal-hold verbs take `?versionId=` too and have the same shape, on every
+mode. Losing that race over-protects rather than destroys — the lock lands on whatever an
+overwrite put at the key, which is a lock over bytes the caller did not name rather than no
+lock at all — so they are left with the check and no conditional.
 
 #### What is not enforced yet
 

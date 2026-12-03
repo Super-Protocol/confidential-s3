@@ -347,32 +347,10 @@ impl VersioningGateway {
                 .map(|object| self.version_ids.mint(&bucket.id, key, &object.backend_key)));
         }
 
-        let Some(backend) = backend else {
-            return Err(GatewayError::Server(
-                "a plaintext bucket's version id was asked for with no backend".into(),
-            ));
-        };
-        // The encoded key, as the re-sign path forwards it: this request is signed with
-        // the backend's own credential over exactly this path.
-        let response = send(backend, OriginRequest::new(http::Method::HEAD, encoded_key)).await?;
-        match response.status() {
-            StatusCode::NOT_FOUND => Ok(None),
-            status if status.is_success() => {
-                let etag = response
-                    .headers()
-                    .get(http::header::ETAG)
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or_default()
-                    .to_string();
-                Ok(Some(self.version_ids.mint(&bucket.id, key, &etag)))
-            }
-            // Anything else is the backend being unavailable rather than the object being
-            // absent, and must not read as "no such version".
-            status => Err(GatewayError::Backend(format!(
-                "the backend answered {} to a HEAD while reading an object's version id",
-                status
-            ))),
-        }
+        Ok(self
+            .current_etag(backend, encoded_key)
+            .await?
+            .map(|etag| self.version_ids.mint(&bucket.id, key, &etag)))
     }
 
     /// The version id a response naming one object reports in `x-amz-version-id`
@@ -406,7 +384,16 @@ impl VersioningGateway {
     }
 
     /// Whether `requested` names the object's current version, for the `?versionId=` of
-    /// ADR-002 §2.
+    /// ADR-002 §2 — and **what the operation it qualifies must still be looking at**.
+    ///
+    /// The check alone is not the guarantee. §1.1's first property is that a version id
+    /// never addresses different bytes than it did when it was minted, and a check followed
+    /// by an unconditional operation gives an overwrite landing between the two exactly
+    /// that: `GET ?versionId=<old>` would return the new bytes and
+    /// `DELETE ?versionId=<old>` would destroy the new object — which is not an exotic
+    /// race, because a backup tool pruning by stored version id alongside a rewrite of the
+    /// same key is its ordinary behaviour. So this returns the discriminator it verified
+    /// against, and the caller carries it into the operation: see [`VersionGuard`].
     ///
     /// On a bucket without locking the only id that exists is `null`, which is what AWS
     /// reports for an object in a never-versioned bucket — and the check costs nothing,
@@ -418,26 +405,146 @@ impl VersioningGateway {
         key: &str,
         encoded_key: &str,
         requested: &str,
-    ) -> Result<(), GatewayError> {
+    ) -> Result<VersionGuard, GatewayError> {
         if !bucket.lock.enabled {
             return if requested == NULL_VERSION_ID {
-                Ok(())
+                // `null` names whatever is at the key, by definition: there is no second
+                // version it could have meant, so there is nothing to hold still.
+                Ok(VersionGuard::Unversioned)
             } else {
                 Err(GatewayError::NoSuchVersion)
             };
         }
 
-        match self
-            .current_version_id(bucket, backend, key, encoded_key)
+        if bucket.mode == BucketMode::ExternalEncrypted {
+            let object = self.index.get_object(&bucket.id, key).await?;
+            return match object {
+                Some(object)
+                    if self.version_ids.mint(&bucket.id, key, &object.backend_key) == requested =>
+                {
+                    Ok(VersionGuard::BackendKey(object.backend_key))
+                }
+                _ => Err(GatewayError::NoSuchVersion),
+            };
+        }
+
+        let etag = self
+            .current_etag(backend, encoded_key)
             .await?
-        {
-            Some(current) if current == requested => Ok(()),
+            .filter(|etag| self.version_ids.mint(&bucket.id, key, etag) == requested)
             // Including the object not being there at all: a version id that names no
             // current version names nothing, and `null` is reserved for the unversioned
             // presentation so it never matches here either.
-            _ => Err(GatewayError::NoSuchVersion),
+            .ok_or(GatewayError::NoSuchVersion)?;
+        Ok(VersionGuard::Etag(etag))
+    }
+
+    /// The ETag the backend currently reports for `key`, or `None` when there is no object.
+    async fn current_etag(
+        &self,
+        backend: Option<&ResolvedBackend>,
+        encoded_key: &str,
+    ) -> Result<Option<String>, GatewayError> {
+        let Some(backend) = backend else {
+            return Err(GatewayError::Server(
+                "a plaintext bucket's version id was asked for with no backend".into(),
+            ));
+        };
+        // The encoded key, as the re-sign path forwards it: this request is signed with
+        // the backend's own credential over exactly this path.
+        let response = send(backend, OriginRequest::new(http::Method::HEAD, encoded_key)).await?;
+        match response.status() {
+            StatusCode::NOT_FOUND => Ok(None),
+            status if status.is_success() => Ok(Some(
+                response
+                    .headers()
+                    .get(http::header::ETAG)
+                    .and_then(|value| value.to_str().ok())
+                    .filter(|etag| !etag.is_empty())
+                    .ok_or_else(|| {
+                        GatewayError::Backend(
+                            "the backend answered a HEAD without an ETag, so this object has \
+                             no version id to report"
+                                .into(),
+                        )
+                    })?
+                    .to_string(),
+            )),
+            // Anything else is the backend being unavailable rather than the object being
+            // absent, and must not read as "no such version".
+            status => Err(GatewayError::Backend(format!(
+                "the backend answered {} to a HEAD while reading an object's version id",
+                status
+            ))),
         }
     }
+}
+
+/// What a verified `?versionId=` was verified **against**, so the operation it qualifies
+/// can be made conditional on the same thing (ADR-002 §1.1).
+///
+/// The check and the operation are two round trips, and nothing stops an overwrite from
+/// landing between them. What closes the window differs by mode, which is why this carries
+/// the discriminator rather than a boolean:
+///
+/// - **plaintext** — the ETag, forwarded as `If-Match`, the one conditional the re-sign
+///   path has. A backend `412` then means the version went away, which is `NoSuchVersion`.
+/// - **`external_encrypted`** — the `backend_key`, compared where the index row is actually
+///   read, and for a delete *inside* the per-key advisory-lock transaction, so the check
+///   and the delete are one decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionGuard {
+    /// A bucket without locking: `null` names whatever is at the key, and there is no
+    /// second version it could have meant.
+    Unversioned,
+    Etag(String),
+    BackendKey(String),
+}
+
+impl VersionGuard {
+    /// The ETag a plaintext read must still see, if this guard names one.
+    pub fn etag(&self) -> Option<&str> {
+        match self {
+            VersionGuard::Etag(etag) => Some(etag),
+            _ => None,
+        }
+    }
+
+    /// The `backend_key` an encrypted operation must still find, if this guard names one.
+    pub fn backend_key(&self) -> Option<&str> {
+        match self {
+            VersionGuard::BackendKey(key) => Some(key),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a client's own `If-Match` admits `etag`.
+///
+/// A version-qualified read replaces `If-Match` with the ETag the id was verified against,
+/// because that is the condition the version id *is*. `If-Match` is a disjunction, so
+/// replacing a client's list with one entry is only equivalent when that entry is in it —
+/// otherwise the request is one that cannot succeed, and the caller answers `412` rather
+/// than quietly loosening the client's condition.
+///
+/// Comparison is on the entity-tag, weak prefix stripped: a backend that answers `W/"x"`
+/// and a client that asks for `"x"` mean the same object.
+pub fn if_match_admits(header: Option<&str>, etag: &str) -> bool {
+    let Some(header) = header else {
+        return true;
+    };
+    let header = header.trim();
+    if header == "*" {
+        return true;
+    }
+    let wanted = strip_weak(etag);
+    header
+        .split(',')
+        .any(|candidate| strip_weak(candidate.trim()) == wanted)
+}
+
+fn strip_weak(etag: &str) -> &str {
+    etag.strip_prefix("W/").unwrap_or(etag)
 }
 
 /// The version id a truncated page's `NextVersionIdMarker` reports: the last version of
@@ -582,7 +689,7 @@ fn document(body: String) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encrypted::index::{InMemoryObjectIndex, IndexedObject};
+    use crate::encrypted::index::{InMemoryObjectIndex, IndexedDelete, IndexedObject};
     use gateway_core::sealed::{MasterKey, MASTER_KEY_BYTES};
     use gateway_core::types::{BucketLock, BucketMode};
     use gateway_crypto::ObjectLayout;
@@ -1006,6 +1113,66 @@ mod tests {
         assert_eq!(
             parse_list_bucket_result(b"<ListBucketResult/>").unwrap(),
             ListedPage::default()
+        );
+    }
+
+    #[test]
+    fn an_absent_or_matching_if_match_admits_the_verified_etag() {
+        // A version-qualified read replaces `If-Match` with the ETag the id was verified
+        // against. Replacing a client's own list with one entry is equivalent only when
+        // that entry is in it — otherwise the request cannot succeed and the caller must
+        // say so rather than quietly loosen the condition.
+        assert!(if_match_admits(None, "\"abc\""));
+        assert!(if_match_admits(Some("*"), "\"abc\""));
+        assert!(if_match_admits(Some("\"abc\""), "\"abc\""));
+        assert!(if_match_admits(Some("\"x\", \"abc\" , \"y\""), "\"abc\""));
+        // Weak and strong forms of one entity-tag name the same object.
+        assert!(if_match_admits(Some("W/\"abc\""), "\"abc\""));
+        assert!(if_match_admits(Some("\"abc\""), "W/\"abc\""));
+
+        assert!(!if_match_admits(Some("\"other\""), "\"abc\""));
+        assert!(!if_match_admits(Some("\"x\", \"y\""), "\"abc\""));
+        assert!(!if_match_admits(Some(""), "\"abc\""));
+    }
+
+    #[tokio::test]
+    async fn an_overwrite_between_the_check_and_the_delete_deletes_nothing() {
+        // The expensive case ADR-002 §1.1 forbids, on the mode that can close it: a backup
+        // tool prunes by stored version id while a rewrite of the same key lands. Without
+        // the comparison *inside* the delete's own transaction, the prune destroys the
+        // bytes the rewrite just wrote.
+        let index = InMemoryObjectIndex::new();
+        store(&index, "bkt", "k", "__swarm_encrypted/1").await;
+
+        // The rewrite lands: same key, new ciphertext under a new backend key.
+        store(&index, "bkt", "k", "__swarm_encrypted/2").await;
+
+        assert_eq!(
+            index
+                .delete_object_if_unlocked("bkt", "k", Some("__swarm_encrypted/1"), 0)
+                .await
+                .unwrap(),
+            IndexedDelete::VersionMismatch
+        );
+        // And the object the rewrite wrote is still there.
+        assert_eq!(
+            index
+                .get_object("bkt", "k")
+                .await
+                .unwrap()
+                .unwrap()
+                .backend_key,
+            "__swarm_encrypted/2"
+        );
+
+        // The id that does name the current version deletes it, and a delete that names no
+        // version at all is unchanged.
+        assert_eq!(
+            index
+                .delete_object_if_unlocked("bkt", "k", Some("__swarm_encrypted/2"), 0)
+                .await
+                .unwrap(),
+            IndexedDelete::Deleted(Some("__swarm_encrypted/2".into()))
         );
     }
 

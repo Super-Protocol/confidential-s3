@@ -38,4 +38,4 @@ pub use encrypted::{EncryptedGateway, EncryptedRequest};
 pub use object_lock::{InMemoryLockStore, LockRequest, LockStore, ObjectLockGateway};
 pub use provision::BucketProvisioner;
 pub use s3_resign::proxy_to_backend;
-pub use versions::{VersioningGateway, VersionsRequest};
+pub use versions::{VersionGuard, VersioningGateway, VersionsRequest};

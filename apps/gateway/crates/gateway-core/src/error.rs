@@ -119,6 +119,16 @@ pub enum GatewayError {
     #[error("the write landed but its object lock could not be recorded: {0}")]
     LockNotRecorded(String),
 
+    /// An `If-Match` that does not hold.
+    ///
+    /// Raised by the gateway only where it has already established the object's ETag: a
+    /// version-qualified read forwards `If-Match` with the ETag its `?versionId=` was
+    /// verified against (ADR-002 §1.1), so a client's *own* `If-Match` naming a different
+    /// ETag is a request that cannot succeed and is answered here rather than by replacing
+    /// the condition with a weaker one.
+    #[error("a precondition on the request does not hold")]
+    PreconditionFailed,
+
     /// A `Content-MD5` or `x-amz-checksum-*` that does not match the body.
     ///
     /// Verified when present and never required (ADR-002 §7.1): SigV4 already covers the
@@ -280,6 +290,11 @@ impl GatewayError {
                 "The object was written, but the object lock for it could not be recorded. \
                  The object's existing lock, if any, is unchanged."
                     .into(),
+            ),
+            GatewayError::PreconditionFailed => (
+                StatusCode::PRECONDITION_FAILED,
+                "PreconditionFailed",
+                "At least one of the pre-conditions you specified did not hold".into(),
             ),
             GatewayError::BadDigest => (
                 StatusCode::BAD_REQUEST,
