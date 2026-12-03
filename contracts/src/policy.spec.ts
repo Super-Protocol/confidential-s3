@@ -1,7 +1,17 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { advancedRegoTemplate, bucketGrantObject, digestConditions, parseDigestList, policyObject } from './policy';
+import ruleSchema from '../policy/rule.schema.json';
+import {
+  advancedRegoTemplate,
+  bucketGrantObject,
+  CONSOLE_GRANT_ACTIONS,
+  digestConditions,
+  LOCK_POLICY_ACTIONS,
+  POLICY_ACTIONS,
+  parseDigestList,
+  policyObject,
+} from './policy';
 
 describe('policy helpers', () => {
   it('builds the normalized object path the Rego model matches against', () => {
@@ -14,6 +24,29 @@ describe('policy helpers', () => {
     expect(digestConditions(['sha256:abc', 'sha256:def'])).toEqual({
       evidenceDigest: { one_of: ['sha256:abc', 'sha256:def'] },
     });
+  });
+});
+
+describe('policy actions', () => {
+  it('carries the three Object Lock actions ADR-002 §8 names', () => {
+    expect(POLICY_ACTIONS).toEqual(['read', 'write', 'delete', 'list', 'lock_read', 'lock_write', 'lock_bypass']);
+    expect(LOCK_POLICY_ACTIONS.every((action) => POLICY_ACTIONS.includes(action))).toBe(true);
+  });
+
+  it('agrees with the rule schema the control plane validates against', () => {
+    // The gateway compares `policy.action == input.action` as a string, so a value in one
+    // list and not the other is a grant that stores cleanly and never matches.
+    expect(new Set(ruleSchema.properties.action.enum)).toEqual(new Set(POLICY_ACTIONS));
+  });
+
+  it("keeps lock_bypass out of the console's own credential", () => {
+    // Bypassing a governance retention from the console would be a break-glass path, and
+    // ADR-002 open question 3 leaves that decision open. Spreading POLICY_ACTIONS into the
+    // console grant would have taken it by accident.
+    expect(CONSOLE_GRANT_ACTIONS).toContain('lock_read');
+    expect(CONSOLE_GRANT_ACTIONS).toContain('lock_write');
+    expect(CONSOLE_GRANT_ACTIONS).not.toContain('lock_bypass');
+    expect(CONSOLE_GRANT_ACTIONS).toHaveLength(POLICY_ACTIONS.length - 1);
   });
 });
 

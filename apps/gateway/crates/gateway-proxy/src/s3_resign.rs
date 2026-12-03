@@ -432,6 +432,62 @@ mod tests {
     }
 
     #[test]
+    fn the_object_lock_headers_never_reach_the_backend() {
+        // ADR-002 D3, and the requirement that replaced SUP-991's non-existent
+        // "forwarding defect". `PRESERVED_HEADERS` is an allow-list and already behaves
+        // correctly; this test is what keeps it behaving correctly, because the failure it
+        // guards against is invisible from here. Forwarding these to a backend that is a
+        // real AWS S3 bucket with Object Lock on would create a lock in *that* backend's
+        // ledger — one this gateway never recorded, cannot report through `GET ?retention`
+        // and cannot lift through `PUT ?retention`. Two enforcement authorities over one
+        // object, disagreeing, is strictly worse than one and an honest limitation.
+        //
+        // Widening the allow-list for anything else — `x-amz-meta-*`, say (SUP-997) — must
+        // not widen it for these.
+        let mut builder = http::Request::builder().header("content-type", "image/jpeg");
+        for name in gateway_core::object_lock::LOCK_REQUEST_HEADERS {
+            builder = builder.header(*name, "GOVERNANCE");
+        }
+        let headers = builder.body(()).unwrap().into_parts().0.headers;
+
+        for decoded in [false, true] {
+            let preserved = headers_to_preserve(&headers, decoded);
+            let names: Vec<&str> = preserved.iter().map(|(k, _)| k.as_str()).collect();
+            // The ordinary header still survives, so this is not passing by preserving
+            // nothing at all.
+            assert!(names.contains(&"content-type"), "decoded={decoded}");
+            for name in gateway_core::object_lock::LOCK_REQUEST_HEADERS {
+                assert!(
+                    !names.contains(name),
+                    "{name} must be consumed by the gateway, never forwarded (decoded={decoded})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_lock_header_is_not_mistaken_for_a_checksum_header() {
+        // The one open-ended rule in the allow-list is `x-amz-checksum-*`. A name that
+        // merely starts with `x-amz-` must not ride in on it.
+        let headers = http::Request::builder()
+            .header("x-amz-object-lock-mode", "COMPLIANCE")
+            .header("x-amz-checksum-sha256", "abc=")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0
+            .headers;
+        let names: Vec<String> = headers_to_preserve(&headers, false)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert!(names.iter().any(|name| name == "x-amz-checksum-sha256"));
+        assert!(!names
+            .iter()
+            .any(|name| name.starts_with("x-amz-object-lock")));
+    }
+
+    #[test]
     fn aws_chunked_payloads_are_recognised() {
         let with = http::Request::builder()
             .header("content-encoding", "aws-chunked")

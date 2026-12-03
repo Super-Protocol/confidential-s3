@@ -68,6 +68,17 @@ pub struct ListCursor {
     pub skip_prefix: bool,
 }
 
+/// What an index write did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PutOutcome {
+    /// Written. Carries the backend key of the object this one replaced, if any — whose
+    /// ciphertext the caller then deletes, since nothing points at it.
+    Written(Option<String>),
+    /// The key is under an Object Lock retention or a legal hold, so nothing was written.
+    /// The bytes the caller already sealed are the caller's to clean up.
+    Protected,
+}
+
 /// One page of a listing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListPage {
@@ -125,6 +136,30 @@ pub trait ObjectIndex: Send + Sync {
         bucket_id: &str,
         object: &IndexedObject,
     ) -> Result<Option<String>, GatewayError>;
+
+    /// Record a freshly written object, unless its key is protected by an Object Lock
+    /// retention or legal hold at `now`.
+    ///
+    /// **This is how ADR-002's check/write race is closed on an encrypted bucket.** The
+    /// gateway owns the commit point here — the index upsert is what makes the ciphertext
+    /// visible — so the retention test belongs *inside* that statement. A check before it
+    /// would leave the window the ADR describes: a `PUT ?retention` landing between the
+    /// check and the write produces an object under a retention that protects content the
+    /// lock-setter never saw.
+    ///
+    /// The alternative considered and rejected was a per-key advisory lock held for the
+    /// whole write. The write streams, so that pins a Postgres transaction for the
+    /// duration of a multi-gigabyte upload — worse than the race it fixes.
+    ///
+    /// On [`PutOutcome::Protected`] the bytes are already sealed on the backend and the
+    /// index never pointed at them, which is the right order: rejected after the bytes
+    /// landed, before anything could read them.
+    async fn put_object_if_unlocked(
+        &self,
+        bucket_id: &str,
+        object: &IndexedObject,
+        now: i64,
+    ) -> Result<PutOutcome, GatewayError>;
 
     /// Forget an object, returning the backend key whose ciphertext is now orphaned.
     async fn delete_object(
@@ -193,17 +228,39 @@ impl ListQuery {
 /// fiddly enough that having a second implementation to check the SQL one against is
 /// worth the hundred lines. It is deliberately naive — a sorted scan per call — because
 /// being obviously correct is the whole point of it.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct InMemoryObjectIndex {
     objects: std::sync::Mutex<std::collections::BTreeMap<(String, String), IndexedObject>>,
     uploads: std::sync::Mutex<std::collections::BTreeMap<String, (IndexedUpload, u32)>>,
     parts: std::sync::Mutex<std::collections::BTreeMap<(String, u32), IndexedPart>>,
     next_id: std::sync::atomic::AtomicU64,
+    /// The retention store this index checks before a write, when there is one.
+    ///
+    /// Shared with whatever serves the lock verbs rather than kept here, because a second
+    /// copy of "which objects are locked" is a lock that holds on one path and not
+    /// another. `None` is a deployment where no bucket has locking on, which is every
+    /// test that predates ADR-002 and the behaviour those tests pin.
+    locks: Option<std::sync::Arc<dyn crate::object_lock::LockStore>>,
+}
+
+impl std::fmt::Debug for InMemoryObjectIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryObjectIndex")
+            .finish_non_exhaustive()
+    }
 }
 
 impl InMemoryObjectIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The same index, checking `locks` before every write.
+    pub fn with_locks(locks: std::sync::Arc<dyn crate::object_lock::LockStore>) -> Self {
+        Self {
+            locks: Some(locks),
+            ..Self::default()
+        }
     }
 }
 
@@ -220,6 +277,26 @@ impl ObjectIndex for InMemoryObjectIndex {
             .expect("poisoned")
             .get(&(bucket_id.to_string(), key.to_string()))
             .cloned())
+    }
+
+    async fn put_object_if_unlocked(
+        &self,
+        bucket_id: &str,
+        object: &IndexedObject,
+        now: i64,
+    ) -> Result<PutOutcome, GatewayError> {
+        if let Some(locks) = &self.locks {
+            let protected = locks
+                .object_lock(bucket_id, &object.object_key)
+                .await?
+                .is_some_and(|lock| lock.is_protected(now));
+            if protected {
+                return Ok(PutOutcome::Protected);
+            }
+        }
+        self.put_object(bucket_id, object)
+            .await
+            .map(PutOutcome::Written)
     }
 
     async fn put_object(

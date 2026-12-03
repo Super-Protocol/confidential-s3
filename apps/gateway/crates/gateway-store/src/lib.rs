@@ -9,11 +9,13 @@
 //! control plane publishes over its own tables. Ids arrive already cast to text, so the
 //! read path makes no assumption about how the control plane generates them.
 //!
-//! [`objects`] is the exception: the object index of an external-encrypted bucket is the
-//! one thing the data plane *writes*, so it writes the control plane's own tables, and it
-//! is keyed by the bucket id those tables use.
+//! [`objects`] and [`object_lock`] are the exceptions: the object index of an
+//! external-encrypted bucket and the Object Lock retention rows of ADR-002 are what the
+//! data plane *writes*, so they are the control plane's own tables rather than views, and
+//! they are keyed by the bucket id those tables use.
 
 pub mod control_plane;
+pub mod object_lock;
 pub mod objects;
 
 pub use control_plane::{PostgresControlPlane, StoreConfig};

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { buildCredentials, type Credentials, POLICY_ACTIONS } from '@confidential-s3/contracts';
+import { buildCredentials, CONSOLE_GRANT_ACTIONS, type Credentials } from '@confidential-s3/contracts';
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { QueryFailedError, Repository } from 'typeorm';
@@ -84,7 +84,7 @@ export class ConsoleCredentialsService {
     const existing = await this.grants.findOne({ where: { serviceAccountId, bucketId } });
     if (existing) return;
 
-    const grant = this.grants.create({ serviceAccountId, bucketId, actions: [...POLICY_ACTIONS] });
+    const grant = this.grants.create({ serviceAccountId, bucketId, actions: [...CONSOLE_GRANT_ACTIONS] });
     try {
       await this.grants.save(grant);
     } catch (error) {

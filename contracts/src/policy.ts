@@ -3,9 +3,44 @@
  * `data.s3.policies`, and the declarative conditions of ADR-001 §8 "simple mode".
  */
 
-/** Actions the S3 data plane normalizes a request into. */
-export const POLICY_ACTIONS = ['read', 'write', 'delete', 'list'] as const;
+/**
+ * Actions the S3 data plane normalizes a request into.
+ *
+ * The three lock actions are ADR-002 §8 and are independent of the four above in both
+ * directions: `write` does not imply `lock_write`, and `lock_write` does not imply
+ * `write`. Reading a retention is not reading the object, setting one is not writing it,
+ * and bypassing a governance retention is a third thing that has to be grantable on its
+ * own — otherwise any writer could put a seven-year `COMPLIANCE` retention on a
+ * customer's own storage.
+ *
+ * `lock_bypass` is useless alone: a bypassed delete still needs `delete`, a bypassed
+ * overwrite still needs `write`, a bypassed unlock still needs `lock_write`.
+ *
+ * Adding values is within the additive-stability promise `docs/contracts/policy-input.md`
+ * makes. One consequence belongs in a release note rather than here: an **advanced-mode**
+ * confinement module that enumerates actions will not mention the new ones, so a confined
+ * service account is denied them until its module is updated. That is the safe direction,
+ * and it means enabling locking on a bucket whose service accounts are confined by
+ * hand-written Rego needs a policy edit before the lock verbs work.
+ */
+export const POLICY_ACTIONS = ['read', 'write', 'delete', 'list', 'lock_read', 'lock_write', 'lock_bypass'] as const;
 export type PolicyAction = (typeof POLICY_ACTIONS)[number];
+
+/** The subset of {@link POLICY_ACTIONS} that ADR-002 added. */
+export const LOCK_POLICY_ACTIONS = ['lock_read', 'lock_write', 'lock_bypass'] as const;
+
+/**
+ * What the console's own system service account is granted on every bucket it browses.
+ *
+ * Everything except `lock_bypass`, and that exclusion is the point of the constant. The
+ * console is how a human sees and sets a retention, so it needs `lock_read` and
+ * `lock_write`; bypassing a governance retention through it would be a break-glass path,
+ * and ADR-002 open question 3 leaves that decision open rather than taking it. Spreading
+ * {@link POLICY_ACTIONS} here would have taken it by accident.
+ */
+export const CONSOLE_GRANT_ACTIONS: readonly PolicyAction[] = POLICY_ACTIONS.filter(
+  (action) => action !== 'lock_bypass',
+);
 
 /**
  * One declarative condition on a field of the evidence document.

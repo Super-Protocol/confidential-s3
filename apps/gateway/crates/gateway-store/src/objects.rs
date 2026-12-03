@@ -24,7 +24,7 @@ use gateway_core::GatewayError;
 use gateway_crypto::{BucketKek, ObjectLayout};
 use gateway_proxy::{
     BucketKeyStore, IndexedObject, IndexedPart, IndexedUpload, ListCursor, ListPage, ListQuery,
-    ObjectIndex, ObjectSummary,
+    ObjectIndex, ObjectSummary, PutOutcome,
 };
 
 use crate::control_plane::{store_error, unwrap_cached, PostgresControlPlane, ISO8601};
@@ -97,50 +97,61 @@ impl ObjectIndex for PostgresControlPlane {
         bucket_id: &str,
         object: &IndexedObject,
     ) -> Result<Option<String>, GatewayError> {
-        // One statement, so the row the caller replaced is read from the same snapshot
-        // that replaces it — two statements could report a backend key that a concurrent
-        // overwrite had already taken over, and deleting it would erase a live object.
-        let replaced: Option<String> = sqlx::query(
-            "WITH previous AS (
-                 SELECT backend_key FROM encrypted_objects
+        let mut connection = self.pool.acquire().await.map_err(store_error)?;
+        upsert_object(&mut connection, bucket_id, object).await
+    }
+
+    /// The commit point of an encrypted bucket, with ADR-002's retention test inside it.
+    ///
+    /// The transaction takes the per-key advisory lock first (see
+    /// [`crate::object_lock`]), then tests the retention, then upserts. All three in one
+    /// transaction is what makes the test and the write atomic: a `PUT ?retention` landing
+    /// in between has to wait for the same lock, so it either precedes the check — and
+    /// refuses this write — or follows the commit, and then protects the bytes it was
+    /// actually set against.
+    ///
+    /// A single statement with a `NOT EXISTS` guard would *not* be atomic, and that is
+    /// worth saying out loud because it is the obvious shape: under READ COMMITTED a
+    /// retention committed after the statement's snapshot is invisible to it, and nothing
+    /// in a `NOT EXISTS` over a row that does not yet exist takes a lock a concurrent
+    /// insert would conflict with. The window would be narrower than the one SUP-992
+    /// found, and still open.
+    ///
+    /// The transaction is short whatever the object's size: the body has already streamed
+    /// to the backend by the time this runs, so nothing here waits on a client.
+    async fn put_object_if_unlocked(
+        &self,
+        bucket_id: &str,
+        object: &IndexedObject,
+        now: i64,
+    ) -> Result<PutOutcome, GatewayError> {
+        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        self.lock_key(&mut tx, bucket_id, &object.object_key)
+            .await?;
+
+        let protected: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM object_retention
                  WHERE bucket_id = $1::uuid AND object_key = $2
-             ), written AS (
-                 INSERT INTO encrypted_objects
-                     (bucket_id, object_key, backend_key, size, content_type, etag,
-                      chunk_size, wrapped_dek, user_metadata, parts, updated_at)
-                 VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, now())
-                 ON CONFLICT (bucket_id, object_key) DO UPDATE SET
-                     backend_key   = EXCLUDED.backend_key,
-                     size          = EXCLUDED.size,
-                     content_type  = EXCLUDED.content_type,
-                     etag          = EXCLUDED.etag,
-                     chunk_size    = EXCLUDED.chunk_size,
-                     wrapped_dek   = EXCLUDED.wrapped_dek,
-                     user_metadata = EXCLUDED.user_metadata,
-                     parts         = EXCLUDED.parts,
-                     updated_at    = now()
-                 RETURNING 1
-             )
-             SELECT backend_key FROM previous",
+                   AND (legal_hold OR retain_until > to_timestamp($3))
+             )",
         )
         .bind(bucket_id)
         .bind(&object.object_key)
-        .bind(&object.backend_key)
-        .bind(object.size as i64)
-        .bind(object.content_type.as_deref())
-        .bind(&object.etag)
-        .bind(object.layout.chunk_size as i32)
-        .bind(&object.wrapped_dek)
-        .bind(json(&object.user_metadata)?)
-        .bind(json(&object.layout.parts)?)
-        .fetch_optional(&self.pool)
+        .bind(now as f64)
+        .fetch_one(&mut *tx)
         .await
-        .map_err(store_error)?
-        .map(|row| row.get("backend_key"));
+        .map_err(store_error)?;
 
-        // Overwriting a key with a new one leaves the old ciphertext orphaned; writing
-        // the same key again (which cannot happen — keys are random) leaves nothing.
-        Ok(replaced.filter(|previous| previous != &object.backend_key))
+        if protected {
+            // Roll back rather than commit an empty transaction, and release the lock.
+            tx.rollback().await.map_err(store_error)?;
+            return Ok(PutOutcome::Protected);
+        }
+
+        let replaced = upsert_object(&mut tx, bucket_id, object).await?;
+        tx.commit().await.map_err(store_error)?;
+        Ok(PutOutcome::Written(replaced))
     }
 
     async fn delete_object(
@@ -473,6 +484,63 @@ fn looks_like_uuid(value: &str) -> bool {
             8 | 13 | 18 | 23 => ch == '-',
             _ => ch.is_ascii_hexdigit(),
         })
+}
+
+/// The index upsert, over a connection or a transaction.
+///
+/// Taken over `&mut PgConnection` — which both a pooled connection and a transaction deref
+/// to — so the plain write and the lock-checked one are the *same* statement rather than
+/// two copies that could drift.
+///
+/// One statement, so the row the caller replaced is read from the same snapshot that
+/// replaces it — two statements could report a backend key that a concurrent overwrite had
+/// already taken over, and deleting it would erase a live object.
+async fn upsert_object(
+    executor: &mut sqlx::PgConnection,
+    bucket_id: &str,
+    object: &IndexedObject,
+) -> Result<Option<String>, GatewayError> {
+    let replaced: Option<String> = sqlx::query(
+        "WITH previous AS (
+             SELECT backend_key FROM encrypted_objects
+             WHERE bucket_id = $1::uuid AND object_key = $2
+         ), written AS (
+             INSERT INTO encrypted_objects
+                 (bucket_id, object_key, backend_key, size, content_type, etag,
+                  chunk_size, wrapped_dek, user_metadata, parts, updated_at)
+             VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, now())
+             ON CONFLICT (bucket_id, object_key) DO UPDATE SET
+                 backend_key   = EXCLUDED.backend_key,
+                 size          = EXCLUDED.size,
+                 content_type  = EXCLUDED.content_type,
+                 etag          = EXCLUDED.etag,
+                 chunk_size    = EXCLUDED.chunk_size,
+                 wrapped_dek   = EXCLUDED.wrapped_dek,
+                 user_metadata = EXCLUDED.user_metadata,
+                 parts         = EXCLUDED.parts,
+                 updated_at    = now()
+             RETURNING 1
+         )
+         SELECT backend_key FROM previous",
+    )
+    .bind(bucket_id)
+    .bind(&object.object_key)
+    .bind(&object.backend_key)
+    .bind(object.size as i64)
+    .bind(object.content_type.as_deref())
+    .bind(&object.etag)
+    .bind(object.layout.chunk_size as i32)
+    .bind(&object.wrapped_dek)
+    .bind(json(&object.user_metadata)?)
+    .bind(json(&object.layout.parts)?)
+    .fetch_optional(executor)
+    .await
+    .map_err(store_error)?
+    .map(|row| row.get("backend_key"));
+
+    // Overwriting a key with a new one leaves the old ciphertext orphaned; writing
+    // the same key again (which cannot happen — keys are random) leaves nothing.
+    Ok(replaced.filter(|previous| previous != &object.backend_key))
 }
 
 #[cfg(test)]

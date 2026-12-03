@@ -10,7 +10,14 @@
 export type UserRole = 'admin' | 'user';
 export type UserStatus = 'invited' | 'active' | 'disabled';
 export type BucketMode = 'internal' | 'external' | 'external_encrypted';
-export type PolicyAction = 'read' | 'write' | 'delete' | 'list';
+/**
+ * Mirrors `POLICY_ACTIONS` in `contracts/src/policy.ts`.
+ *
+ * The three `lock_*` actions are ADR-002 §8. The grants editor does not offer them yet —
+ * that is SUP-995 — but the API can return them, so the type says so rather than lying
+ * about what a grant may hold.
+ */
+export type PolicyAction = 'read' | 'write' | 'delete' | 'list' | 'lock_read' | 'lock_write' | 'lock_bypass';
 
 export type Session = {
   accessToken: string;
@@ -42,6 +49,15 @@ export type BackStorage = {
   updatedAt: string;
 };
 
+export type RetentionMode = 'GOVERNANCE' | 'COMPLIANCE';
+
+/** A bucket's default retention rule (ADR-002 §3). Null when it has none. */
+export type DefaultRetention = {
+  mode: RetentionMode;
+  days: number | null;
+  years: number | null;
+};
+
 export type Bucket = {
   id: string;
   name: string;
@@ -50,6 +66,10 @@ export type Bucket = {
   backendBucket: string | null;
   workspaceId: string;
   createdAt: string;
+  /** ADR-002 §10: true only if it was true when the bucket was created. */
+  objectLockEnabled: boolean;
+  maxRetentionDays: number | null;
+  defaultRetention: DefaultRetention | null;
 };
 
 export type Grant = { bucketId: string; actions: PolicyAction[] };

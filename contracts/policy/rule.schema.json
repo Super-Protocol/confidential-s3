@@ -14,7 +14,18 @@
       "pattern": "^/s3/",
       "description": "Glob over the normalized object path, e.g. /s3/<bucket id>/*. Matched with '/' as the delimiter, so '*' does not cross a path separator."
     },
-    "action": { "enum": ["read", "write", "delete", "list"] },
+    "action": {
+      "enum": [
+        "read",
+        "write",
+        "delete",
+        "list",
+        "lock_read",
+        "lock_write",
+        "lock_bypass"
+      ],
+      "description": "The four ordinary S3 actions, plus the three Object Lock actions of ADR-002 §8. The lock actions are independent of the others in both directions: write does not imply lock_write, and lock_write does not imply write."
+    },
     "effect": {
       "const": "allow",
       "description": "The model is default-deny; only allow rules are meaningful."

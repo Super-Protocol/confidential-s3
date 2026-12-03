@@ -93,9 +93,11 @@ describe('the views the gateway reads', () => {
   const GATEWAY_READS = [
     'SELECT id, workspace_id, salt, enabled FROM gateway_service_accounts WHERE id = $1',
     `SELECT id, name, workspace_id, mode, back_storage_id, backend_bucket,
+            object_lock_enabled, max_retention_days,
             to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at
      FROM gateway_buckets WHERE workspace_id = $1 AND name = $2`,
     `SELECT id, name, workspace_id, mode, back_storage_id, backend_bucket,
+            object_lock_enabled, max_retention_days,
             to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at
      FROM gateway_buckets WHERE workspace_id = $1 ORDER BY name`,
     'SELECT subject, object, action, effect, conditions::text AS conditions FROM gateway_policy_rules WHERE subject = $1',
@@ -252,9 +254,11 @@ describe('the views the gateway reads', () => {
    * `created_at` and `back_storage_id` — both of which the gateway's bucket query asks
    * for, and one of which `ListBuckets` cannot render a listing without.
    *
-   * The three `encrypted_*` tables are in the list for the same reason and one more: they
-   * are the only relations the data plane *writes*, so a column it writes and this schema
-   * does not have is not a degraded listing but a failed upload.
+   * The `encrypted_*` tables are in the list for the same reason and one more: they are
+   * relations the data plane *writes*, so a column it writes and this schema does not have
+   * is not a degraded listing but a failed upload. The three `object_*` tables of ADR-002
+   * are the same kind of thing — `PUT ?retention` is an S3 verb, so a lock can be created
+   * without the console ever being involved.
    */
   it('exposes exactly the columns the gateway contract fixture declares', async () => {
     const fixture = readFileSync(GATEWAY_CONTRACT, 'utf8');
@@ -266,6 +270,9 @@ describe('the views the gateway reads', () => {
       'encrypted_objects',
       'encrypted_uploads',
       'encrypted_upload_parts',
+      'object_retention',
+      'object_lock_rules',
+      'object_lock_upload_intents',
     ]) {
       const declared = columnsOf(fixture, relation);
       const actual: { column_name: string }[] = await harness.dataSource.query(
@@ -274,6 +281,65 @@ describe('the views the gateway reads', () => {
       );
 
       expect(new Set(actual.map((row) => row.column_name)), relation).toEqual(new Set(declared));
+    }
+  });
+
+  it("reports a bucket's object lock settings, and leaves an ordinary bucket unlocked", async () => {
+    // ADR-002: the flag and the ceiling ride on the bucket record the gateway caches; the
+    // *default rule* deliberately does not, because `PUT ?object-lock` can change it and
+    // a cached view would hide that from the GET after it.
+    const { body: plain } = await harness
+      .http()
+      .post('/api/buckets')
+      .set(auth())
+      .send({ name: 'plain', mode: 'internal' })
+      .expect(201);
+    const { body: locked } = await harness
+      .http()
+      .post('/api/buckets')
+      .set(auth())
+      .send({
+        name: 'vault',
+        mode: 'internal',
+        objectLockEnabled: true,
+        maxRetentionDays: 365,
+        defaultRetention: { mode: 'GOVERNANCE', days: 30 },
+      })
+      .expect(201);
+
+    const row = async (id: string) =>
+      (await harness.dataSource.query('SELECT * FROM gateway_buckets WHERE id = $1', [id]))[0];
+
+    expect(await row(plain.id)).toMatchObject({ object_lock_enabled: false, max_retention_days: null });
+    expect(await row(locked.id)).toMatchObject({ object_lock_enabled: true, max_retention_days: 365 });
+
+    const [rule] = await harness.dataSource.query('SELECT * FROM object_lock_rules WHERE bucket_id = $1', [locked.id]);
+    expect(rule).toMatchObject({ mode: 'GOVERNANCE', days: 30, years: null });
+  });
+
+  it('expands a lock grant into its own rules, which the rule schema accepts', async () => {
+    // ADR-002 §8's three actions travel the same path as the other four — the view
+    // unnests whatever the grant holds — so the only thing that could have refused them
+    // is the CHECK constraint the migration widened.
+    const { saId, bucketId } = await scenario();
+
+    await harness
+      .http()
+      .put(`/api/service-accounts/${saId}/grants/${bucketId}`)
+      .set(auth())
+      .send({ actions: ['read', 'lock_read', 'lock_write', 'lock_bypass'] })
+      .expect(200);
+
+    const rules = await rulesFor(saId);
+    expect(rules.map((rule: { action: string }) => rule.action)).toEqual([
+      'lock_bypass',
+      'lock_read',
+      'lock_write',
+      'read',
+    ]);
+    for (const rule of rules) {
+      const { conditions, ...rest } = rule;
+      expect(validateRule(conditions === null ? rest : rule)).toBe(true);
     }
   });
 

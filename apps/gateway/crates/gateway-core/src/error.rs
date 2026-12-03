@@ -66,8 +66,48 @@ pub enum GatewayError {
     #[error("not implemented: {0}")]
     NotImplemented(String),
 
+    /// *This request cannot be made against this resource at all* — a lock verb on a
+    /// bucket with no locking, a mode without its date.
+    ///
+    /// Distinct from [`GatewayError::InvalidArgument`] on exactly AWS's line (ADR-002
+    /// §7). Two variants rather than one with two messages, because the split is a
+    /// contract: a single variant would let either message appear under either code.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+
+    /// *The request is the right shape and one value in it is wrong* — an unparseable
+    /// retain-until date, a mode outside the enum, a date past the bucket's ceiling.
+    ///
+    /// These messages name the offending field, where the `AccessDenied`s name nothing:
+    /// a caller can act on a wrong value, and a value it already sent is not something it
+    /// learns by being told.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    /// The bucket is not in a state this request can be made against: enabling locking on
+    /// a bucket that was created without it, or suspending versioning on one that has it.
+    #[error("invalid bucket state: {0}")]
+    InvalidBucketState(String),
+
+    /// `GET /{bucket}?object-lock` on a bucket created without locking (ADR-002 §7).
+    ///
+    /// Note the asymmetry with the next variant, which is AWS's and not ours: the
+    /// bucket-level code ends in `Error` and the object-level one does not.
+    #[error("the bucket has no object lock configuration")]
+    ObjectLockConfigurationNotFound,
+
+    /// `GET ?retention` on an object with no retention, or `GET ?legal-hold` on an object
+    /// with no lock record at all.
+    #[error("the object has no object lock configuration")]
+    NoSuchObjectLockConfiguration,
+
+    /// A `Content-MD5` or `x-amz-checksum-*` that does not match the body.
+    ///
+    /// Verified when present and never required (ADR-002 §7.1): SigV4 already covers the
+    /// body here, so requiring a redundant hash would only break the streamed uploads
+    /// AWS's own SDKs get wrong.
+    #[error("the content digest does not match the body")]
+    BadDigest,
 
     /// A `Range` that names no byte of the object. The one range failure S3 reports;
     /// everything else it clamps or ignores.
@@ -195,6 +235,27 @@ impl GatewayError {
             GatewayError::InvalidRequest(detail) => {
                 (StatusCode::BAD_REQUEST, "InvalidRequest", detail.clone())
             }
+            GatewayError::InvalidArgument(detail) => {
+                (StatusCode::BAD_REQUEST, "InvalidArgument", detail.clone())
+            }
+            GatewayError::InvalidBucketState(detail) => {
+                (StatusCode::CONFLICT, "InvalidBucketState", detail.clone())
+            }
+            GatewayError::ObjectLockConfigurationNotFound => (
+                StatusCode::NOT_FOUND,
+                "ObjectLockConfigurationNotFoundError",
+                "Object Lock configuration does not exist for this bucket".into(),
+            ),
+            GatewayError::NoSuchObjectLockConfiguration => (
+                StatusCode::NOT_FOUND,
+                "NoSuchObjectLockConfiguration",
+                "The specified object does not have an ObjectLock configuration".into(),
+            ),
+            GatewayError::BadDigest => (
+                StatusCode::BAD_REQUEST,
+                "BadDigest",
+                "The Content-MD5 you specified did not match what we received.".into(),
+            ),
             GatewayError::InvalidRange => (
                 StatusCode::RANGE_NOT_SATISFIABLE,
                 "InvalidRange",
@@ -320,6 +381,70 @@ mod tests {
         assert_eq!(s3.status, StatusCode::NOT_IMPLEMENTED);
         assert_eq!(s3.code, "NotImplemented");
         assert!(s3.message.contains("PutBucketVersioning"));
+    }
+
+    #[test]
+    fn the_object_lock_errors_are_the_codes_and_statuses_adr_002_publishes() {
+        // ADR-002 §7. Every one of these is a code an SDK matches on by name, and the two
+        // "not found" codes differ by a suffix AWS chose and we did not — the bucket-level
+        // one ends in `Error`, the object-level one does not.
+        for (err, status, code) in [
+            (
+                GatewayError::InvalidArgument("the retain until date must be in the future".into()),
+                StatusCode::BAD_REQUEST,
+                "InvalidArgument",
+            ),
+            (
+                GatewayError::InvalidRequest("Bucket is missing Object Lock Configuration".into()),
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+            ),
+            (
+                GatewayError::InvalidBucketState(
+                    "Object Lock configuration cannot be enabled on existing buckets".into(),
+                ),
+                StatusCode::CONFLICT,
+                "InvalidBucketState",
+            ),
+            (
+                GatewayError::ObjectLockConfigurationNotFound,
+                StatusCode::NOT_FOUND,
+                "ObjectLockConfigurationNotFoundError",
+            ),
+            (
+                GatewayError::NoSuchObjectLockConfiguration,
+                StatusCode::NOT_FOUND,
+                "NoSuchObjectLockConfiguration",
+            ),
+            (
+                GatewayError::BadDigest,
+                StatusCode::BAD_REQUEST,
+                "BadDigest",
+            ),
+        ] {
+            let s3 = err.to_s3_error();
+            assert_eq!(s3.status, status, "{code}");
+            assert_eq!(s3.code, code);
+        }
+    }
+
+    #[test]
+    fn a_wrong_value_names_the_field_while_a_refusal_names_nothing() {
+        // The asymmetry is deliberate (ADR-002 §7): a caller can act on a bad date, and
+        // distinguishing "locked" from "no grant" would turn the data plane into a map of
+        // which bytes are under retention and until when.
+        let argument = GatewayError::InvalidArgument(
+            "x-amz-object-lock-retain-until-date is not a date".into(),
+        )
+        .to_s3_error();
+        assert!(argument
+            .message
+            .contains("x-amz-object-lock-retain-until-date"));
+
+        let refused =
+            GatewayError::Forbidden("object is under a compliance retention".into()).to_s3_error();
+        assert_eq!(refused.message, "Access Denied");
+        assert!(!refused.message.contains("retention"));
     }
 
     #[test]

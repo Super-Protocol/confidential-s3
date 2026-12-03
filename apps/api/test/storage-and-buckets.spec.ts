@@ -234,6 +234,116 @@ describe('back storages and buckets', () => {
       await harness.http().delete(`/api/buckets/${bucket.id}`).set(asMember()).expect(204);
     });
 
+    it('takes object lock only at creation, and reports it back', async () => {
+      // ADR-002 §10, which is AWS's and MinIO's restriction: a bucket created without
+      // locking cannot be converted, and the answer to "I need locking here" is a new
+      // bucket. There is no endpoint that could turn the flag on.
+      const { body: locked } = await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({
+          name: 'vault',
+          mode: 'internal',
+          objectLockEnabled: true,
+          maxRetentionDays: 365,
+          defaultRetention: { mode: 'COMPLIANCE', years: 1 },
+        })
+        .expect(201);
+
+      expect(locked).toMatchObject({
+        objectLockEnabled: true,
+        maxRetentionDays: 365,
+        defaultRetention: { mode: 'COMPLIANCE', days: null, years: 1 },
+      });
+
+      const { body: plain } = await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({ name: 'plain', mode: 'internal' })
+        .expect(201);
+      expect(plain).toMatchObject({ objectLockEnabled: false, maxRetentionDays: null, defaultRetention: null });
+
+      // The lock settings of a bucket that has no locking are refused rather than stored
+      // and ignored — a ceiling on a bucket that cannot hold a retention promises
+      // something it cannot deliver.
+      await harness
+        .http()
+        .patch(`/api/buckets/${plain.id}/object-lock`)
+        .set(asMember())
+        .send({ maxRetentionDays: 30 })
+        .expect(409);
+      await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({ name: 'confused', mode: 'internal', maxRetentionDays: 30 })
+        .expect(400);
+    });
+
+    it('raises the retention ceiling but never lowers it', async () => {
+      // ADR-002 §6.1, enforced here and not only in the console: lowering the ceiling
+      // would be a way to shorten locks already in force, which is the one thing a
+      // ceiling exists to prevent anyone from doing.
+      const { body: bucket } = await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({ name: 'vault', mode: 'internal', objectLockEnabled: true, maxRetentionDays: 30 })
+        .expect(201);
+      const patch = () => harness.http().patch(`/api/buckets/${bucket.id}/object-lock`).set(asMember());
+
+      const { body: raised } = await patch().send({ maxRetentionDays: 90 }).expect(200);
+      expect(raised.maxRetentionDays).toBe(90);
+
+      await patch().send({ maxRetentionDays: 89 }).expect(409);
+      await patch().send({ maxRetentionDays: 1 }).expect(409);
+      // The same value is not a lowering.
+      await patch().send({ maxRetentionDays: 90 }).expect(200);
+
+      const { body: unchanged } = await harness.http().get(`/api/buckets/${bucket.id}`).set(asMember()).expect(200);
+      expect(unchanged.maxRetentionDays).toBe(90);
+    });
+
+    it('edits the default retention rule, within the ceiling, and can remove it', async () => {
+      const { body: bucket } = await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({ name: 'vault', mode: 'internal', objectLockEnabled: true, maxRetentionDays: 400 })
+        .expect(201);
+      const patch = () => harness.http().patch(`/api/buckets/${bucket.id}/object-lock`).set(asMember());
+
+      const { body: ruled } = await patch()
+        .send({ defaultRetention: { mode: 'GOVERNANCE', days: 30 } })
+        .expect(200);
+      expect(ruled.defaultRetention).toEqual({ mode: 'GOVERNANCE', days: 30, years: null });
+
+      // Raising the ceiling alone leaves the rule alone: an absent field is not a removal.
+      const { body: stillRuled } = await patch().send({ maxRetentionDays: 500 }).expect(200);
+      expect(stillRuled.defaultRetention).toEqual({ mode: 'GOVERNANCE', days: 30, years: null });
+
+      // AWS's rule: Days and Years are mutually exclusive, and one of them is required.
+      await patch()
+        .send({ defaultRetention: { mode: 'GOVERNANCE', days: 30, years: 1 } })
+        .expect(400);
+      await patch()
+        .send({ defaultRetention: { mode: 'GOVERNANCE' } })
+        .expect(400);
+      // A rule that could only ever breach the ceiling is refused when it is set, rather
+      // than once per object written under it. 2 years is 730 days, past 500.
+      await patch()
+        .send({ defaultRetention: { mode: 'COMPLIANCE', years: 2 } })
+        .expect(400);
+
+      const { body: cleared } = await patch().send({ defaultRetention: null }).expect(200);
+      expect(cleared.defaultRetention).toBeNull();
+      expect(
+        await harness.dataSource.query('SELECT * FROM object_lock_rules WHERE bucket_id = $1', [bucket.id]),
+      ).toHaveLength(0);
+    });
+
     it('does not show one workspace the buckets of another', async () => {
       await harness.http().post('/api/buckets').set(asMember()).send({ name: 'mine', mode: 'internal' }).expect(201);
       const other = await harness.dataSource.query(

@@ -61,7 +61,7 @@ describe('object browsing', () => {
     expect(deriveSecretKey(first.accessKey, row.salt)).toBe(first.secretKey);
   });
 
-  it('grants the console account every action on a bucket the first time it is browsed', async () => {
+  it('grants the console account every action but lock_bypass, the first time a bucket is browsed', async () => {
     const credentials = harness.app.get(ConsoleCredentialsService);
     const workspaceId = await workspaceOf();
     const bucket = await createBucket();
@@ -73,7 +73,18 @@ describe('object browsing', () => {
       'SELECT action FROM gateway_policy_rules WHERE object = $1 ORDER BY action',
       [`/s3/${bucket.id}/**`],
     );
-    expect(rows.map((row: { action: string }) => row.action)).toEqual(['delete', 'list', 'read', 'write']);
+    // Everything the console needs to show and set a retention (ADR-002 §8), and
+    // deliberately *not* `lock_bypass`: bypassing a governance retention from the console
+    // would be a break-glass path, and ADR-002 open question 3 leaves that decision open
+    // rather than taking it by accident through a spread of POLICY_ACTIONS.
+    expect(rows.map((row: { action: string }) => row.action)).toEqual([
+      'delete',
+      'list',
+      'lock_read',
+      'lock_write',
+      'read',
+      'write',
+    ]);
   });
 
   it('keeps the console account out of the service-account API entirely', async () => {

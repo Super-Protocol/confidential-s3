@@ -12,13 +12,25 @@ import { FormMessage } from '../form-message';
 import { SubmitButton } from '../submit-button';
 import { setGrantAction } from './actions';
 
-/** In the order the gateway normalizes a request into (`contracts/src/policy.ts`). */
+/**
+ * In the order the gateway normalizes a request into (`contracts/src/policy.ts`).
+ *
+ * The three Object Lock actions of ADR-002 §8 are deliberately absent: offering them
+ * before the console can show a retention would be a checkbox with nothing behind it
+ * (SUP-995). A grant that already holds one is *preserved* rather than dropped by a save
+ * here — see the hidden field below.
+ */
 const ACTIONS: { id: PolicyAction; label: string; hint: string }[] = [
   { id: 'list', label: 'List', hint: 'ListObjectsV2, HeadBucket' },
   { id: 'read', label: 'Read', hint: 'GetObject, HeadObject' },
   { id: 'write', label: 'Write', hint: 'PutObject, multipart' },
   { id: 'delete', label: 'Delete', hint: 'DeleteObject(s)' },
 ];
+
+/** The actions a grant holds that this editor has no checkbox for. */
+function unrendered(actions: PolicyAction[]): PolicyAction[] {
+  return actions.filter((action) => !ACTIONS.some((rendered) => rendered.id === action));
+}
 
 export interface GrantsEditorProps {
   accountId: string;
@@ -74,6 +86,15 @@ function GrantRow({ accountId, bucket, actions }: { accountId: string; bucket: B
         <form action={submit} className="flex flex-col gap-3">
           <input type="hidden" name="accountId" value={accountId} />
           <input type="hidden" name="bucketId" value={bucket.id} />
+          {/*
+            A save sends the whole action set, so an action this editor cannot show would
+            be revoked by someone ticking an unrelated box. Carrying it as a hidden field
+            keeps a lock grant set through the API intact until SUP-995 gives it a
+            checkbox.
+          */}
+          {unrendered(actions).map((action) => (
+            <input key={action} type="hidden" name="actions" value={action} />
+          ))}
           <div className="flex flex-wrap gap-2">
             {ACTIONS.map((action) => (
               // As on the bucket-mode picker: the label is the action's name, and the

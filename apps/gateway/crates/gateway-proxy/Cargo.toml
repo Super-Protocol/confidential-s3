@@ -22,6 +22,7 @@ hyper-rustls.workspace = true
 md-5.workspace = true
 moka.workspace = true
 hyper-util.workspace = true
+parking_lot.workspace = true
 quick-xml.workspace = true
 serde.workspace = true
 tracing.workspace = true
@@ -29,7 +30,6 @@ urlencoding.workspace = true
 
 [dev-dependencies]
 http-body-util = { workspace = true }
-parking_lot = { workspace = true }
 tokio = { workspace = true }
 
 [lints]

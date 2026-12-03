@@ -718,6 +718,7 @@ dependencies = [
  "axum",
  "base64",
  "http",
+ "quick-xml",
  "serde_json",
  "thiserror 2.0.20",
 ]

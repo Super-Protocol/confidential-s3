@@ -166,6 +166,59 @@ this deployment's database *and* its master key. The ciphertext on the backend s
 losing either, but nothing can open it or even say what it was. Backup guidance ships with
 the listing; there is no recovery path here to document because there is none.
 
+### Object Lock (ADR-002)
+
+Served on all three modes, from the gateway's own retention store rather than from any
+backend — the lock is this deployment's record, and on an encrypted bucket the backend does
+not even know the object's name. Only a bucket **created** with locking has it; the flag is
+a control-plane property and cannot be turned on afterwards, which is AWS's restriction
+kept so client expectations hold.
+
+| Verb | Policy action |
+| --- | --- |
+| `GET /{bucket}?object-lock` | `lock_read` |
+| `PUT /{bucket}?object-lock` | `lock_write` |
+| `GET /{bucket}/{key}?retention` | `lock_read` |
+| `PUT /{bucket}/{key}?retention` | `lock_write` (+ `lock_bypass` to relax) |
+| `GET /{bucket}/{key}?legal-hold` | `lock_read` |
+| `PUT /{bucket}/{key}?legal-hold` | `lock_write` |
+
+`x-amz-object-lock-mode`, `-retain-until-date` and `-legal-hold` are honoured on
+`PutObject` and `CreateMultipartUpload`, need `lock_write` **in addition to** `write`, and
+are **never forwarded to a backend** — forwarding them to a real AWS bucket with Object
+Lock on would create a lock in that backend's ledger which this deployment never recorded,
+cannot report and cannot lift. They come back on `GetObject`/`HeadObject` only to a caller
+holding `lock_read`. The versioning family (`?versioning`, `?versions`, `?versionId`) still
+answers `501`, with a message naming where versioning is set; the compatibility surface is
+SUP-994.
+
+#### A race this does not close, on `internal` and `external`
+
+A write's retention check and the write itself are not one operation on a plaintext bucket.
+The backend write *is* the commit and the gateway does not own it, so a
+`PUT ?retention` landing between the check and the bytes arriving at the backend produces
+an object under a retention that protects content the lock-setter never saw. The same shape
+applies to `DeleteObject`.
+
+**This window is accepted, not closed.** What is done about it:
+
+- the check sits immediately before the request is forwarded, so the window is that one hop
+  and no more;
+- `external_encrypted` has no such window: there the gateway owns the commit point, and the
+  retention test runs inside the `encrypted_objects` upsert's own transaction under a
+  per-key advisory lock, so the write either precedes the lock or is refused by it;
+- the retention *writes* (`PUT ?retention`, `PUT ?legal-hold`) take the same short per-key
+  advisory lock, which removes a second and cheaper race: two of them interleaving through
+  the read-modify-write could let a shorter date win over a longer one.
+
+A per-key lock held across the whole write would close the plaintext window too, and is
+deliberately not used: the write streams, so that pins a Postgres transaction for the
+duration of a multi-gigabyte upload — worse than the race it fixes.
+
+The client-visible consequence, which the console must not imply otherwise: **set the lock,
+then verify what it protects.** That is the only sequence that is safe against a concurrent
+writer.
+
 ### Payload signing modes
 
 `x-amz-content-sha256` tells the gateway how the body is presented, and there are four
