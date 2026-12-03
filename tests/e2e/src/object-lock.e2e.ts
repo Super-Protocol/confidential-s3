@@ -15,6 +15,9 @@
  */
 
 import {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
+  CreateMultipartUploadCommand,
   GetObjectCommand,
   GetObjectLegalHoldCommand,
   GetObjectLockConfigurationCommand,
@@ -24,6 +27,7 @@ import {
   PutObjectLegalHoldCommand,
   PutObjectLockConfigurationCommand,
   PutObjectRetentionCommand,
+  UploadPartCommand,
 } from '@aws-sdk/client-s3';
 import { ACCOUNTS, clientFor, failure } from './harness';
 
@@ -228,6 +232,10 @@ describe('object lock on a bucket created with it', () => {
     );
     expect(refused.status).toBe(400);
     expect(refused.code).toBe('InvalidArgument');
+    // ADR-002 §6.1 makes this the one refusal that says *why*, because the caller can act
+    // on it and the ceiling is a property of the bucket rather than of any object. The
+    // status code alone would be satisfied by any wrong value.
+    expect(refused.message).toContain('365');
 
     // Inside the ceiling the same request is served.
     await s3.send(
@@ -303,6 +311,123 @@ describe('object lock on a bucket created with it', () => {
     const gone = await failure(s3.send(new GetObjectRetentionCommand({ Bucket: VAULT, Key: key })));
     expect(gone.status).toBe(404);
     expect(gone.code).toBe('NoSuchObjectLockConfiguration');
+  });
+
+  it('will not create a lock on a key that does not exist', async () => {
+    // AWS answers 404 NoSuchKey. Without it a caller holding `lock_write` and not `write`
+    // could put a COMPLIANCE row on any name it liked, and every later attempt to write
+    // that name would be refused by a lock over nothing — a write denial needing no write
+    // grant. On a plaintext bucket this is the backend HEAD answering, which is why it is
+    // asserted here rather than only in the unit tests.
+    const absent = 'retention/never-written.txt';
+
+    for (const command of [
+      new PutObjectRetentionCommand({
+        Bucket: VAULT,
+        Key: absent,
+        Retention: { Mode: 'COMPLIANCE', RetainUntilDate: soon(5) },
+      }),
+      new PutObjectLegalHoldCommand({ Bucket: VAULT, Key: absent, LegalHold: { Status: 'ON' } }),
+    ]) {
+      const refused = await failure(s3.send(command));
+      expect(refused.status).toBe(404);
+      expect(refused.code).toBe('NoSuchKey');
+    }
+
+    // Written, then lockable — so the refusal was about the object and not the grant.
+    await s3.send(new PutObjectCommand({ Bucket: VAULT, Key: absent, Body: 'now it exists' }));
+    await s3.send(
+      new PutObjectRetentionCommand({
+        Bucket: VAULT,
+        Key: absent,
+        Retention: { Mode: 'GOVERNANCE', RetainUntilDate: soon(5) },
+      }),
+    );
+  });
+
+  it("does not hand an abandoned upload's lock to the next completion", async () => {
+    // A holds lock_write and starts a COMPLIANCE upload, then abandons it. B holds write
+    // only and completes its own upload on the same key. B's bytes must not come out under
+    // A's irreversible lock — which is what an intent keyed by object name, and never
+    // cleared, would have done.
+    const key = 'retention/contested.bin';
+    const part = Buffer.alloc(5 * 1024 * 1024, 7);
+
+    const abandoned = await s3.send(
+      new CreateMultipartUploadCommand({
+        Bucket: VAULT,
+        Key: key,
+        ObjectLockMode: 'COMPLIANCE',
+        ObjectLockRetainUntilDate: soon(300),
+      }),
+    );
+    await s3.send(new AbortMultipartUploadCommand({ Bucket: VAULT, Key: key, UploadId: abandoned.UploadId }));
+
+    // B's own upload, with no lock headers and no lock grant.
+    const mine = await unlocked.send(new CreateMultipartUploadCommand({ Bucket: VAULT, Key: key }));
+    const uploaded = await unlocked.send(
+      new UploadPartCommand({
+        Bucket: VAULT,
+        Key: key,
+        UploadId: mine.UploadId,
+        PartNumber: 1,
+        Body: part,
+      }),
+    );
+    await unlocked.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: VAULT,
+        Key: key,
+        UploadId: mine.UploadId,
+        MultipartUpload: { Parts: [{ PartNumber: 1, ETag: uploaded.ETag }] },
+      }),
+    );
+
+    const unlockedObject = await failure(s3.send(new GetObjectRetentionCommand({ Bucket: VAULT, Key: key })));
+    expect(unlockedObject.status).toBe(404);
+    expect(unlockedObject.code).toBe('NoSuchObjectLockConfiguration');
+
+    // And B can still delete its own object, which it could not under a COMPLIANCE lock.
+    await unlocked.send(new PutObjectCommand({ Bucket: VAULT, Key: key, Body: 'replaced' }));
+  });
+
+  it("carries a multipart upload's own lock through to its completion", async () => {
+    const key = 'retention/multipart.bin';
+    const part = Buffer.alloc(5 * 1024 * 1024, 3);
+
+    const upload = await s3.send(
+      new CreateMultipartUploadCommand({
+        Bucket: VAULT,
+        Key: key,
+        ObjectLockMode: 'GOVERNANCE',
+        ObjectLockRetainUntilDate: soon(20),
+      }),
+    );
+    // Nothing is locked yet: there is no object, and an eager lock would make the
+    // completion refuse its own upload.
+    const beforeCompletion = await failure(s3.send(new GetObjectRetentionCommand({ Bucket: VAULT, Key: key })));
+    expect(beforeCompletion.status).toBe(404);
+
+    const uploaded = await s3.send(
+      new UploadPartCommand({
+        Bucket: VAULT,
+        Key: key,
+        UploadId: upload.UploadId,
+        PartNumber: 1,
+        Body: part,
+      }),
+    );
+    await s3.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: VAULT,
+        Key: key,
+        UploadId: upload.UploadId,
+        MultipartUpload: { Parts: [{ PartNumber: 1, ETag: uploaded.ETag }] },
+      }),
+    );
+
+    const retention = await s3.send(new GetObjectRetentionCommand({ Bucket: VAULT, Key: key }));
+    expect(retention.Retention?.Mode).toBe('GOVERNANCE');
   });
 
   it('has nothing to report for an object nothing ever locked', async () => {

@@ -162,18 +162,28 @@ export function backendClient(): S3Client {
 }
 
 /** What an AWS SDK error turns into once you strip the SDK's wrapping. */
-export type S3Failure = { name: string; code: string | undefined; status: number | undefined };
+export type S3Failure = {
+  name: string;
+  code: string | undefined;
+  status: number | undefined;
+  message: string | undefined;
+};
 
 /** Run `operation`, expecting it to fail, and return the S3 error it failed with. */
 export async function failure(operation: Promise<unknown>): Promise<S3Failure> {
   try {
     await operation;
   } catch (error) {
-    const err = error as { name?: string; $metadata?: { httpStatusCode?: number } };
+    const err = error as { name?: string; message?: string; $metadata?: { httpStatusCode?: number } };
     return {
       name: err.name ?? 'Unknown',
       code: (error as { Code?: string }).Code ?? err.name,
       status: err.$metadata?.httpStatusCode,
+      // ADR-002 §7 makes the *message* the contract for the refusals that name a field —
+      // the retention ceiling says which ceiling, because the caller can act on it. A
+      // helper that dropped it could only assert the status code, which those rows share
+      // with every other wrong value.
+      message: err.message,
     };
   }
   throw new Error('expected the operation to be refused, but it succeeded');

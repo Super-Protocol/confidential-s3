@@ -200,13 +200,17 @@ The backend write *is* the commit and the gateway does not own it, so a
 an object under a retention that protects content the lock-setter never saw. The same shape
 applies to `DeleteObject`.
 
-**This window is accepted, not closed.** What is done about it:
+**This window is accepted on `internal` and `external`, and closed on
+`external_encrypted`.** What is done about it:
 
-- the check sits immediately before the request is forwarded, so the window is that one hop
-  and no more;
-- `external_encrypted` has no such window: there the gateway owns the commit point, and the
-  retention test runs inside the `encrypted_objects` upsert's own transaction under a
-  per-key advisory lock, so the write either precedes the lock or is refused by it;
+- the check sits immediately before the request is forwarded, so the plaintext window is
+  that one hop and no more;
+- on `external_encrypted` the gateway owns the commit point, so there is no window: the
+  protection test, the `encrypted_objects` write **and the lock the request asked for** are
+  one transaction under a per-key advisory lock, and `DeleteObject` runs its test and its
+  delete in another. Writing the lock after the commit instead would reopen the window from
+  the other side — a header-less `PutObject` landing in the gap would inherit this write's
+  lock, and a `PUT ?retention COMPLIANCE` landing there would be overwritten by it;
 - the retention *writes* (`PUT ?retention`, `PUT ?legal-hold`) take the same short per-key
   advisory lock, which removes a second and cheaper race: two of them interleaving through
   the read-modify-write could let a shorter date win over a longer one.
@@ -217,7 +221,19 @@ duration of a multi-gigabyte upload — worse than the race it fixes.
 
 The client-visible consequence, which the console must not imply otherwise: **set the lock,
 then verify what it protects.** That is the only sequence that is safe against a concurrent
-writer.
+writer on a plaintext bucket.
+
+#### What is not enforced yet
+
+`DeleteObjects` (`POST /{bucket}?delete`) is **not** checked against a lock, on any mode —
+so `aws s3 rm --recursive` deletes locked objects today. Neither is the
+`x-amz-bypass-governance-retention` relaxation of a `GOVERNANCE` lock implemented, which
+means a `GOVERNANCE` object is currently refused as strictly as a `COMPLIANCE` one on the
+paths that *are* checked. Both are SUP-993; this section exists so that the gap is written
+down somewhere a reader of this file will find it rather than discovered.
+
+The paths that are checked: `PutObject`, `CreateMultipartUpload`,
+`CompleteMultipartUpload` and `DeleteObject`.
 
 ### Payload signing modes
 

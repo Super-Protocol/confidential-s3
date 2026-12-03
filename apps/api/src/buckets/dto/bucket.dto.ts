@@ -107,8 +107,15 @@ export class CreateBucketDto {
  */
 export class UpdateBucketObjectLockDto {
   /**
-   * Raise the ceiling, or set one on a bucket that had none. A value below the current one
-   * is refused: lowering it would shorten locks already in force.
+   * Raise the ceiling, or set one on a bucket that had none.
+   *
+   * A value below the current one is refused: lowering it would shorten locks already in
+   * force. Allowing `null → N` is a deliberate reading of ADR-002 §6.1's "set at bucket
+   * creation": no ceiling is *weaker* than any finite one, so introducing one tightens
+   * what future retentions may ask for and cannot touch an existing lock. Removing a
+   * ceiling is not expressible here, which is the asymmetry that keeps the setting
+   * one-directional. Any change re-validates the bucket's default rule against the new
+   * value, because a rule written while there was no ceiling had nothing to fit.
    */
   @IsOptional()
   @IsInt()

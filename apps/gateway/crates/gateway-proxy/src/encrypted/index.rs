@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 
+use gateway_core::object_lock::ObjectLock;
 use gateway_core::GatewayError;
 use gateway_crypto::ObjectLayout;
 
@@ -76,6 +77,16 @@ pub enum PutOutcome {
     Written(Option<String>),
     /// The key is under an Object Lock retention or a legal hold, so nothing was written.
     /// The bytes the caller already sealed are the caller's to clean up.
+    Protected,
+}
+
+/// What an index delete did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexedDelete {
+    /// Gone, or never there — S3's `DeleteObject` is idempotent. Carries the backend key
+    /// whose ciphertext is now orphaned.
+    Deleted(Option<String>),
+    /// The key is protected, so nothing was deleted.
     Protected,
 }
 
@@ -154,12 +165,35 @@ pub trait ObjectIndex: Send + Sync {
     /// On [`PutOutcome::Protected`] the bytes are already sealed on the backend and the
     /// index never pointed at them, which is the right order: rejected after the bytes
     /// landed, before anything could read them.
+    ///
+    /// `lock` is the lock this write asked for (ADR-002 §4), or the bucket's default rule,
+    /// and it is written **in the same transaction**. Writing it afterwards would reopen
+    /// the window from the other side: between the commit and the lock write, a
+    /// header-less `PutObject` could land and inherit this write's lock, or a
+    /// `PUT ?retention COMPLIANCE` could land and be overwritten by this write's weaker
+    /// one — and a failure in between would leave the bytes visible, unlocked, under a
+    /// `500`. `None` means this write asked for no lock, which also clears any expired row
+    /// the key still carried: a new object must not report the old one's retention.
     async fn put_object_if_unlocked(
         &self,
         bucket_id: &str,
         object: &IndexedObject,
+        lock: Option<ObjectLock>,
         now: i64,
     ) -> Result<PutOutcome, GatewayError>;
+
+    /// Forget an object, unless it is protected — the delete half of the same atomicity.
+    ///
+    /// `delete_object` checks nothing and is what a bucket without locking uses. This runs
+    /// the protection test and the delete under the same per-key advisory lock, so a
+    /// retention landing between them cannot be stepped over. It also clears the key's
+    /// retention row, which by then can only be an expired one.
+    async fn delete_object_if_unlocked(
+        &self,
+        bucket_id: &str,
+        key: &str,
+        now: i64,
+    ) -> Result<IndexedDelete, GatewayError>;
 
     /// Forget an object, returning the backend key whose ciphertext is now orphaned.
     async fn delete_object(
@@ -283,20 +317,57 @@ impl ObjectIndex for InMemoryObjectIndex {
         &self,
         bucket_id: &str,
         object: &IndexedObject,
+        lock: Option<ObjectLock>,
         now: i64,
     ) -> Result<PutOutcome, GatewayError> {
         if let Some(locks) = &self.locks {
             let protected = locks
                 .object_lock(bucket_id, &object.object_key)
                 .await?
-                .is_some_and(|lock| lock.is_protected(now));
+                .is_some_and(|existing| existing.is_protected(now));
             if protected {
                 return Ok(PutOutcome::Protected);
             }
         }
-        self.put_object(bucket_id, object)
-            .await
-            .map(PutOutcome::Written)
+        let replaced = self.put_object(bucket_id, object).await?;
+        if let Some(locks) = &self.locks {
+            // The SQL store does this inside the index transaction; here the map's own
+            // lock is not held across the two, which is the one place this double is
+            // deliberately weaker than what it stands in for.
+            locks
+                .set_object_lock_if_unprotected(
+                    bucket_id,
+                    &object.object_key,
+                    lock.unwrap_or_default(),
+                    now,
+                )
+                .await?;
+        }
+        Ok(PutOutcome::Written(replaced))
+    }
+
+    async fn delete_object_if_unlocked(
+        &self,
+        bucket_id: &str,
+        key: &str,
+        now: i64,
+    ) -> Result<IndexedDelete, GatewayError> {
+        if let Some(locks) = &self.locks {
+            let protected = locks
+                .object_lock(bucket_id, key)
+                .await?
+                .is_some_and(|existing| existing.is_protected(now));
+            if protected {
+                return Ok(IndexedDelete::Protected);
+            }
+        }
+        let orphan = self.delete_object(bucket_id, key).await?;
+        if let Some(locks) = &self.locks {
+            locks
+                .set_object_lock_if_unprotected(bucket_id, key, ObjectLock::default(), now)
+                .await?;
+        }
+        Ok(IndexedDelete::Deleted(orphan))
     }
 
     async fn put_object(

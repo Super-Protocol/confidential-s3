@@ -24,7 +24,7 @@ use gateway_core::object_lock::{Bypass, LockChange, ObjectLock};
 use gateway_core::sealed::{seal, MasterKey, SealPurpose};
 use gateway_core::{DefaultRetention, RetentionMode};
 use gateway_crypto::ObjectLayout;
-use gateway_proxy::{IndexedObject, LockStore, ObjectIndex, PutOutcome};
+use gateway_proxy::{IndexedDelete, IndexedObject, LockStore, ObjectIndex, PutOutcome};
 use gateway_store::PostgresControlPlane;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
@@ -121,6 +121,12 @@ async fn locked_bucket(pool: &PgPool) -> String {
     id
 }
 
+/// A second object for the same key, under a different backend key — what an overwrite
+/// looks like, since backend keys are random and never reused.
+fn object_with(key: &str, backend_key: &str) -> IndexedObject {
+    object(key, backend_key)
+}
+
 fn object(key: &str, backend_key: &str) -> IndexedObject {
     IndexedObject {
         object_key: key.into(),
@@ -174,7 +180,10 @@ async fn a_lock_round_trips_and_leaves_no_row_once_it_records_nothing() {
         retain_until: Some(FUTURE),
         legal_hold: true,
     };
-    store.set_object_lock(&bucket, "a.jpg", lock).await.unwrap();
+    assert!(store
+        .set_object_lock_if_unprotected(&bucket, "a.jpg", lock, now())
+        .await
+        .unwrap());
     // The timestamp survives the round trip through `timestamptz` at second resolution,
     // which is the resolution the contract renders.
     assert_eq!(
@@ -182,13 +191,38 @@ async fn a_lock_round_trips_and_leaves_no_row_once_it_records_nothing() {
         Some(lock)
     );
 
-    // Rows exist only while the object is locked, so a lock that records nothing deletes
-    // its row rather than storing an empty one — which is what keeps `internal` and
-    // `external` buckets out of needing a per-object index.
-    store
-        .set_object_lock(&bucket, "a.jpg", ObjectLock::default())
+    // The upload path cannot clear it while it protects anything — and a legal hold has
+    // no date, so "while" is "at all" until the hold is lifted through the verb that owns
+    // it. That is the defence-in-depth half of blocker 2.
+    assert!(!store
+        .set_object_lock_if_unprotected(&bucket, "a.jpg", ObjectLock::default(), FUTURE + 1)
+        .await
+        .unwrap());
+
+    // Lifting the hold goes through the §6 matrix, and leaves the retention beside it.
+    let without_hold = store
+        .change_object_lock(
+            &bucket,
+            "a.jpg",
+            LockChange::SetLegalHold(false),
+            Bypass::default(),
+            now(),
+        )
         .await
         .unwrap();
+    assert!(!without_hold.legal_hold);
+    assert_eq!(
+        without_hold.retention(),
+        Some((RetentionMode::Compliance, FUTURE))
+    );
+
+    // Rows exist only while the object is locked, so once the retention has run out and
+    // nothing else is recorded the row goes rather than being stored empty — which is what
+    // keeps `internal` and `external` buckets out of needing a per-object index.
+    assert!(store
+        .set_object_lock_if_unprotected(&bucket, "a.jpg", ObjectLock::default(), FUTURE + 1)
+        .await
+        .unwrap());
     assert_eq!(store.object_lock(&bucket, "a.jpg").await.unwrap(), None);
     assert!(!has_retention(&pool, &bucket, "a.jpg").await);
 }
@@ -341,39 +375,289 @@ async fn a_default_retention_rule_round_trips_and_its_absence_is_no_row() {
 }
 
 #[tokio::test]
-async fn an_upload_intent_is_claimed_once_and_then_gone() {
+async fn an_upload_intent_belongs_to_its_own_upload_and_is_cleared_by_an_abort() {
+    // Keyed by upload id, because keyed by object name it outlives the upload that made
+    // it: a `lock_write` holder could create a `COMPLIANCE` upload, abort it, and leave
+    // the lock waiting for whoever completes that key next — who needs only `write` and
+    // cannot have it lifted by anyone.
     let pool = with_pool!(pool);
     let store = store(&pool);
     let bucket = locked_bucket(&pool).await;
     let lock = ObjectLock {
-        mode: Some(RetentionMode::Governance),
+        mode: Some(RetentionMode::Compliance),
         retain_until: Some(FUTURE),
         legal_hold: false,
     };
 
     assert_eq!(
-        store.take_upload_intent(&bucket, "big.bin").await.unwrap(),
+        store
+            .upload_intent("upload-a", &bucket, "big.bin")
+            .await
+            .unwrap(),
         None
     );
 
     store
-        .record_upload_intent(&bucket, "big.bin", lock)
-        .await
-        .unwrap();
-    // A second Create on the same key replaces the intent rather than adding one: S3's
-    // own last-writer-wins already puts the bytes where the last completion puts them.
-    store
-        .record_upload_intent(&bucket, "big.bin", lock)
+        .record_upload_intent("upload-a", &bucket, "big.bin", lock)
         .await
         .unwrap();
 
+    // Its own upload sees it; nothing else does.
     assert_eq!(
-        store.take_upload_intent(&bucket, "big.bin").await.unwrap(),
+        store
+            .upload_intent("upload-a", &bucket, "big.bin")
+            .await
+            .unwrap(),
         Some(lock)
     );
     assert_eq!(
-        store.take_upload_intent(&bucket, "big.bin").await.unwrap(),
+        store
+            .upload_intent("upload-b", &bucket, "big.bin")
+            .await
+            .unwrap(),
         None
+    );
+    assert_eq!(
+        store
+            .upload_intent("upload-a", &bucket, "other.bin")
+            .await
+            .unwrap(),
+        None
+    );
+
+    // A read does not consume it, so a completion that fails can be retried and still get
+    // the lock it asked for.
+    assert_eq!(
+        store
+            .upload_intent("upload-a", &bucket, "big.bin")
+            .await
+            .unwrap(),
+        Some(lock)
+    );
+
+    // An abort takes it with the upload, and is idempotent.
+    store.discard_upload_intent("upload-a").await.unwrap();
+    store.discard_upload_intent("upload-a").await.unwrap();
+    assert_eq!(
+        store
+            .upload_intent("upload-a", &bucket, "big.bin")
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn an_upload_time_lock_write_cannot_downgrade_an_active_retention() {
+    // The upload path writes lock rows, so it must not be a way around the §6 matrix. A
+    // bucket default of `GOVERNANCE` for a day would otherwise let an ordinary write
+    // replace a `COMPLIANCE` retention running to 2027 with it.
+    let pool = with_pool!(pool);
+    let store = store(&pool);
+    let bucket = locked_bucket(&pool).await;
+
+    let compliance = ObjectLock {
+        mode: Some(RetentionMode::Compliance),
+        retain_until: Some(FUTURE),
+        legal_hold: false,
+    };
+    assert!(store
+        .set_object_lock_if_unprotected(&bucket, "a.jpg", compliance, now())
+        .await
+        .unwrap());
+
+    let weaker = ObjectLock {
+        mode: Some(RetentionMode::Governance),
+        retain_until: Some(now() + 86_400),
+        legal_hold: false,
+    };
+    assert!(
+        !store
+            .set_object_lock_if_unprotected(&bucket, "a.jpg", weaker, now())
+            .await
+            .unwrap(),
+        "a protected row was replaced by the upload path"
+    );
+    assert_eq!(
+        store
+            .object_lock(&bucket, "a.jpg")
+            .await
+            .unwrap()
+            .unwrap()
+            .retention(),
+        Some((RetentionMode::Compliance, FUTURE))
+    );
+
+    // Clearing it is the same rewrite, and is refused the same way.
+    assert!(!store
+        .set_object_lock_if_unprotected(&bucket, "a.jpg", ObjectLock::default(), now())
+        .await
+        .unwrap());
+
+    // Past its date the retention protects nothing, so the row is replaceable again.
+    assert!(store
+        .set_object_lock_if_unprotected(&bucket, "a.jpg", weaker, FUTURE + 1)
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn a_delete_runs_its_protection_test_and_its_delete_as_one_transaction() {
+    // The delete half of the closed race. `delete_object` checks nothing and is still what
+    // a bucket without locking uses; this is the path a lock-enabled encrypted bucket
+    // takes, and the same advisory lock that makes the write atomic makes this atomic.
+    let pool = with_pool!(pool);
+    let store = store(&pool);
+    let bucket = locked_bucket(&pool).await;
+    let key = "delete-me.bin";
+
+    let object = object(key, "bytes");
+    assert!(store.put_object(&bucket, &object).await.unwrap().is_none());
+
+    // Unlocked: deleted, reporting the ciphertext to clean up.
+    assert_eq!(
+        store
+            .delete_object_if_unlocked(&bucket, key, now())
+            .await
+            .unwrap(),
+        IndexedDelete::Deleted(Some("__swarm_encrypted/bytes".into()))
+    );
+    // Idempotent, as S3's DeleteObject is.
+    assert_eq!(
+        store
+            .delete_object_if_unlocked(&bucket, key, now())
+            .await
+            .unwrap(),
+        IndexedDelete::Deleted(None)
+    );
+
+    // Locked: refused, and the object is still there.
+    let again = object_with(key, "bytes-again");
+    store.put_object(&bucket, &again).await.unwrap();
+    assert!(store
+        .set_object_lock_if_unprotected(
+            &bucket,
+            key,
+            ObjectLock {
+                mode: None,
+                retain_until: None,
+                legal_hold: true,
+            },
+            now(),
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        store
+            .delete_object_if_unlocked(&bucket, key, now())
+            .await
+            .unwrap(),
+        IndexedDelete::Protected
+    );
+    assert_eq!(
+        indexed_backend_key(&pool, &bucket, key).await.as_deref(),
+        Some("__swarm_encrypted/bytes-again")
+    );
+}
+
+#[tokio::test]
+async fn a_write_clears_a_retention_row_its_object_no_longer_has() {
+    // An expired retention row outliving its object would make a *new* object report the
+    // old one's retention — a lock reported over bytes it was never set against.
+    let pool = with_pool!(pool);
+    let store = store(&pool);
+    let bucket = locked_bucket(&pool).await;
+    let key = "stale.bin";
+
+    store
+        .put_object(&bucket, &object(key, "first"))
+        .await
+        .unwrap();
+    assert!(store
+        .set_object_lock_if_unprotected(
+            &bucket,
+            key,
+            ObjectLock {
+                mode: Some(RetentionMode::Governance),
+                retain_until: Some(now() - 60),
+                legal_hold: false,
+            },
+            now(),
+        )
+        .await
+        .unwrap());
+    assert!(has_retention(&pool, &bucket, key).await);
+
+    // A write that asks for no lock clears it, in the same transaction as the commit.
+    assert!(matches!(
+        store
+            .put_object_if_unlocked(&bucket, &object_with(key, "second"), None, now())
+            .await
+            .unwrap(),
+        PutOutcome::Written(_)
+    ));
+    assert!(!has_retention(&pool, &bucket, key).await);
+
+    // So does a delete.
+    assert!(store
+        .set_object_lock_if_unprotected(
+            &bucket,
+            key,
+            ObjectLock {
+                mode: Some(RetentionMode::Compliance),
+                retain_until: Some(now() - 60),
+                legal_hold: false,
+            },
+            now(),
+        )
+        .await
+        .unwrap());
+    store
+        .delete_object_if_unlocked(&bucket, key, now())
+        .await
+        .unwrap();
+    assert!(!has_retention(&pool, &bucket, key).await);
+}
+
+#[tokio::test]
+async fn the_lock_a_write_asks_for_lands_in_the_same_transaction_as_the_commit() {
+    // Writing it afterwards would reopen the race from the other side: in the gap a
+    // header-less `PutObject` could land and inherit this write's lock, or a
+    // `PUT ?retention COMPLIANCE` could land and be overwritten by it. There is no gap to
+    // observe from here, so what this asserts is the outcome: committed index *and*
+    // committed lock, from one call.
+    let pool = with_pool!(pool);
+    let store = store(&pool);
+    let bucket = locked_bucket(&pool).await;
+    let key = "locked-on-arrival.bin";
+    let asked = ObjectLock {
+        mode: Some(RetentionMode::Compliance),
+        retain_until: Some(FUTURE),
+        legal_hold: true,
+    };
+
+    assert!(matches!(
+        store
+            .put_object_if_unlocked(&bucket, &object(key, "bytes"), Some(asked), now())
+            .await
+            .unwrap(),
+        PutOutcome::Written(None)
+    ));
+
+    assert_eq!(store.object_lock(&bucket, key).await.unwrap(), Some(asked));
+    assert_eq!(
+        indexed_backend_key(&pool, &bucket, key).await.as_deref(),
+        Some("__swarm_encrypted/bytes")
+    );
+
+    // And the lock it just wrote protects the key against the next write, which is the
+    // whole point of writing it there.
+    assert_eq!(
+        store
+            .put_object_if_unlocked(&bucket, &object_with(key, "more"), None, now())
+            .await
+            .unwrap(),
+        PutOutcome::Protected
     );
 }
 
@@ -432,7 +716,7 @@ async fn an_index_commit_waits_for_a_retention_write_and_is_then_refused_by_it()
         tokio::spawn(async move {
             let second = object(key, "new");
             store
-                .put_object_if_unlocked(&bucket, &second, now())
+                .put_object_if_unlocked(&bucket, &second, None, now())
                 .await
                 .unwrap()
         })
@@ -488,7 +772,7 @@ async fn a_write_racing_a_retention_write_ends_in_one_of_the_two_serial_orders()
             tokio::spawn(async move {
                 let second = object(&key, &format!("new-{round}"));
                 store
-                    .put_object_if_unlocked(&bucket, &second, now())
+                    .put_object_if_unlocked(&bucket, &second, None, now())
                     .await
                     .unwrap()
             })
@@ -605,7 +889,7 @@ async fn a_write_to_an_unlocked_key_takes_the_same_path_it_always_did() {
     let second = object("plain.bin", "two");
     assert_eq!(
         store
-            .put_object_if_unlocked(&bucket, &second, now())
+            .put_object_if_unlocked(&bucket, &second, None, now())
             .await
             .unwrap(),
         PutOutcome::Written(Some("__swarm_encrypted/one".into()))
@@ -613,7 +897,7 @@ async fn a_write_to_an_unlocked_key_takes_the_same_path_it_always_did() {
 
     // An expired retention protects nothing, so the write goes through.
     store
-        .set_object_lock(
+        .set_object_lock_if_unprotected(
             &bucket,
             "plain.bin",
             ObjectLock {
@@ -621,13 +905,14 @@ async fn a_write_to_an_unlocked_key_takes_the_same_path_it_always_did() {
                 retain_until: Some(now() - 60),
                 legal_hold: false,
             },
+            now(),
         )
         .await
         .unwrap();
     let third = object("plain.bin", "three");
     assert_eq!(
         store
-            .put_object_if_unlocked(&bucket, &third, now())
+            .put_object_if_unlocked(&bucket, &third, None, now())
             .await
             .unwrap(),
         PutOutcome::Written(Some("__swarm_encrypted/two".into()))
@@ -636,7 +921,7 @@ async fn a_write_to_an_unlocked_key_takes_the_same_path_it_always_did() {
     // A legal hold with no retention at all still refuses it: a hold has no date, and
     // nothing in the retention columns is what makes an object protected.
     store
-        .set_object_lock(
+        .set_object_lock_if_unprotected(
             &bucket,
             "plain.bin",
             ObjectLock {
@@ -644,13 +929,14 @@ async fn a_write_to_an_unlocked_key_takes_the_same_path_it_always_did() {
                 retain_until: None,
                 legal_hold: true,
             },
+            now(),
         )
         .await
         .unwrap();
     let fourth = object("plain.bin", "four");
     assert_eq!(
         store
-            .put_object_if_unlocked(&bucket, &fourth, now())
+            .put_object_if_unlocked(&bucket, &fourth, None, now())
             .await
             .unwrap(),
         PutOutcome::Protected

@@ -130,46 +130,55 @@ impl LockStore for PostgresControlPlane {
         Ok(next)
     }
 
-    async fn set_object_lock(
+    async fn set_object_lock_if_unprotected(
         &self,
         bucket_id: &str,
         key: &str,
         lock: ObjectLock,
-    ) -> Result<(), GatewayError> {
+        now: i64,
+    ) -> Result<bool, GatewayError> {
         let mut tx = self.pool.begin().await.map_err(store_error)?;
         self.lock_key(&mut tx, bucket_id, key).await?;
+
+        if is_protected(&mut tx, bucket_id, key, now).await? {
+            tx.rollback().await.map_err(store_error)?;
+            return Ok(false);
+        }
+
         write_lock(&mut tx, bucket_id, key, lock).await?;
-        tx.commit().await.map_err(store_error)
+        tx.commit().await.map_err(store_error)?;
+        Ok(true)
     }
 
-    /// Keyed by `(bucket_id, object_key)` rather than by upload id, and the reason is
-    /// worth writing down. `internal` and `external` multipart is a pass-through: the
-    /// upload id is the *backend's*, and the gateway only learns it from a response body
-    /// it streams rather than reads. The key is the one identifier both halves of the
-    /// sequence certainly share.
+    /// Keyed by the upload id, and carrying the bucket and key it was recorded for so a
+    /// completion cannot claim an intent that belongs to a different upload.
     ///
-    /// What that costs is precise and small: two concurrent multipart uploads to one key
-    /// with different lock headers leave one intent, and whichever completes gets it. S3
-    /// already says the last writer wins for the object's bytes, and the completing upload
-    /// *is* the last writer — so the lock follows the bytes rather than contradicting
-    /// them. A second `CreateMultipartUpload` on the key replaces the intent for the same
-    /// reason.
+    /// Keying it by `(bucket_id, object_key)` was the first attempt, and it was wrong in a
+    /// way this comment exists to stop anyone repeating. Nothing clears an intent but the
+    /// completion that consumes it, so one keyed by object name outlives the upload that
+    /// created it: a caller holding `lock_write` could create a `COMPLIANCE` upload, abort
+    /// it, and leave the lock waiting for whoever completes that key next — who needs only
+    /// `write`, never asked for a lock, and cannot have it lifted by anyone.
     async fn record_upload_intent(
         &self,
+        upload_id: &str,
         bucket_id: &str,
         key: &str,
         lock: ObjectLock,
     ) -> Result<(), GatewayError> {
         sqlx::query(
             "INSERT INTO object_lock_upload_intents
-                 (bucket_id, object_key, mode, retain_until, legal_hold, created_at)
-             VALUES ($1::uuid, $2, $3, to_timestamp($4), $5, now())
-             ON CONFLICT (bucket_id, object_key) DO UPDATE SET
+                 (upload_id, bucket_id, object_key, mode, retain_until, legal_hold, created_at)
+             VALUES ($1, $2::uuid, $3, $4, to_timestamp($5), $6, now())
+             ON CONFLICT (upload_id) DO UPDATE SET
+                 bucket_id    = EXCLUDED.bucket_id,
+                 object_key   = EXCLUDED.object_key,
                  mode         = EXCLUDED.mode,
                  retain_until = EXCLUDED.retain_until,
                  legal_hold   = EXCLUDED.legal_hold,
                  created_at   = now()",
         )
+        .bind(upload_id)
         .bind(bucket_id)
         .bind(key)
         .bind(lock.mode.map(|mode| mode.as_str()))
@@ -181,16 +190,17 @@ impl LockStore for PostgresControlPlane {
         .map_err(store_error)
     }
 
-    async fn take_upload_intent(
+    async fn upload_intent(
         &self,
+        upload_id: &str,
         bucket_id: &str,
         key: &str,
     ) -> Result<Option<ObjectLock>, GatewayError> {
         sqlx::query(&format!(
-            "DELETE FROM object_lock_upload_intents \
-             WHERE bucket_id = $1::uuid AND object_key = $2 \
-             RETURNING {RETENTION_COLUMNS}"
+            "SELECT {RETENTION_COLUMNS} FROM object_lock_upload_intents \
+             WHERE upload_id = $1 AND bucket_id = $2::uuid AND object_key = $3"
         ))
+        .bind(upload_id)
         .bind(bucket_id)
         .bind(key)
         .fetch_optional(&self.pool)
@@ -198,6 +208,15 @@ impl LockStore for PostgresControlPlane {
         .map_err(store_error)?
         .map(lock_from_row)
         .transpose()
+    }
+
+    async fn discard_upload_intent(&self, upload_id: &str) -> Result<(), GatewayError> {
+        sqlx::query("DELETE FROM object_lock_upload_intents WHERE upload_id = $1")
+            .bind(upload_id)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(store_error)
     }
 
     async fn default_retention(
@@ -267,8 +286,34 @@ impl LockStore for PostgresControlPlane {
 /// says the last writer wins for the object's bytes, and the completing upload *is* the
 /// last writer — so the lock follows the bytes rather than contradicting them. A second
 /// `CreateMultipartUpload` on the key replaces the intent for the same reason.
+/// Whether the key is protected at `now`, read inside the caller's transaction.
+///
+/// `pub(crate)` so [`crate::objects`] can run the same predicate under the same advisory
+/// lock: one spelling of "is this protected", or a lock that holds on one path and not
+/// another.
+pub(crate) async fn is_protected(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    bucket_id: &str,
+    key: &str,
+    now: i64,
+) -> Result<bool, GatewayError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM object_retention
+             WHERE bucket_id = $1::uuid AND object_key = $2
+               AND (legal_hold OR retain_until > to_timestamp($3))
+         )",
+    )
+    .bind(bucket_id)
+    .bind(key)
+    .bind(now as f64)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(store_error)
+}
+
 /// Write a lock, or remove the row when it records nothing.
-async fn write_lock(
+pub(crate) async fn write_lock(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     bucket_id: &str,
     key: &str,

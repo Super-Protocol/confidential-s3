@@ -19,15 +19,17 @@ use async_trait::async_trait;
 use sqlx::postgres::PgRow;
 use sqlx::Row;
 
+use gateway_core::object_lock::ObjectLock;
 use gateway_core::sealed::{open, SealPurpose};
 use gateway_core::GatewayError;
 use gateway_crypto::{BucketKek, ObjectLayout};
 use gateway_proxy::{
-    BucketKeyStore, IndexedObject, IndexedPart, IndexedUpload, ListCursor, ListPage, ListQuery,
-    ObjectIndex, ObjectSummary, PutOutcome,
+    BucketKeyStore, IndexedDelete, IndexedObject, IndexedPart, IndexedUpload, ListCursor, ListPage,
+    ListQuery, ObjectIndex, ObjectSummary, PutOutcome,
 };
 
 use crate::control_plane::{store_error, unwrap_cached, PostgresControlPlane, ISO8601};
+use crate::object_lock::{is_protected, write_lock};
 
 /// How many rows a listing pulls at a time while rolling delimiters up. Large enough that
 /// a flat listing is one round trip, small enough that a folder full of a million objects
@@ -101,14 +103,21 @@ impl ObjectIndex for PostgresControlPlane {
         upsert_object(&mut connection, bucket_id, object).await
     }
 
-    /// The commit point of an encrypted bucket, with ADR-002's retention test inside it.
+    /// The commit point of an encrypted bucket, with ADR-002's retention test *and* the
+    /// lock this write asked for inside it.
     ///
     /// The transaction takes the per-key advisory lock first (see
-    /// [`crate::object_lock`]), then tests the retention, then upserts. All three in one
-    /// transaction is what makes the test and the write atomic: a `PUT ?retention` landing
-    /// in between has to wait for the same lock, so it either precedes the check — and
-    /// refuses this write — or follows the commit, and then protects the bytes it was
-    /// actually set against.
+    /// [`crate::object_lock`]), then tests the retention, then upserts the index, then
+    /// writes the lock. All four in one transaction is what makes the sequence atomic: a
+    /// `PUT ?retention` landing anywhere in it has to wait for the same lock, so it either
+    /// precedes the check — and refuses this write — or follows the commit, and then
+    /// protects the bytes it was actually set against.
+    ///
+    /// The lock belongs in here and not after the commit, which is the subtler half. In
+    /// the gap between an index commit and a separate lock write, a concurrent header-less
+    /// `PutObject` can land and inherit this write's lock, a `PUT ?retention COMPLIANCE`
+    /// can land and be overwritten by this write's weaker one, and a failure leaves the
+    /// bytes visible and unlocked behind a `500`.
     ///
     /// A single statement with a `NOT EXISTS` guard would *not* be atomic, and that is
     /// worth saying out loud because it is the obvious shape: under READ COMMITTED a
@@ -123,35 +132,68 @@ impl ObjectIndex for PostgresControlPlane {
         &self,
         bucket_id: &str,
         object: &IndexedObject,
+        lock: Option<ObjectLock>,
         now: i64,
     ) -> Result<PutOutcome, GatewayError> {
         let mut tx = self.pool.begin().await.map_err(store_error)?;
         self.lock_key(&mut tx, bucket_id, &object.object_key)
             .await?;
 
-        let protected: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                 SELECT 1 FROM object_retention
-                 WHERE bucket_id = $1::uuid AND object_key = $2
-                   AND (legal_hold OR retain_until > to_timestamp($3))
-             )",
-        )
-        .bind(bucket_id)
-        .bind(&object.object_key)
-        .bind(now as f64)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(store_error)?;
-
-        if protected {
+        if is_protected(&mut tx, bucket_id, &object.object_key, now).await? {
             // Roll back rather than commit an empty transaction, and release the lock.
             tx.rollback().await.map_err(store_error)?;
             return Ok(PutOutcome::Protected);
         }
 
         let replaced = upsert_object(&mut tx, bucket_id, object).await?;
+        // `None` is a write that asked for no lock, and writing the empty lock is what
+        // clears a row the key still carried from an expired retention — a new object must
+        // not report the old one's.
+        write_lock(
+            &mut tx,
+            bucket_id,
+            &object.object_key,
+            lock.unwrap_or_default(),
+        )
+        .await?;
         tx.commit().await.map_err(store_error)?;
         Ok(PutOutcome::Written(replaced))
+    }
+
+    /// The delete half of the same atomicity.
+    ///
+    /// `delete_object` checks nothing, and is still what a bucket without locking uses.
+    /// This runs the protection test and the delete under one advisory lock, so a
+    /// retention landing between them cannot be stepped over — the gateway owns the commit
+    /// point here, so unlike the plaintext modes there is no reason to accept that window.
+    /// It clears the key's retention row too, which by then can only be an expired one.
+    async fn delete_object_if_unlocked(
+        &self,
+        bucket_id: &str,
+        key: &str,
+        now: i64,
+    ) -> Result<IndexedDelete, GatewayError> {
+        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        self.lock_key(&mut tx, bucket_id, key).await?;
+
+        if is_protected(&mut tx, bucket_id, key, now).await? {
+            tx.rollback().await.map_err(store_error)?;
+            return Ok(IndexedDelete::Protected);
+        }
+
+        let orphan: Option<String> = sqlx::query_scalar(
+            "DELETE FROM encrypted_objects WHERE bucket_id = $1::uuid AND object_key = $2 \
+             RETURNING backend_key",
+        )
+        .bind(bucket_id)
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(store_error)?;
+
+        write_lock(&mut tx, bucket_id, key, ObjectLock::default()).await?;
+        tx.commit().await.map_err(store_error)?;
+        Ok(IndexedDelete::Deleted(orphan))
     }
 
     async fn delete_object(

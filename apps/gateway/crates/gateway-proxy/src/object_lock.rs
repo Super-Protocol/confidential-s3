@@ -26,9 +26,12 @@ use gateway_core::object_lock::{
     object_lock_configuration, parse_legal_hold, parse_object_lock_configuration, parse_retention,
     retention_document, Bypass, LockChange, ObjectLock, NO_BUCKET_CONFIGURATION,
 };
-use gateway_core::{Bucket, DefaultRetention, GatewayError, Operation};
+use gateway_core::{Bucket, BucketMode, DefaultRetention, GatewayError, Operation};
 
-use crate::encrypted::origin::collect;
+use crate::backend::ResolvedBackend;
+use crate::checksum::verify_body_digests;
+use crate::encrypted::index::ObjectIndex;
+use crate::encrypted::origin::{collect, send, OriginRequest};
 
 /// A lock document past this is not a real request. The three are a handful of elements
 /// each; AWS's own limit is smaller still.
@@ -71,39 +74,69 @@ pub trait LockStore: Send + Sync {
         now: i64,
     ) -> Result<ObjectLock, GatewayError>;
 
-    /// Record the lock a write asked for at upload time (ADR-002 §4), replacing whatever
-    /// the key had.
+    /// Record the lock a write asked for at upload time (ADR-002 §4), **unless the key is
+    /// already protected**.
     ///
     /// Not routed through [`Self::change_object_lock`]: a fresh write is not a change to
-    /// the lock of the object that was there, because that object no longer exists. The
-    /// write itself is what the §6 matrix guards, and that guard is the caller's.
-    async fn set_object_lock(
+    /// the lock of the object that was there, because that object no longer exists. But it
+    /// must not be a way *around* the §6 matrix either, and a blind upsert was exactly
+    /// that — a bucket whose default rule is `GOVERNANCE` for a day would let an ordinary
+    /// write replace a `COMPLIANCE` retention running to 2036 with it. Refusing the bytes
+    /// of a protected object is the sibling issue's; refusing to *downgrade its lock row*
+    /// belongs wherever that row is written, which is here.
+    ///
+    /// Returns `false` when the key was protected and nothing was written, so the caller
+    /// can report the refusal rather than a success.
+    async fn set_object_lock_if_unprotected(
         &self,
         bucket_id: &str,
         key: &str,
         lock: ObjectLock,
-    ) -> Result<(), GatewayError>;
+        now: i64,
+    ) -> Result<bool, GatewayError>;
 
     /// Remember the lock a `CreateMultipartUpload` asked for, until the completion that
     /// will own it.
     ///
     /// A multipart upload cannot carry its lock the way a `PutObject` does: the object
     /// does not exist until `CompleteMultipartUpload`, and locking the key at `Create`
-    /// would make the completion refuse its own upload. So the intent waits, keyed by the
-    /// object key — see the store's own note for why that, and not the upload id.
+    /// would make the completion refuse its own upload. So the intent waits — keyed by the
+    /// **upload id**, which is the only key that cannot attach one caller's lock to
+    /// another caller's bytes.
+    ///
+    /// Keying it by object key was the first attempt and was wrong in a way worth
+    /// recording, because it is the shape this feature invites: an intent nothing clears
+    /// outlives the upload that made it, so a caller holding `lock_write` could create a
+    /// `COMPLIANCE` upload, abandon it, and have the next completion on that key — by
+    /// anyone holding only `write` — inherit an irreversible lock they never asked for and
+    /// nobody can lift.
     async fn record_upload_intent(
         &self,
+        upload_id: &str,
         bucket_id: &str,
         key: &str,
         lock: ObjectLock,
     ) -> Result<(), GatewayError>;
 
-    /// Take the intent for this key, if any, and forget it.
-    async fn take_upload_intent(
+    /// The intent for this upload, if any. A read: the completion discards it once its
+    /// own write has succeeded, so a completion that fails can be retried and still get
+    /// the lock it asked for.
+    ///
+    /// `key` is checked rather than trusted: an upload id names one object, so an intent
+    /// whose key is not the one being completed belongs to a different upload and is not
+    /// this completion's to claim.
+    async fn upload_intent(
         &self,
+        upload_id: &str,
         bucket_id: &str,
         key: &str,
     ) -> Result<Option<ObjectLock>, GatewayError>;
+
+    /// Forget an upload's intent without applying it — what `AbortMultipartUpload` does.
+    ///
+    /// Without this an aborted upload leaves its lock waiting for whoever completes that
+    /// key next.
+    async fn discard_upload_intent(&self, upload_id: &str) -> Result<(), GatewayError>;
 
     /// The bucket's default retention rule, as `PUT ?object-lock` last set it.
     ///
@@ -126,6 +159,9 @@ pub trait LockStore: Send + Sync {
 /// Serves the Object Lock verbs.
 pub struct ObjectLockGateway {
     locks: Arc<dyn LockStore>,
+    /// For the object-exists test the two `PUT` verbs need. The encrypted mode's index is
+    /// the authority on what a bucket contains; the plaintext modes are asked directly.
+    index: Arc<dyn ObjectIndex>,
 }
 
 /// One admitted lock request, with everything the pipeline already resolved.
@@ -133,9 +169,13 @@ pub struct LockRequest<'a> {
     pub parts: &'a Parts,
     pub body: Body,
     pub bucket: &'a Bucket,
+    /// The bucket's resolved backend, for the object-exists test on a plaintext bucket.
+    pub backend: Option<&'a ResolvedBackend>,
     /// The object key, percent-decoded — the name the client means and the name the
     /// retention store is keyed by. Empty for the two bucket-level verbs.
     pub key: &'a str,
+    /// The same key still percent-encoded, which is the form a backend request signs.
+    pub encoded_key: &'a str,
     pub operation: Operation,
     /// Whether this caller holds `lock_bypass`. Decided by the policy engine, because
     /// this module must not be a second authorization mechanism.
@@ -146,8 +186,50 @@ pub struct LockRequest<'a> {
 }
 
 impl ObjectLockGateway {
-    pub fn new(locks: Arc<dyn LockStore>) -> Self {
-        Self { locks }
+    pub fn new(locks: Arc<dyn LockStore>, index: Arc<dyn ObjectIndex>) -> Self {
+        Self { locks, index }
+    }
+
+    /// Whether the object a lock is being set on actually exists.
+    ///
+    /// AWS answers `404 NoSuchKey` for `PUT ?retention` on a key that is not there, and
+    /// the reason to match it is not tidiness: without this check a caller holding
+    /// `lock_write` and *not* `write` can create a `COMPLIANCE` row on any name it likes,
+    /// and every later attempt to write that name is refused by a lock over nothing. It is
+    /// a write-denial that needs no write grant.
+    ///
+    /// Only the two `PUT` verbs pay for it. A `GET` on a key with no lock row already
+    /// answers `404`, so asking the backend as well would be a round trip that cannot
+    /// change the answer.
+    async fn object_exists(
+        &self,
+        bucket: &Bucket,
+        backend: Option<&ResolvedBackend>,
+        key: &str,
+        encoded_key: &str,
+    ) -> Result<bool, GatewayError> {
+        if bucket.mode == BucketMode::ExternalEncrypted {
+            return Ok(self.index.get_object(&bucket.id, key).await?.is_some());
+        }
+
+        let Some(backend) = backend else {
+            return Err(GatewayError::Server(
+                "a plaintext bucket's lock verb reached the gateway with no backend".into(),
+            ));
+        };
+        // The encoded key, as the re-sign path forwards it: this request is signed with
+        // the backend's own credential over exactly this path.
+        let response = send(backend, OriginRequest::new(http::Method::HEAD, encoded_key)).await?;
+        match response.status() {
+            status if status.is_success() => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
+            // Anything else is the backend being unavailable rather than the object being
+            // absent, and must not read as "no such key".
+            status => Err(GatewayError::Backend(format!(
+                "the backend answered {} to a HEAD while checking an object exists",
+                status
+            ))),
+        }
     }
 
     pub async fn serve(&self, request: LockRequest<'_>) -> Result<Response, GatewayError> {
@@ -155,7 +237,9 @@ impl ObjectLockGateway {
             parts,
             body,
             bucket,
+            backend,
             key,
+            encoded_key,
             operation,
             bypass_granted,
             now,
@@ -238,6 +322,11 @@ impl ObjectLockGateway {
                     // this family that needs governance bypass.
                     None => LockChange::RemoveRetention,
                 };
+                // After the body and its values, so a malformed request never costs a
+                // backend round trip, and before the store, so no row is created for a
+                // key that does not exist.
+                self.require_object(bucket, backend, key, encoded_key)
+                    .await?;
                 self.locks
                     .change_object_lock(&bucket.id, key, change, bypass, now)
                     .await?;
@@ -256,6 +345,8 @@ impl ObjectLockGateway {
             Operation::PutObjectLegalHold => {
                 let body = read_document(body, &parts.headers).await?;
                 let on = parse_legal_hold(&body)?;
+                self.require_object(bucket, backend, key, encoded_key)
+                    .await?;
                 self.locks
                     .change_object_lock(&bucket.id, key, LockChange::SetLegalHold(on), bypass, now)
                     .await?;
@@ -270,6 +361,25 @@ impl ObjectLockGateway {
     }
 }
 
+impl ObjectLockGateway {
+    /// `404 NoSuchKey` unless the object is there.
+    async fn require_object(
+        &self,
+        bucket: &Bucket,
+        backend: Option<&ResolvedBackend>,
+        key: &str,
+        encoded_key: &str,
+    ) -> Result<(), GatewayError> {
+        if self
+            .object_exists(bucket, backend, key, encoded_key)
+            .await?
+        {
+            return Ok(());
+        }
+        Err(GatewayError::NoSuchKey(key.to_string()))
+    }
+}
+
 /// Read a lock document, verifying whatever digest the request volunteered.
 ///
 /// ADR-002 §7.1: `Content-MD5` is **verified when present and never required**. AWS
@@ -279,15 +389,10 @@ impl ObjectLockGateway {
 /// refusing a correctly signed one does.
 async fn read_document(body: Body, headers: &http::HeaderMap) -> Result<Vec<u8>, GatewayError> {
     let bytes = collect(body, MAX_LOCK_DOCUMENT).await?;
-    if let Some(declared) = headers.get("content-md5").and_then(|v| v.to_str().ok()) {
-        use base64::Engine as _;
-        use md5::Digest as _;
-        let digest = base64::engine::general_purpose::STANDARD
-            .encode(md5::Md5::digest(bytes.as_ref()).as_slice());
-        if digest != declared.trim() {
-            return Err(GatewayError::BadDigest);
-        }
-    }
+    // Both families, not just `Content-MD5`: the SDKs default to sending an
+    // `x-amz-checksum-*` on these verbs, so checking only the one they mostly do not send
+    // would have made "verified when present" true on paper and empty in practice.
+    verify_body_digests(headers, &bytes)?;
     Ok(bytes.to_vec())
 }
 
@@ -316,7 +421,9 @@ fn document(body: String) -> Response {
 pub struct InMemoryLockStore {
     locks: parking_lot::Mutex<std::collections::BTreeMap<(String, String), ObjectLock>>,
     rules: parking_lot::Mutex<std::collections::BTreeMap<String, DefaultRetention>>,
-    intents: parking_lot::Mutex<std::collections::BTreeMap<(String, String), ObjectLock>>,
+    /// Keyed by upload id, carrying the bucket and key it was recorded for so a
+    /// completion cannot claim another upload's intent.
+    intents: parking_lot::Mutex<std::collections::BTreeMap<String, (String, String, ObjectLock)>>,
 }
 
 impl InMemoryLockStore {
@@ -359,43 +466,61 @@ impl LockStore for InMemoryLockStore {
         Ok(next)
     }
 
-    async fn set_object_lock(
+    async fn set_object_lock_if_unprotected(
         &self,
         bucket_id: &str,
         key: &str,
         lock: ObjectLock,
-    ) -> Result<(), GatewayError> {
+        now: i64,
+    ) -> Result<bool, GatewayError> {
         let mut locks = self.locks.lock();
         let at = (bucket_id.to_string(), key.to_string());
+        if locks
+            .get(&at)
+            .is_some_and(|current| current.is_protected(now))
+        {
+            return Ok(false);
+        }
         if lock.is_empty() {
             locks.remove(&at);
         } else {
             locks.insert(at, lock);
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn record_upload_intent(
         &self,
+        upload_id: &str,
         bucket_id: &str,
         key: &str,
         lock: ObjectLock,
     ) -> Result<(), GatewayError> {
-        self.intents
-            .lock()
-            .insert((bucket_id.to_string(), key.to_string()), lock);
+        self.intents.lock().insert(
+            upload_id.to_string(),
+            (bucket_id.to_string(), key.to_string(), lock),
+        );
         Ok(())
     }
 
-    async fn take_upload_intent(
+    async fn upload_intent(
         &self,
+        upload_id: &str,
         bucket_id: &str,
         key: &str,
     ) -> Result<Option<ObjectLock>, GatewayError> {
         Ok(self
             .intents
             .lock()
-            .remove(&(bucket_id.to_string(), key.to_string())))
+            .get(upload_id)
+            .and_then(|(intent_bucket, intent_key, lock)| {
+                (intent_bucket == bucket_id && intent_key == key).then_some(*lock)
+            }))
+    }
+
+    async fn discard_upload_intent(&self, upload_id: &str) -> Result<(), GatewayError> {
+        self.intents.lock().remove(upload_id);
+        Ok(())
     }
 
     async fn default_retention(
@@ -424,6 +549,7 @@ impl LockStore for InMemoryLockStore {
 
 #[cfg(test)]
 mod tests {
+    use crate::encrypted::index::{InMemoryObjectIndex, IndexedObject};
     use gateway_core::object_lock::{HEADER_BYPASS, HEADER_LEGAL_HOLD};
     use gateway_core::{BucketLock, BucketMode, RetentionMode};
     use http_body_util::BodyExt as _;
@@ -439,7 +565,7 @@ mod tests {
             id: "bkt-1".into(),
             name: "photos".into(),
             workspace_id: "ws-1".into(),
-            mode: BucketMode::Internal,
+            mode: BucketMode::ExternalEncrypted,
             back_storage_id: None,
             backend_bucket: None,
             created_at: "2026-01-01T00:00:00.000Z".into(),
@@ -483,7 +609,11 @@ mod tests {
                 parts: &parts,
                 body: Body::from(body.to_string()),
                 bucket,
+                // An internal bucket in these tests, served against the in-memory index
+                // standing in for the presence check — see `gateway()`.
+                backend: None,
                 key,
+                encoded_key: key,
                 operation,
                 bypass_granted,
                 now: NOW,
@@ -497,15 +627,52 @@ mod tests {
         })
     }
 
-    fn gateway() -> (ObjectLockGateway, Arc<InMemoryLockStore>) {
+    /// The gateway, its lock store, and its index.
+    ///
+    /// The buckets here are `external_encrypted` so the object-exists test the two `PUT`
+    /// verbs run is answered from the index rather than from a backend — which is what
+    /// lets these tests stay in-process. The plaintext path of that test is covered where
+    /// a real backend exists, in the data-plane end-to-end suite.
+    fn gateway() -> (
+        ObjectLockGateway,
+        Arc<InMemoryLockStore>,
+        Arc<InMemoryObjectIndex>,
+    ) {
         let store = Arc::new(InMemoryLockStore::new());
-        (ObjectLockGateway::new(store.clone()), store)
+        let index = Arc::new(InMemoryObjectIndex::new());
+        (
+            ObjectLockGateway::new(store.clone(), index.clone()),
+            store,
+            index,
+        )
+    }
+
+    /// An object in the index, so a lock may be set on it.
+    async fn existing(index: &InMemoryObjectIndex, bucket: &str, key: &str) {
+        index
+            .put_object(
+                bucket,
+                &IndexedObject {
+                    object_key: key.into(),
+                    backend_key: format!("__swarm_encrypted/{key}"),
+                    size: 4,
+                    content_type: None,
+                    etag: "\"etag\"".into(),
+                    layout: gateway_crypto::ObjectLayout::single(4096, 4),
+                    wrapped_dek: "wrapped".into(),
+                    user_metadata: Default::default(),
+                    last_modified: String::new(),
+                },
+            )
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
     async fn a_retention_round_trips_through_the_store_and_the_documents() {
-        let (gateway, _) = gateway();
+        let (gateway, _store, index) = gateway();
         let bucket = locked_bucket();
+        existing(&index, "bkt-1", "a.jpg").await;
 
         let put = serve(
             &gateway,
@@ -582,8 +749,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_object_with_no_lock_record_has_no_lock_document() {
-        let (gateway, _) = gateway();
+        let (gateway, _store, index) = gateway();
         let bucket = locked_bucket();
+        existing(&index, "bkt-1", "a.jpg").await;
 
         for operation in [Operation::GetObjectRetention, Operation::GetObjectLegalHold] {
             let err = serve(&gateway, &bucket, operation, "absent.jpg", "", &[], false)
@@ -632,8 +800,9 @@ mod tests {
         // Rows exist only for locked objects, which is what keeps internal and external
         // buckets out of needing a per-object index. ADR-002 §3 records the consequence:
         // a hold turned on and then off answers 404 where AWS would answer OFF.
-        let (gateway, store) = gateway();
+        let (gateway, store, index) = gateway();
         let bucket = locked_bucket();
+        existing(&index, "bkt-1", "a.jpg").await;
 
         for status in ["ON", "OFF"] {
             serve(
@@ -666,7 +835,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_bucket_configuration_round_trips_and_reports_its_rule() {
-        let (gateway, _) = gateway();
+        let (gateway, _store, _index) = gateway();
         let bucket = locked_bucket();
 
         // A lock-enabled bucket with no rule yet.
@@ -721,7 +890,7 @@ mod tests {
         // ADR-002 §7, and the whole of "nothing changes for a bucket that never asked for
         // this": the verbs exist, and on an ordinary bucket they say so rather than
         // pretending to lock anything.
-        let (gateway, _) = gateway();
+        let (gateway, _store, _index) = gateway();
         let plain = bucket(BucketLock::default());
 
         let cases = [
@@ -766,12 +935,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_retention_past_the_buckets_ceiling_is_refused_naming_the_ceiling() {
-        let (gateway, _) = gateway();
+        let (gateway, _store, index) = gateway();
         let capped = bucket(BucketLock {
             enabled: true,
             default_retention: None,
             max_retention_days: Some(30),
         });
+        existing(&index, "bkt-1", "a.jpg").await;
 
         let err = serve(
             &gateway,
@@ -827,8 +997,9 @@ mod tests {
 
     #[tokio::test]
     async fn relaxing_a_retention_goes_through_the_adr_matrix_and_not_around_it() {
-        let (gateway, _) = gateway();
+        let (gateway, _store, index) = gateway();
         let bucket = locked_bucket();
+        existing(&index, "bkt-1", "a.jpg").await;
 
         serve(
             &gateway,
@@ -916,9 +1087,10 @@ mod tests {
     #[tokio::test]
     async fn a_content_md5_is_verified_when_sent_and_never_required() {
         // ADR-002 §7.1, the one place this contract is deliberately laxer than AWS.
-        let (gateway, _) = gateway();
+        let (gateway, _store, index) = gateway();
         let bucket = locked_bucket();
         let body = "<LegalHold><Status>ON</Status></LegalHold>";
+        existing(&index, "bkt-1", "a.jpg").await;
 
         // Absent: accepted, where AWS would answer 400.
         assert!(serve(
@@ -966,14 +1138,215 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lock_cannot_be_created_on_a_key_that_does_not_exist() {
+        // AWS answers `404 NoSuchKey`, and matching it is not tidiness: without this a
+        // caller holding `lock_write` and *not* `write` could put a `COMPLIANCE` row on
+        // any name it liked, and every later attempt to write that name would be refused
+        // by a lock over nothing. A write denial that needs no write grant.
+        let (gateway, store, index) = gateway();
+        let bucket = locked_bucket();
+        let retention = format!(
+            "<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>{}</RetainUntilDate></Retention>",
+            FUTURE
+        );
+
+        for (operation, body) in [
+            (Operation::PutObjectRetention, retention.as_str()),
+            (
+                Operation::PutObjectLegalHold,
+                "<LegalHold><Status>ON</Status></LegalHold>",
+            ),
+        ] {
+            let err = serve(&gateway, &bucket, operation, "absent.jpg", body, &[], false)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_s3_error().code, "NoSuchKey", "{operation:?}");
+            // And nothing was recorded, which is the point rather than the status code.
+            assert_eq!(
+                store.object_lock("bkt-1", "absent.jpg").await.unwrap(),
+                None
+            );
+        }
+
+        // The same request succeeds once the object is there.
+        existing(&index, "bkt-1", "absent.jpg").await;
+        assert!(serve(
+            &gateway,
+            &bucket,
+            Operation::PutObjectRetention,
+            "absent.jpg",
+            &retention,
+            &[],
+            false,
+        )
+        .await
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_request_is_refused_before_the_object_is_looked_up() {
+        // The exists test costs a backend round trip on a plaintext bucket, so the free
+        // checks go first: a body that cannot be honoured is refused on its own terms
+        // rather than reported as a missing key, which would send a client looking in the
+        // wrong place.
+        let (gateway, _store, _index) = gateway();
+        let bucket = locked_bucket();
+
+        for (operation, body, code) in [
+            (Operation::PutObjectRetention, "not xml <<<", "MalformedXML"),
+            (
+                Operation::PutObjectRetention,
+                "<Retention><Mode>ARCHIVE</Mode><RetainUntilDate>2027-01-01T00:00:00Z</RetainUntilDate></Retention>",
+                "InvalidArgument",
+            ),
+            (
+                Operation::PutObjectLegalHold,
+                "<LegalHold><Status>maybe</Status></LegalHold>",
+                "InvalidArgument",
+            ),
+        ] {
+            let err = serve(&gateway, &bucket, operation, "absent.jpg", body, &[], false)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_s3_error().code, code, "{operation:?} {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upload_intent_belongs_to_its_upload_and_to_no_other() {
+        // The blocker this keying exists to prevent: an intent keyed by object name
+        // outlives the upload that made it, so one caller's `COMPLIANCE` lands on the next
+        // caller's bytes — and nobody can lift it.
+        let (_gateway, store, _index) = gateway();
+        let lock = ObjectLock {
+            mode: Some(RetentionMode::Compliance),
+            retain_until: Some(FUTURE_EPOCH),
+            legal_hold: false,
+        };
+
+        store
+            .record_upload_intent("upload-a", "bkt-1", "big.bin", lock)
+            .await
+            .unwrap();
+
+        // A different upload on the same key does not inherit it.
+        assert_eq!(
+            store
+                .upload_intent("upload-b", "bkt-1", "big.bin")
+                .await
+                .unwrap(),
+            None
+        );
+        // Nor does the same upload id against a different key or bucket.
+        assert_eq!(
+            store
+                .upload_intent("upload-a", "bkt-1", "other.bin")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .upload_intent("upload-a", "bkt-2", "big.bin")
+                .await
+                .unwrap(),
+            None
+        );
+        // Its own upload does.
+        assert_eq!(
+            store
+                .upload_intent("upload-a", "bkt-1", "big.bin")
+                .await
+                .unwrap(),
+            Some(lock)
+        );
+
+        // Reading does not consume it, so a completion that fails can be retried.
+        assert_eq!(
+            store
+                .upload_intent("upload-a", "bkt-1", "big.bin")
+                .await
+                .unwrap(),
+            Some(lock)
+        );
+
+        // Abandoning the upload takes the intent with it, which is what stops it waiting
+        // for whoever completes that key next.
+        store.discard_upload_intent("upload-a").await.unwrap();
+        assert_eq!(
+            store
+                .upload_intent("upload-a", "bkt-1", "big.bin")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upload_time_lock_write_cannot_downgrade_an_active_retention() {
+        // A bucket default of `GOVERNANCE` for a day, over an object under `COMPLIANCE`
+        // until 2027: a blind upsert would let an ordinary write replace the one with the
+        // other. Refusing the *bytes* is the sibling issue's; refusing to rewrite the lock
+        // row belongs wherever that row is written.
+        let (_gateway, store, _index) = gateway();
+        store
+            .set_object_lock_if_unprotected(
+                "bkt-1",
+                "a.jpg",
+                ObjectLock {
+                    mode: Some(RetentionMode::Compliance),
+                    retain_until: Some(FUTURE_EPOCH),
+                    legal_hold: false,
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+
+        let weaker = ObjectLock {
+            mode: Some(RetentionMode::Governance),
+            retain_until: Some(NOW + 86_400),
+            legal_hold: false,
+        };
+        assert!(
+            !store
+                .set_object_lock_if_unprotected("bkt-1", "a.jpg", weaker, NOW)
+                .await
+                .unwrap(),
+            "a protected row was replaced"
+        );
+        assert_eq!(
+            store
+                .object_lock("bkt-1", "a.jpg")
+                .await
+                .unwrap()
+                .unwrap()
+                .retention(),
+            Some((RetentionMode::Compliance, FUTURE_EPOCH))
+        );
+
+        // Clearing it is refused the same way: an empty lock is still a rewrite.
+        assert!(!store
+            .set_object_lock_if_unprotected("bkt-1", "a.jpg", ObjectLock::default(), NOW)
+            .await
+            .unwrap());
+
+        // Once the retention has expired it protects nothing, and the row is replaceable.
+        assert!(store
+            .set_object_lock_if_unprotected("bkt-1", "a.jpg", weaker, FUTURE_EPOCH + 1)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
     async fn an_upload_time_lock_is_stored_where_the_retention_verbs_read_it() {
         // The two ways a lock is created have to agree about where it lives, or
         // `aws s3 cp --object-lock-mode` locks something `GET ?retention` cannot report.
-        let (gateway, store) = gateway();
+        let (gateway, store, _index) = gateway();
         let bucket = locked_bucket();
 
         store
-            .set_object_lock(
+            .set_object_lock_if_unprotected(
                 "bkt-1",
                 "a.jpg",
                 ObjectLock {
@@ -981,6 +1354,7 @@ mod tests {
                     retain_until: Some(FUTURE_EPOCH),
                     legal_hold: true,
                 },
+                NOW,
             )
             .await
             .unwrap();

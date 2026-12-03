@@ -17,8 +17,9 @@ import { setGrantAction } from './actions';
  *
  * The three Object Lock actions of ADR-002 §8 are deliberately absent: offering them
  * before the console can show a retention would be a checkbox with nothing behind it
- * (SUP-995). A grant that already holds one is *preserved* rather than dropped by a save
- * here — see the hidden field below.
+ * (SUP-995). A grant that already holds one is shown as a read-only badge and preserved
+ * across a save — but "remove access" still revokes it, because an admin who clears every
+ * box and is told the grant was saved has to be right about what the key can still do.
  */
 const ACTIONS: { id: PolicyAction; label: string; hint: string }[] = [
   { id: 'list', label: 'List', hint: 'ListObjectsV2, HeadBucket' },
@@ -68,6 +69,7 @@ export function GrantsEditor({ accountId, buckets, grants }: GrantsEditorProps) 
 
 function GrantRow({ accountId, bucket, actions }: { accountId: string; bucket: Bucket; actions: PolicyAction[] }) {
   const [state, submit] = React.useActionState(setGrantAction, IDLE);
+  const preserved = unrendered(actions);
 
   React.useEffect(() => {
     if (state.status === 'ok') toast.success(`Grants for ${bucket.name} saved.`);
@@ -90,7 +92,8 @@ function GrantRow({ accountId, bucket, actions }: { accountId: string; bucket: B
             A save sends the whole action set, so an action this editor cannot show would
             be revoked by someone ticking an unrelated box. Carrying it as a hidden field
             keeps a lock grant set through the API intact until SUP-995 gives it a
-            checkbox.
+            checkbox — and the badges below say it is there, so "nothing ticked" never
+            means "nothing granted" without saying so.
           */}
           {unrendered(actions).map((action) => (
             <input key={action} type="hidden" name="actions" value={action} />
@@ -127,11 +130,29 @@ function GrantRow({ accountId, bucket, actions }: { accountId: string; bucket: B
               </div>
             ))}
           </div>
+          {preserved.length > 0 ? (
+            <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+              <span>Also granted, and kept by a save:</span>
+              {preserved.map((action) => (
+                <Badge key={action} variant="outline" className="font-mono">
+                  {action}
+                </Badge>
+              ))}
+            </p>
+          ) : null}
           <FormMessage error={state.error} />
-          <div>
+          <div className="flex flex-wrap items-center gap-2">
             <SubmitButton size="sm" pendingLabel="Saving…">
               Save {bucket.name}
             </SubmitButton>
+            {actions.length > 0 ? (
+              // Clearing every checkbox preserves the hidden actions, which is right for a
+              // save and wrong for a revocation. This is the revocation: it drops the
+              // whole grant, lock actions included.
+              <SubmitButton size="sm" variant="outline" name="revoke" value="all" pendingLabel="Removing…">
+                Remove all access
+              </SubmitButton>
+            ) : null}
           </div>
         </form>
       </CardContent>

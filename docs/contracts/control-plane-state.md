@@ -98,12 +98,17 @@ backend. Feeds `BucketResolver::resolve_bucket` and the routing that follows it.
 | `mode` | `internal`, `external`, `external_encrypted` |
 | `back_storage_id` | text; NULL for `internal` |
 | `backend_bucket` | the bucket's name on the backend; NULL for `internal` |
-| `created_at` | timestamptz; the gateway formats it as ISO-8601 in its own query |
+| `created_at` | timestamptz; what `ListBuckets` renders as `<CreationDate>`, formatted as ISO-8601 in the gateway's own query |
 | `wrapped_kek` | bucket KEK sealed under the master key; set only for `external_encrypted` |
 | `endpoint`, `region`, `force_path_style` | the registered backend; NULL for `internal` |
 | `access_key_id_enc`, `secret_access_key_enc` | sealed backend credentials (below) |
-| `back_storage_id` | text; which registered storage, NULL for `internal` |
-| `created_at` | what `ListBuckets` renders as `<CreationDate>` |
+| `object_lock_enabled` | boolean; true only if it was true when the bucket was created (ADR-002 §10) |
+| `max_retention_days` | integer; the retention ceiling of ADR-002 §6.1, NULL for none |
+
+The bucket's **default retention rule** is deliberately not here; it lives in
+`object_lock_rules` below. It is mutable through `PUT /{bucket}?object-lock`, and this view
+is cached for the control-plane TTL, so a rule set by one request would otherwise be
+invisible to the `GET` after it.
 
 `force_path_style` decides how the gateway addresses the backend: `true` keeps the
 bucket in the path (MinIO, Garage, most S3-compatible services), `false` makes it the
@@ -125,7 +130,7 @@ deserializes. Feeds `PolicyStore::rules_for_subject`.
 | --- | --- |
 | `subject` | service account id |
 | `object` | `/s3/<bucket id>/**` |
-| `action` | `read` / `write` / `delete` / `list` |
+| `action` | `read` / `write` / `delete` / `list` / `lock_read` / `lock_write` / `lock_bypass` |
 | `effect` | always `allow`; the model is default-deny |
 | `conditions` | simple-mode conditions, or NULL |
 
@@ -207,6 +212,13 @@ has — the store is proportional to what is locked rather than to what is store
 | `retain_until` | the object is protected while this is in the future |
 | `legal_hold` | independent of the retention, and has no expiry of its own |
 
+`bucket_id` references `buckets` with **`ON DELETE RESTRICT`**, not a cascade. A cascade
+would mean any member who can delete a bucket can erase every retention and legal hold in
+it, including a `COMPLIANCE` row §11 promises no credential can lift — a lock one
+`DELETE /api/buckets/:id` away from gone is not Object Lock. The control plane refuses the
+deletion while any lock is still in force and clears the expired rows itself; the
+constraint is the guard for a code path that forgets to.
+
 A lock that records nothing deletes its row rather than storing an empty one, which has
 one client-visible consequence the ADR accepts: an object whose hold was turned on and then
 off answers `404 NoSuchObjectLockConfiguration` to `GET ?legal-hold`, where AWS would
@@ -238,11 +250,14 @@ The lock a `CreateMultipartUpload` asked for, waiting for the completion that wi
 The object does not exist until `CompleteMultipartUpload`, and locking the key at `Create`
 would make the completion refuse its own upload.
 
-Keyed by `(bucket_id, object_key)` rather than by upload id: `internal` and `external`
-multipart is a pass-through, so the upload id belongs to the backend, and the key is the one
-identifier both halves of the sequence certainly share. Two concurrent uploads to one key
-leave one intent and whichever completes gets it — which is where S3's own
-last-writer-wins already puts the bytes.
+Keyed by the **upload id**, which is the only key that cannot attach one caller's lock to
+another caller's bytes. Keying it by object name is the obvious shape and the wrong one:
+nothing clears an intent but the completion that consumes it, so one keyed by name outlives
+the upload that made it — a caller holding `lock_write` could create a `COMPLIANCE` upload,
+abort it, and leave the lock waiting for whoever completes that key next, who needs only
+`write` and cannot have it lifted by anyone. The id is `text` because on a plaintext bucket
+it is the *backend's*, which the gateway reads out of its own `CreateMultipartUpload`
+response; `AbortMultipartUpload` clears the intent.
 
 ### `encrypted_uploads`, `encrypted_upload_parts`
 

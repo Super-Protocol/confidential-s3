@@ -30,6 +30,10 @@ async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
 bytes = "1"
+# Already in the tree through regorus and sqlx; direct here so the flexible-checksum
+# verification of ADR-002 §7.1 can cover the algorithms the SDKs actually send.
+crc = "3"
+sha1 = "0.10"
 futures-util = "0.3"
 hmac = "0.12"
 http = "1"

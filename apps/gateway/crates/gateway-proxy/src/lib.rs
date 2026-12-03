@@ -11,6 +11,7 @@
 
 mod addressing;
 pub mod backend;
+pub mod checksum;
 mod chunked_body;
 pub mod encrypted;
 mod exact_len_body;
@@ -24,8 +25,8 @@ pub use backend::{
     InMemoryBackStorages, InternalEngine, ResolvedBackend,
 };
 pub use encrypted::index::{
-    InMemoryObjectIndex, IndexedObject, IndexedPart, IndexedUpload, ListCursor, ListPage,
-    ListQuery, ObjectIndex, ObjectSummary, PutOutcome,
+    InMemoryObjectIndex, IndexedDelete, IndexedObject, IndexedPart, IndexedUpload, ListCursor,
+    ListPage, ListQuery, ObjectIndex, ObjectSummary, PutOutcome,
 };
 pub use encrypted::keys::{BucketKeyStore, InMemoryBucketKeys};
 pub use encrypted::{EncryptedGateway, EncryptedRequest};

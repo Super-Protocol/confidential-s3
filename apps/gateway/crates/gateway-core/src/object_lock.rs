@@ -19,7 +19,10 @@ use quick_xml::Reader;
 
 use crate::error::GatewayError;
 use crate::time::{epoch_seconds_from_iso8601, iso8601_from_epoch_seconds};
-use crate::types::{BucketLock, DefaultRetention, RetentionMode};
+use crate::types::{
+    BucketLock, DefaultRetention, RetentionMode, MAX_DEFAULT_RETENTION_DAYS,
+    MAX_DEFAULT_RETENTION_YEARS,
+};
 use crate::xml::escape;
 
 const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
@@ -183,6 +186,33 @@ pub fn parse_lock_headers(
     }))
 }
 
+/// Refuse any lock header the signature did not cover.
+///
+/// Every header in [`LOCK_REQUEST_HEADERS`] is one the *gateway acts on*, not one it
+/// forwards, and each of them either creates a lock or relaxes one. A presigned URL is a
+/// bearer token for a single operation, normally signed with `SignedHeaders=host` alone —
+/// so without this, whoever holds a presigned `PutObject` URL could add
+/// `x-amz-object-lock-mode: COMPLIANCE` with a date in 2126 and make the object, and the
+/// storage it occupies, permanent. The signer authorised an upload, not that.
+///
+/// Requiring them signed is also what AWS does. The refusal is the same opaque
+/// `403 AccessDenied` as every other lock refusal: a caller learns it was denied, never
+/// which check denied it.
+pub fn require_signed_lock_headers(
+    headers: &HeaderMap,
+    is_signed: impl Fn(&str) -> bool,
+) -> Result<(), GatewayError> {
+    for name in LOCK_REQUEST_HEADERS {
+        if headers.contains_key(*name) && !is_signed(name) {
+            return Err(GatewayError::Auth(format!(
+                "{} was sent but is not covered by the request signature",
+                name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Whether a request asked to bypass a governance retention.
 ///
 /// Must be exactly `true`, case-insensitively; any other value is treated as absent, as
@@ -328,7 +358,8 @@ pub fn apply_lock_change(
                         // Extending, and switching up to COMPLIANCE, are plain lock_write.
                         if shortening && !bypass.allows() {
                             return Err(refuse(
-                                "shortening a GOVERNANCE retention needs the bypass header                                  and the lock_bypass grant",
+                                "shortening a GOVERNANCE retention needs the bypass \
+                                 header and the lock_bypass grant",
                             ));
                         }
                     }
@@ -473,23 +504,29 @@ pub fn parse_object_lock_configuration(
             RetentionMode::parse(value).ok_or_else(|| invalid_mode("DefaultRetention Mode"))
         })?;
 
-    let count = |field: &str| -> Result<Option<u32>, GatewayError> {
+    // Bounded, not merely positive. An unbounded value overflows the column it is stored
+    // in and produces a date outside the range `timestamptz` can hold, which turns into a
+    // failure on every later write to the bucket rather than an error on this request.
+    let count = |field: &str, max: u32| -> Result<Option<u32>, GatewayError> {
         match fields.get(field) {
             None => Ok(None),
             Some(value) => value
                 .parse::<u32>()
                 .ok()
-                .filter(|count| *count > 0)
+                .filter(|count| *count > 0 && *count <= max)
                 .map(Some)
                 .ok_or_else(|| {
                     GatewayError::InvalidArgument(format!(
-                        "DefaultRetention {} must be a positive whole number",
-                        field
+                        "DefaultRetention {} must be a whole number between 1 and {}",
+                        field, max
                     ))
                 }),
         }
     };
-    let (days, years) = (count("Days")?, count("Years")?);
+    let (days, years) = (
+        count("Days", MAX_DEFAULT_RETENTION_DAYS)?,
+        count("Years", MAX_DEFAULT_RETENTION_YEARS)?,
+    );
 
     // AWS's own message, verbatim: this is the one row of §7 where an SDK is known to
     // match on the text rather than the code.
@@ -778,6 +815,39 @@ mod tests {
             NOW,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn a_lock_header_the_signature_did_not_cover_is_refused() {
+        // Without this a presigned `PutObject` URL — signed with `SignedHeaders=host`, as
+        // they are — becomes a way to create an irreversible lock the signer never
+        // authorised, by whoever happens to hold the URL.
+        let signed_nothing = |_: &str| false;
+        let signed_everything = |_: &str| true;
+
+        for name in LOCK_REQUEST_HEADERS {
+            let sent = headers(&[(name, "COMPLIANCE")]);
+            let err = require_signed_lock_headers(&sent, signed_nothing).unwrap_err();
+            assert_eq!(err.to_s3_error().code, "AccessDenied", "{name}");
+            assert_eq!(err.to_s3_error().message, "Access Denied");
+            assert!(
+                require_signed_lock_headers(&sent, signed_everything).is_ok(),
+                "{name}"
+            );
+        }
+
+        // A request that sends none of them has nothing to cover, whatever it signed.
+        assert!(require_signed_lock_headers(&HeaderMap::new(), signed_nothing).is_ok());
+        assert!(require_signed_lock_headers(
+            &headers(&[("content-type", "text/plain")]),
+            signed_nothing
+        )
+        .is_ok());
+
+        // Only the header actually sent has to be signed; the check is per header.
+        let one = headers(&[(HEADER_LEGAL_HOLD, "ON")]);
+        assert!(require_signed_lock_headers(&one, |name| name == HEADER_LEGAL_HOLD).is_ok());
+        assert!(require_signed_lock_headers(&one, |name| name == HEADER_MODE).is_err());
     }
 
     #[test]
@@ -1184,6 +1254,21 @@ mod tests {
             ),
             (
                 br#"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>0</Days></DefaultRetention></Rule></ObjectLockConfiguration>"#,
+                "InvalidArgument",
+            ),
+            // Unbounded is the dangerous one: it overflows the column the rule is stored
+            // in, and every later write to the bucket stores its bytes and then fails to
+            // record the lock the rule asks for.
+            (
+                br#"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>4294967295</Days></DefaultRetention></Rule></ObjectLockConfiguration>"#,
+                "InvalidArgument",
+            ),
+            (
+                br#"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>36501</Days></DefaultRetention></Rule></ObjectLockConfiguration>"#,
+                "InvalidArgument",
+            ),
+            (
+                br#"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Years>101</Years></DefaultRetention></Rule></ObjectLockConfiguration>"#,
                 "InvalidArgument",
             ),
         ];

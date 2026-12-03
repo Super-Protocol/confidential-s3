@@ -185,23 +185,22 @@ fn zone_offset_seconds(tail: &str) -> Option<i64> {
         None => tail,
     };
 
+    // Nothing here is a zone designator unless it is ASCII, and slicing a multi-byte
+    // character by byte offset panics rather than failing to parse. On this path that
+    // meant a `<RetainUntilDate>` whose zone held one took down the connection task
+    // instead of answering `400 InvalidArgument`.
+    if !tail.is_ascii() {
+        return None;
+    }
+
     match tail.as_bytes() {
         [] | [b'Z'] | [b'z'] => Some(0),
-        [sign @ (b'+' | b'-'), ..] => {
-            let rest = &tail[1..];
-            // `+HH:MM` and `+HHMM`, both of which RFC 3339 and the SDKs produce.
-            let (hours, minutes) = match rest.len() {
-                5 if rest.as_bytes()[2] == b':' => (&rest[..2], &rest[3..]),
-                4 => (&rest[..2], &rest[2..]),
-                _ => return None,
-            };
-            let parse = |part: &str| -> Option<i64> {
-                part.bytes()
-                    .all(|b| b.is_ascii_digit())
-                    .then(|| part.parse().ok())
-                    .flatten()
-            };
-            let (hours, minutes) = (parse(hours)?, parse(minutes)?);
+        // `+HH:MM` and `+HHMM`, both of which RFC 3339 and the SDKs produce. Matched as
+        // bytes, so there is no slicing left to get wrong.
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] | [sign @ (b'+' | b'-'), h1, h2, m1, m2] => {
+            let digit = |byte: &u8| byte.is_ascii_digit().then(|| i64::from(byte - b'0'));
+            let hours = digit(h1)? * 10 + digit(h2)?;
+            let minutes = digit(m1)? * 10 + digit(m2)?;
             if hours > 23 || minutes > 59 {
                 return None;
             }
@@ -307,6 +306,22 @@ mod object_lock_tests {
             "2027-01-01T00:00:00 UTC",
             "2027-01-01T00:00:00PST",
             "20x7-01-01T00:00:00Z",
+        ] {
+            assert_eq!(epoch_seconds_from_iso8601(junk), None, "{junk}");
+        }
+    }
+
+    #[test]
+    fn a_multibyte_character_in_the_zone_is_refused_rather_than_a_panic() {
+        // The value arrives from a client, in a header or in XML. Slicing the zone
+        // designator by byte offset panicked on anything multi-byte, which took down the
+        // connection task instead of answering `400 InvalidArgument`.
+        for junk in [
+            "2027-01-01T00:00:00+1\u{e9}1",
+            "2027-01-01T00:00:00+1\u{e9}1\u{e9}",
+            "2027-01-01T00:00:00\u{e9}",
+            "2027-01-01T00:00:00.000+\u{4e2d}\u{6587}",
+            "2027-01-01T00:00:00+\u{1f600}",
         ] {
             assert_eq!(epoch_seconds_from_iso8601(junk), None, "{junk}");
         }

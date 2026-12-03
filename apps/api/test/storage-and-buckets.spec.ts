@@ -344,6 +344,108 @@ describe('back storages and buckets', () => {
       ).toHaveLength(0);
     });
 
+    it('refuses to delete a bucket while any object is still locked', async () => {
+      // `ON DELETE CASCADE` would have made every retention and legal hold in the bucket
+      // disappear with it — including a COMPLIANCE row ADR-002 §11 promises no credential
+      // can lift, and on an internal bucket any workspace member can call this. A lock one
+      // DELETE away from gone is not Object Lock.
+      const { body: bucket } = await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({ name: 'vault', mode: 'internal', objectLockEnabled: true })
+        .expect(201);
+
+      const retain = async (key: string, until: string, legalHold = false) =>
+        harness.dataSource.query(
+          `INSERT INTO object_retention (bucket_id, object_key, mode, retain_until, legal_hold)
+           VALUES ($1, $2, 'COMPLIANCE', $3, $4)`,
+          [bucket.id, key, until, legalHold],
+        );
+
+      const future = new Date(Date.now() + 86_400_000).toISOString();
+      await retain('locked.bin', future);
+      await harness.http().delete(`/api/buckets/${bucket.id}`).set(asMember()).expect(409);
+      // Still there, retention and all.
+      await harness.http().get(`/api/buckets/${bucket.id}`).set(asMember()).expect(200);
+
+      // A legal hold has no date, so it blocks the deletion on its own.
+      await harness.dataSource.query('DELETE FROM object_retention WHERE bucket_id = $1', [bucket.id]);
+      await harness.dataSource.query(
+        `INSERT INTO object_retention (bucket_id, object_key, legal_hold) VALUES ($1, 'held.bin', true)`,
+        [bucket.id],
+      );
+      await harness.http().delete(`/api/buckets/${bucket.id}`).set(asMember()).expect(409);
+
+      // An *expired* retention protects nothing, so it goes with the bucket rather than
+      // blocking it forever.
+      await harness.dataSource.query('DELETE FROM object_retention WHERE bucket_id = $1', [bucket.id]);
+      await retain('expired.bin', new Date(Date.now() - 86_400_000).toISOString());
+      await harness.http().delete(`/api/buckets/${bucket.id}`).set(asMember()).expect(204);
+      expect(
+        await harness.dataSource.query('SELECT * FROM object_retention WHERE bucket_id = $1', [bucket.id]),
+      ).toEqual([]);
+    });
+
+    it('keeps a live retention even if the delete guard is bypassed', async () => {
+      // The foreign key is RESTRICT, so a code path that forgot the check above cannot
+      // take a live lock with it either. This asserts the constraint rather than the
+      // service, by deleting the row the service would have gone through.
+      const { body: bucket } = await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({ name: 'vault', mode: 'internal', objectLockEnabled: true })
+        .expect(201);
+      await harness.dataSource.query(
+        `INSERT INTO object_retention (bucket_id, object_key, legal_hold) VALUES ($1, 'held.bin', true)`,
+        [bucket.id],
+      );
+
+      await expect(harness.dataSource.query('DELETE FROM buckets WHERE id = $1', [bucket.id])).rejects.toThrow();
+    });
+
+    it('does not half-apply a PATCH whose rule fails validation', async () => {
+      // The ceiling used to be saved before the rule was validated, so a request that
+      // raised one and then failed on the other left the raise behind.
+      const { body: bucket } = await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({ name: 'vault', mode: 'internal', objectLockEnabled: true, maxRetentionDays: 30 })
+        .expect(201);
+
+      await harness
+        .http()
+        .patch(`/api/buckets/${bucket.id}/object-lock`)
+        .set(asMember())
+        .send({ maxRetentionDays: 500, defaultRetention: { mode: 'GOVERNANCE', days: 30, years: 1 } })
+        .expect(400);
+
+      const { body: unchanged } = await harness.http().get(`/api/buckets/${bucket.id}`).set(asMember()).expect(200);
+      expect(unchanged.maxRetentionDays).toBe(30);
+      expect(unchanged.defaultRetention).toBeNull();
+    });
+
+    it('does not half-create a bucket whose rule fails validation', async () => {
+      // The flag cannot be turned off after creation, so a bucket left behind with Object
+      // Lock on and no rule is one the caller has to delete rather than fix.
+      await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({
+          name: 'vault',
+          mode: 'internal',
+          objectLockEnabled: true,
+          defaultRetention: { mode: 'GOVERNANCE', days: 30, years: 1 },
+        })
+        .expect(400);
+
+      const { body: listed } = await harness.http().get('/api/buckets').set(asMember()).expect(200);
+      expect(listed.map((bucket: { name: string }) => bucket.name)).not.toContain('vault');
+    });
+
     it('does not show one workspace the buckets of another', async () => {
       await harness.http().post('/api/buckets').set(asMember()).send({ name: 'mine', mode: 'internal' }).expect(201);
       const other = await harness.dataSource.query(

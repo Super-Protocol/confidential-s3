@@ -112,14 +112,23 @@ export async function deleteAccountAction(previous: FormState, formData: FormDat
 }
 
 /**
- * Set or revoke one bucket's grant. Clearing every checkbox revokes: "may do nothing to
- * this bucket" and "has no grant on this bucket" are the same state, and offering both
- * would be a distinction without a difference.
+ * Set or revoke one bucket's grant.
+ *
+ * An empty action set revokes: "may do nothing to this bucket" and "has no grant on this
+ * bucket" are the same state, and offering both would be a distinction without a
+ * difference. The set is empty when the caller asked to remove access, or when the form
+ * carried nothing at all — a grant whose only actions are ones the editor cannot render
+ * keeps them through a save and loses them through "Remove all access", which is the
+ * distinction that *does* matter.
  */
 export async function setGrantAction(previous: FormState, formData: FormData): Promise<FormState> {
   const id = String(formData.get('accountId') ?? '');
   const bucketId = String(formData.get('bucketId') ?? '');
-  const actions = formData.getAll('actions').map(String) as PolicyAction[];
+  // "Remove all access" revokes outright. A save preserves the actions the editor has no
+  // checkbox for — the Object Lock ones, until SUP-995 — so clearing every box is a save
+  // of those, not a revocation; this button is the revocation.
+  const revoke = formData.get('revoke') === 'all';
+  const actions = revoke ? [] : (formData.getAll('actions').map(String) as PolicyAction[]);
 
   try {
     if (actions.length === 0) {

@@ -98,6 +98,7 @@ fn gateway(backend: &FakeObjectStore) -> Router {
             4 * 1024 * 1024,
         )),
         locks: Arc::new(InMemoryLockStore::new()),
+        index: Arc::new(InMemoryObjectIndex::new()),
         readiness: Arc::new(AlwaysReady),
     })
     .unwrap();

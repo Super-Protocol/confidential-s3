@@ -56,19 +56,39 @@ export class BucketsService {
       assertWithinCeiling(dto.defaultRetention, dto.maxRetentionDays ?? null);
     }
 
-    const bucket = this.buckets.create({
-      workspaceId: principal.workspaceId,
-      name: dto.name,
-      mode: dto.mode,
-      createdBy: principal.userId,
-      objectLockEnabled,
-      maxRetentionDays: dto.maxRetentionDays ?? null,
-      ...(await this.backendFor(principal, dto)),
-    });
+    const backend = await this.backendFor(principal, dto);
 
-    let saved: Bucket;
+    // One transaction for the bucket and its rule. Two statements would let a creation
+    // whose rule fails leave a bucket behind with Object Lock on and no rule — and the
+    // flag cannot be turned off afterwards, so the caller would be left with a bucket it
+    // has to delete rather than fix.
     try {
-      saved = await this.buckets.save(bucket);
+      return await this.buckets.manager.transaction(async (tx) => {
+        const bucket = await tx.save(
+          tx.create(Bucket, {
+            workspaceId: principal.workspaceId,
+            name: dto.name,
+            mode: dto.mode,
+            createdBy: principal.userId,
+            objectLockEnabled,
+            maxRetentionDays: dto.maxRetentionDays ?? null,
+            ...backend,
+          }),
+        );
+
+        const rule = dto.defaultRetention
+          ? await tx.save(
+              tx.create(ObjectLockRule, {
+                bucketId: bucket.id,
+                mode: dto.defaultRetention.mode,
+                days: dto.defaultRetention.days ?? null,
+                years: dto.defaultRetention.years ?? null,
+              }),
+            )
+          : null;
+
+        return toBucketView(bucket, rule);
+      });
     } catch (error) {
       if (error instanceof QueryFailedError && (error.driverError as { code?: string })?.code === UNIQUE_VIOLATION) {
         // Across the whole deployment, not just this workspace — see the migration.
@@ -76,9 +96,6 @@ export class BucketsService {
       }
       throw error;
     }
-
-    const rule = dto.defaultRetention ? await this.writeRule(saved.id, dto.defaultRetention) : null;
-    return toBucketView(saved, rule);
   }
 
   /**
@@ -91,46 +108,80 @@ export class BucketsService {
    * also the answer AWS gives.
    */
   async updateObjectLock(principal: Principal, id: string, dto: UpdateBucketObjectLockDto): Promise<BucketView> {
-    const bucket = await this.require(principal, id);
-    if (!bucket.objectLockEnabled) {
-      throw new ConflictException(
-        `bucket "${bucket.name}" was created without Object Lock, and locking cannot be enabled on an existing bucket`,
-      );
-    }
+    await this.require(principal, id);
 
-    if (dto.maxRetentionDays !== undefined) {
-      // Enforced here and not only in the console: lowering the ceiling would shorten
-      // locks already in force, which is precisely what a ceiling exists to prevent
-      // anyone from doing (ADR-002 §6.1).
-      if (bucket.maxRetentionDays !== null && dto.maxRetentionDays < bucket.maxRetentionDays) {
+    // The whole change in one transaction. Reading, comparing in memory and then saving
+    // was wrong twice over: two concurrent PATCHes to 400 and 380 against a ceiling of
+    // 365 both passed their comparison and 380 could win, and a request that raised the
+    // ceiling and then failed on its rule left the ceiling raised.
+    return await this.buckets.manager.transaction(async (tx) => {
+      const bucket = await tx.findOne(Bucket, {
+        where: { id, workspaceId: principal.workspaceId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!bucket) {
+        throw new NotFoundException(`bucket ${id} not found`);
+      }
+      if (!bucket.objectLockEnabled) {
         throw new ConflictException(
-          `the maximum retention period can be raised but not lowered: it is ${bucket.maxRetentionDays} days and cannot become ${dto.maxRetentionDays}`,
+          `bucket "${bucket.name}" was created without Object Lock, and locking cannot be enabled on an existing bucket`,
         );
       }
-      bucket.maxRetentionDays = dto.maxRetentionDays;
-      await this.buckets.save(bucket);
-    }
 
-    if (dto.defaultRetention === undefined) {
-      return toBucketView(bucket, await this.rules.findOne({ where: { bucketId: bucket.id } }));
-    }
-    if (dto.defaultRetention === null) {
-      await this.rules.delete({ bucketId: bucket.id });
-      return toBucketView(bucket, null);
-    }
+      if (dto.maxRetentionDays !== undefined) {
+        // Raisable, never lowerable (ADR-002 §6.1): lowering it would be a way to shorten
+        // locks already in force, which is the one thing a ceiling exists to prevent. The
+        // row lock above is what makes the comparison safe against a concurrent PATCH;
+        // the condition is repeated in the UPDATE so the database refuses it too.
+        const raised = await tx
+          .createQueryBuilder()
+          .update(Bucket)
+          .set({ maxRetentionDays: dto.maxRetentionDays })
+          .where('id = :id', { id: bucket.id })
+          .andWhere('(max_retention_days IS NULL OR max_retention_days <= :next)', {
+            next: dto.maxRetentionDays,
+          })
+          .execute();
+        if (raised.affected === 0) {
+          throw new ConflictException(
+            `the maximum retention period can be raised but not lowered: it is ${bucket.maxRetentionDays} days and cannot become ${dto.maxRetentionDays}`,
+          );
+        }
+        bucket.maxRetentionDays = dto.maxRetentionDays;
+      }
 
-    assertDaysXorYears(dto.defaultRetention);
-    assertWithinCeiling(dto.defaultRetention, bucket.maxRetentionDays);
-    return toBucketView(bucket, await this.writeRule(bucket.id, dto.defaultRetention));
-  }
+      const existing = await tx.findOne(ObjectLockRule, { where: { bucketId: bucket.id } });
 
-  /** Set or replace the bucket's default retention rule. No row means no rule. */
-  private async writeRule(bucketId: string, dto: DefaultRetentionDto): Promise<ObjectLockRule> {
-    await this.rules.upsert({ bucketId, mode: dto.mode, days: dto.days ?? null, years: dto.years ?? null }, [
-      'bucketId',
-    ]);
-    // Non-null: the upsert just wrote it.
-    return (await this.rules.findOne({ where: { bucketId } })) as ObjectLockRule;
+      if (dto.defaultRetention === undefined) {
+        // A ceiling can only have been raised, so an existing rule that fitted the old one
+        // still fits — but check rather than assume, because a rule written before a
+        // ceiling existed had nothing to fit.
+        if (existing) {
+          assertWithinCeiling(
+            { mode: existing.mode, days: existing.days ?? undefined, years: existing.years ?? undefined },
+            bucket.maxRetentionDays,
+          );
+        }
+        return toBucketView(bucket, existing);
+      }
+      if (dto.defaultRetention === null) {
+        await tx.delete(ObjectLockRule, { bucketId: bucket.id });
+        return toBucketView(bucket, null);
+      }
+
+      assertDaysXorYears(dto.defaultRetention);
+      assertWithinCeiling(dto.defaultRetention, bucket.maxRetentionDays);
+
+      const rule = await tx.save(
+        tx.create(ObjectLockRule, {
+          bucketId: bucket.id,
+          mode: dto.defaultRetention.mode,
+          days: dto.defaultRetention.days ?? null,
+          years: dto.defaultRetention.years ?? null,
+        }),
+      );
+      return toBucketView(bucket, rule);
+    });
   }
 
   async remove(principal: Principal, id: string): Promise<void> {
@@ -150,7 +201,31 @@ export class BucketsService {
       }
     }
 
-    await this.buckets.remove(bucket);
+    await this.buckets.manager.transaction(async (tx) => {
+      if (bucket.objectLockEnabled) {
+        // Deleting the bucket would otherwise erase every retention and legal hold in it,
+        // including a COMPLIANCE row that ADR-002 §11 promises no credential can lift —
+        // and on an `internal` or `external` bucket any workspace member can call this.
+        // A lock that a `DELETE /api/buckets/:id` away from gone is not Object Lock.
+        const [{ locked }] = await tx.query(
+          `SELECT count(*)::int AS locked FROM object_retention
+           WHERE bucket_id = $1 AND (legal_hold OR retain_until > now())`,
+          [bucket.id],
+        );
+        if (locked > 0) {
+          throw new ConflictException(
+            `bucket "${bucket.name}" still holds ${locked} object(s) under an Object Lock retention or legal hold, and cannot be deleted until they expire`,
+          );
+        }
+
+        // The rows that remain record expired retentions, which protect nothing. They go
+        // with the bucket — the foreign key is RESTRICT precisely so that a path which
+        // forgot this check cannot take a live lock with it.
+        await tx.query('DELETE FROM object_retention WHERE bucket_id = $1', [bucket.id]);
+      }
+
+      await tx.remove(bucket);
+    });
   }
 
   private async require(principal: Principal, id: string): Promise<Bucket> {

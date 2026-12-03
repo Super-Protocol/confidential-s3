@@ -28,11 +28,16 @@
  * 3. **`object_lock_upload_intents`.** A multipart upload states its lock at
  *    `CreateMultipartUpload` and the object does not exist until `CompleteMultipartUpload`,
  *    so the lock has to wait somewhere; locking the key at `Create` would make the
- *    completion refuse its own upload. Keyed by `(bucket_id, object_key)` and not by upload
- *    id, because `internal` and `external` multipart is a pass-through — the upload id
- *    belongs to the backend, and the key is the one identifier both halves of the sequence
- *    certainly share. Two concurrent uploads to one key leave one intent and the completing
- *    one gets it, which is where S3's own last-writer-wins already puts the bytes.
+ *    completion refuse its own upload.
+ *
+ *    Keyed by the **upload id**, which is the only key that cannot attach one caller's
+ *    lock to another caller's bytes. Keying it by object name is the obvious shape and the
+ *    wrong one: nothing clears an intent but the completion that consumes it, so one keyed
+ *    by name outlives the upload that made it — a caller holding `lock_write` could create
+ *    a `COMPLIANCE` upload, abort it, and leave the lock waiting for whoever completes
+ *    that key next, who needs only `write` and cannot have it lifted by anyone. The
+ *    gateway therefore reads the id out of its own `CreateMultipartUpload` response, and
+ *    clears the intent on `AbortMultipartUpload`.
  *
  * 4. **The `action` CHECK gains `lock_read`, `lock_write`, `lock_bypass`** (ADR-002 §8).
  *    Reading a retention is not reading the object, setting one is not writing it, and
@@ -74,7 +79,12 @@ class ObjectLock1773800000000 {
 
     await queryRunner.query(`
       CREATE TABLE "object_retention" (
-        "bucket_id" uuid NOT NULL REFERENCES "buckets" ("id") ON DELETE CASCADE,
+        -- RESTRICT, not CASCADE. A cascade would mean any member who can delete a bucket
+        -- can erase every retention and legal hold in it, including a COMPLIANCE row that
+        -- ADR-002 §11 promises no credential can lift. BucketsService.remove refuses while
+        -- any lock is still in force and clears the expired rows itself; this constraint
+        -- is the guard for the code path that forgets to.
+        "bucket_id" uuid NOT NULL REFERENCES "buckets" ("id") ON DELETE RESTRICT,
         "object_key" text NOT NULL,
         "mode" text CHECK ("mode" IN ('GOVERNANCE', 'COMPLIANCE')),
         "retain_until" timestamptz,
@@ -108,13 +118,15 @@ class ObjectLock1773800000000 {
 
     await queryRunner.query(`
       CREATE TABLE "object_lock_upload_intents" (
+        -- The client-visible upload id: the gateway's own for an encrypted bucket, the
+        -- backend's for a plaintext one, so text rather than uuid.
+        "upload_id" text PRIMARY KEY,
         "bucket_id" uuid NOT NULL REFERENCES "buckets" ("id") ON DELETE CASCADE,
         "object_key" text NOT NULL,
         "mode" text CHECK ("mode" IN ('GOVERNANCE', 'COMPLIANCE')),
         "retain_until" timestamptz,
         "legal_hold" boolean NOT NULL DEFAULT false,
         "created_at" timestamptz NOT NULL DEFAULT now(),
-        PRIMARY KEY ("bucket_id", "object_key"),
         CONSTRAINT "object_lock_upload_intents_mode_with_date"
           CHECK (("mode" IS NULL) = ("retain_until" IS NULL))
       )

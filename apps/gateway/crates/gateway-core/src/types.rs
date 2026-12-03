@@ -208,6 +208,17 @@ impl fmt::Display for RetentionMode {
     }
 }
 
+/// The longest a default retention rule may run, in days — AWS's own `Days` limit.
+///
+/// A bound rather than a free `u32`, and the reason is arithmetic rather than policy: an
+/// unbounded `Days` overflows the `integer` column the rule is stored in, and pushes
+/// `now + days * 86400` past the range `timestamptz` can hold — so a bucket configured
+/// with one would store every later object's bytes and *then* fail to record its lock.
+pub const MAX_DEFAULT_RETENTION_DAYS: u32 = 36_500;
+
+/// The same bound expressed in years, as AWS expresses it.
+pub const MAX_DEFAULT_RETENTION_YEARS: u32 = 100;
+
 /// A bucket's default retention rule — the `<Rule><DefaultRetention>` of ADR-002 §3.
 ///
 /// `Days` and `Years` are mutually exclusive and one of them is required, which is why
@@ -222,10 +233,15 @@ pub struct DefaultRetention {
 
 impl DefaultRetention {
     /// The rule as a number of days. A year is 365 days, which is what AWS does.
+    /// Clamped to [`MAX_DEFAULT_RETENTION_DAYS`]: the parser refuses anything larger, and
+    /// a row that got past it — written before that bound existed, or by hand — must still
+    /// produce a date this deployment can store rather than one that fails every write to
+    /// the bucket.
     pub fn retain_days(&self) -> u32 {
         self.days
             .or_else(|| self.years.map(|years| years.saturating_mul(365)))
             .unwrap_or(0)
+            .min(MAX_DEFAULT_RETENTION_DAYS)
     }
 }
 

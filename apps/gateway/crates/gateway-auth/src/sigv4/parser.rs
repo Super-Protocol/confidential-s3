@@ -38,6 +38,20 @@ impl S3Request {
         &self.addressing.bucket
     }
 
+    /// Whether the signature covered `name`.
+    ///
+    /// `SignedHeaders` is a `;`-separated, lowercased list, and a header outside it
+    /// travelled unsigned however valid the signature is. That matters for any header the
+    /// *service* acts on rather than merely forwards: a presigned URL signed with
+    /// `SignedHeaders=host` is a bearer token for one operation, and whoever holds it
+    /// could otherwise bolt on an `x-amz-object-lock-mode: COMPLIANCE` the signer never
+    /// authorised — an irreversible lock from a URL that was meant to permit one upload.
+    pub fn header_is_signed(&self, name: &str) -> bool {
+        self.signed_headers
+            .split(';')
+            .any(|signed| signed.trim().eq_ignore_ascii_case(name))
+    }
+
     pub fn key(&self) -> &str {
         &self.addressing.key
     }
