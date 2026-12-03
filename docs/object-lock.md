@@ -202,6 +202,14 @@ of failing.
   retention over bytes the lock-setter never saw. On `external_encrypted` the window is
   closed — the retention test is part of the index transaction that makes an object visible.
   Set the lock, then verify what it covers.
+- **The same one-hop window on a version-qualified delete**, again on `internal` and
+  `external` only. `DELETE ?versionId=` checks the id against the object's current state and
+  then deletes; S3 has no conditional delete, so an overwrite landing in that one hop means
+  the new object is removed under the old version's id. A backup tool pruning by stored
+  version id while something rewrites the same key is the ordinary caller that meets it. On
+  `external_encrypted` the check and the delete are one transaction, so there is no window.
+  A version-qualified **read** has no window on any mode: the gateway compares the ETag of
+  the answer it received against the one the version id was verified against.
 - **`CopyObject` is not in the v1 subset**, so an object cannot be copied server-side into
   or out of a locked bucket.
 

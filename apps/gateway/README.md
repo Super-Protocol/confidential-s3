@@ -745,9 +745,16 @@ above for what they do. What is actually left:
   neither completed nor aborted leaves its index rows behind. They cost storage and nothing
   else: the rows are keyed by `(bucket_id, upload_id)` (SUP-992), so an abandoned upload
   cannot collide with or shadow a later one.
-- **The write-vs-retention window on `internal` and `external`** — narrowed, not closed, and
-  closed on `external_encrypted`. It has its own section above (*A race this does not
-  close*); it is listed here so the one page that says what is missing says this too.
+- **Two one-hop windows on `internal` and `external`**, narrowed rather than closed, and
+  both closed on `external_encrypted`: a write racing a retention write, and a
+  version-qualified `DeleteObject` racing an overwrite. Each has its own section above (*A
+  race this does not close*, *And the same window on a version-qualified `DeleteObject`*);
+  they are listed here so the one page that says what is missing says this too. The
+  version-qualified **read** is not among them — SUP-1006 closed that one by judging the
+  answer's own ETag against the verified one, on every mode.
+- **A `DeleteObjects` entry's `<VersionId>` is accepted and not validated**, which the
+  versioning section states in full. It is the one place in the surface where naming a
+  version does not hold the operation to it.
 
 Everything in the Object Lock family of ADR-002 §2 is served — the nine verbs in the table
 above, the upload-time headers, and `versionId` where it names the current version. What the
