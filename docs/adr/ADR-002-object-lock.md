@@ -66,6 +66,17 @@ lock-enabled bucket the headers are honoured by the gateway; on any other bucket
 an error; in no case are they forwarded to a backend (§9). The allowlist as written is
 correct and stage 2 adds a test that pins it, rather than extending it.
 
+Confirmed independently in review of the first draft of this ADR, citing
+`s3_resign.rs:33-49` as the allow-list. SUP-992's description carried the same wrong
+premise and has been corrected to the requirement above.
+
+A nearby finding that is **not** this one and is not in scope here: `PRESERVED_HEADERS`
+does not carry `x-amz-meta-*` either, and only the encrypted write path handles user
+metadata (`gateway-proxy/src/encrypted/mod.rs`, with the only test for it in
+`gateway/tests/encrypted.rs`). On `internal` and `external` buckets a `PutObject`'s user
+metadata therefore appears to be dropped, which has nothing to do with object lock. Filed
+separately rather than folded in.
+
 ## Decision
 
 Three load-bearing choices, then the surface they imply.
@@ -121,22 +132,43 @@ reason.
 
 #### 1.1 What a `VersionId` is
 
-An opaque, URL-safe, deterministic function of the object's identity and content:
+An opaque, URL-safe, 32-character keyed MAC over what identifies the stored bytes, with
+the input differing by mode because what changes on a write differs by mode:
 
 ```
-VersionId = base64url(
-    SHA-256( bucket_id || 0x00 || object_key || 0x00 || etag || 0x00 || last_modified_rfc3339 )[0..24]
-)
+k         = HKDF-SHA256(app master key, info = "confidential-s3/object-version-id/v1")
+VersionId = base64url( HMAC-SHA256(k, bucket_id ‖ 0x00 ‖ object_key ‖ 0x00 ‖ discriminator)[0..24] )
+
+discriminator = backend_key   for external_encrypted
+              = etag          for internal and external
 ```
 
-32 characters, no padding. Three properties are the contract, and the formula is an
-implementation detail stage 2 may change as long as they hold:
+**Not the `encrypted_objects` row id**, which is the obvious candidate and the wrong one:
+`put_object` in `gateway-store/src/objects.rs` is an upsert whose `ON CONFLICT DO UPDATE`
+does not touch the primary key, so the row id survives an overwrite and would hand two
+different sets of bytes the same version id. `backend_key` *is* replaced on every write
+(a fresh UUID per upload), which is why it is the discriminator for that mode.
 
-- **Stable** while the object is unchanged — a client may cache it and re-GET by it.
-- **Different after an overwrite**, so a cached id never silently resolves to other bytes.
-  A `?versionId=` naming the pre-overwrite id answers `404 NoSuchVersion`.
+Keyed rather than a bare hash so that holding a version id does not let its holder confirm
+a guessed `(bucket, key, ETag)` offline; derived from the app master key (ADR-001 §5) so it
+is stable across restarts and across replicas of one deployment, and differs between two
+deployments over the same backend.
+
+Two properties are the contract, and the formula is an implementation detail stage 2 may
+change as long as they hold:
+
+- **A version id never addresses different bytes than it did when it was minted.** Cache
+  it, re-GET by it; after the object changes, the old id answers `404 NoSuchVersion`.
 - **Opaque** — clients must not parse it, and `null` is reserved for the unversioned
   presentation.
+
+What is deliberately *not* contractual is that every write mints a new id, because the two
+discriminators disagree about it and unifying them would cost more than it buys:
+re-uploading byte-identical content mints a new id on `external_encrypted` (new
+`backend_key`) and keeps the old one on `internal` and `external` (same ETag). Neither
+breaks the property above — the id still addresses exactly the bytes it was minted for —
+and a client that needs to know whether a write happened has the ETag and the
+last-modified for it.
 
 #### 1.2 The deviation this leaves, stated plainly
 
@@ -389,6 +421,30 @@ A **default retention rule** on the bucket applies to objects created after the 
 set, and only to a request that carries no `x-amz-object-lock-*` header of its own. It is
 never applied retroactively, and changing it never touches an existing object's lock.
 
+#### 6.1 A bucket-level ceiling on how long a lock may run
+
+`gateway_buckets.max_retention_days` — optional, set at bucket creation and raisable but
+**not lowerable** afterwards, because lowering it would be a way to shorten locks already
+in force. When set, every path that writes a retention is capped by it: the
+`x-amz-object-lock-retain-until-date` header, `PUT ?retention`, and the bucket's own
+default rule. A request asking for longer is `400 InvalidArgument`, naming the ceiling —
+the one place in this contract where a refusal says why, because the caller can act on it
+and the ceiling is a property of the bucket rather than of any object.
+
+This has nothing to do with authorization and is not redundant with `lock_write`. `COMPLIANCE`
+retention is the one thing in this product that **no credential can undo**: a client with
+`lock_write` that sets `COMPLIANCE` until 2126 has made those bytes, and the storage they
+occupy, permanent for every party including the workspace admin — a buggy script or a
+stolen `lock_write` key turns into an unbounded, unrecoverable storage bill that the
+product offers no way out of short of destroying the deployment. A ceiling bounds the
+blast radius of the irreversible operation, which is the one place a cap earns its
+complexity.
+
+Default: **unset**, meaning no ceiling, so nothing changes for a bucket that does not ask
+for one. The console should offer it at creation next to the lock flag, and should default
+a `COMPLIANCE`-capable bucket to a finite value rather than to unlimited — a recommendation
+for stage 3, not a gateway rule.
+
 ### 7. The error table
 
 Every code below is the code AWS uses for the same condition, except the two marked
@@ -408,10 +464,23 @@ Every code below is the code AWS uses for the same condition, except the two mar
 | `PUT ?object-lock` on a non-lock bucket | 409 | `InvalidBucketState` | `Object Lock configuration cannot be enabled on existing buckets` |
 | `PUT ?versioning: Suspended` on a lock bucket | 409 | `InvalidBucketState` | `An Object Lock configuration is present on this bucket, so the versioning state cannot be changed.` |
 | lock headers or a retention verb on a non-lock bucket | 400 | `InvalidRequest` | `Bucket is missing Object Lock Configuration` |
-| `RetainUntilDate` in the past | 400 | `InvalidRequest` | `The retain until date must be in the future` |
 | mode without date, or date without mode | 400 | `InvalidRequest` | `x-amz-object-lock-mode and x-amz-object-lock-retain-until-date must be set together` |
+| `RetainUntilDate` in the past | 400 | `InvalidArgument` | `The retain until date must be in the future` |
+| unparseable date, or a mode / legal-hold value outside its enum | 400 | `InvalidArgument` | names the header or element and its permitted values |
+| `RetainUntilDate` beyond `max_retention_days` (§6.1) | 400 | `InvalidArgument` | names the bucket's ceiling |
+| `<Days>` and `<Years>` both present, or neither | 400 | `InvalidArgument` | `Either Days or Years must be specified, but not both` |
 | malformed `Retention` / `LegalHold` / `ObjectLockConfiguration` body | 400 | `MalformedXML` | detail |
+| `Content-MD5` or `x-amz-checksum-*` present and not matching the body | 400 | `BadDigest` | `The Content-MD5 you specified did not match what we received.` |
 | **`PUT ?versioning` on a non-lock bucket (new)** | 501 | `NotImplemented` | names the control plane as where versioning is set |
+
+`InvalidRequest` and `InvalidArgument` split the way AWS splits them, and the line is worth
+stating because stage 2 will otherwise pick one: `InvalidRequest` is *this request cannot be
+made against this resource at all* — a lock verb on a bucket that has no locking, a mode
+without its date. `InvalidArgument` is *the request is the right shape and one value in it
+is wrong* — an unparseable date, a mode that is not one of the two, a date past the
+bucket's ceiling. A client retries neither, but only the second tells it which field to
+fix, which is why these messages name the offending field where the `403`s above name
+nothing.
 
 The three `403`s carry the gateway's existing opaque `Access Denied` body and nothing else.
 That is deliberate and matches the rule `error.rs` already enforces for authentication:
@@ -426,6 +495,35 @@ delete the lock exists to refuse, and the delete's code is the honest one. It is
 operationally safe choice: `403` is terminal in every AWS SDK's retry classifier, while
 `409` and `503` are retried, and a client looping on a lock that will not lift for seven
 years is a support ticket we can decline to create.
+
+#### 7.1 `Content-MD5`: verified when present, never required
+
+AWS **requires** `Content-MD5` (or `x-amz-sdk-checksum-algorithm`) on
+`PutObjectRetention` and `PutObjectLockConfiguration`, and on any `PutObject` carrying an
+`x-amz-object-lock-*` header — a missing one is
+`400 InvalidRequest · "Content-MD5 HTTP header is required for Put Object requests with
+Object Lock parameters"`. The SDKs compute it, which is why the requirement is mostly
+invisible, and it is a long-standing source of SDK bugs when it is not: the hash cannot be
+computed from a stream without buffering it, so `aws/aws-sdk-java#2634` and
+`aws/aws-sdk-php#1694` are both this requirement failing on a streamed upload into a
+default-retention bucket.
+
+**This deployment accepts the request without it**, and verifies `Content-MD5` or an
+`x-amz-checksum-*` header against the body whenever one is sent (`400 BadDigest` on
+mismatch). Two reasons:
+
+- It would protect nothing here. The gateway verifies the caller's SigV4 signature itself,
+  over a payload hash that covers the body — including, for signed `aws-chunked`, the whole
+  chunk chain (ADR-001 §6). An MD5 adds no integrity that the signature has not already
+  established, so requiring it would be ceremony rather than a check.
+- It is the benign direction of divergence. Accepting a request AWS would refuse never
+  breaks a client; it only means a client that works here might fail against AWS, and the
+  requests in question are exactly the streamed uploads AWS's own SDKs get wrong. The
+  reverse — refusing a correctly signed request for a missing redundant hash — breaks
+  working clients for nothing.
+
+This is the one place this ADR is deliberately **laxer** than AWS rather than narrower, so
+it is called out rather than left to be discovered by someone diffing against the AWS docs.
 
 ### 8. Policy actions
 
@@ -467,11 +565,21 @@ Offered on all three modes. Refusing the weaker one would be worse than labellin
 delete this object" is still worth having there — it is the whole of what a vaulting
 appliance in front of a filer gives you.
 
-| Mode | What the guarantee rests on |
-| --- | --- |
-| `internal` | The engine's S3 port is never exposed (ADR-001 §4). The gateway is the only path to the bytes, so the lock is as strong as the deployment. |
-| `external` | Only as strong as *the gateway is the only path to the backend*. Whoever holds the registered back-storage credentials can delete around us. |
-| `external_encrypted` | Object names and bytes on the backend are ciphertext under keys this deployment holds (ADR-001 §5). A backend holder can destroy ciphertext but cannot selectively find, read or replace an object. |
+| Mode | What the guarantee rests on | A backend-credential holder can still |
+| --- | --- | --- |
+| `internal` | The engine's S3 port is never exposed (ADR-001 §4), so the gateway is the only path to the bytes. The lock is as strong as the deployment. | — there is no backend to hold credentials to |
+| `external` | Only *the gateway is the only path to the backend*. | delete any object, selectively, by name |
+| `external_encrypted` | Names and bytes on the backend are ciphertext under keys this deployment holds (ADR-001 §5), so nothing there identifies an object. | delete the prefix, or blobs at random — but cannot pick out one object to destroy |
+
+**`external_encrypted` resists targeted deletion, not bulk deletion**, and the difference
+is the whole of what encryption buys here. A backend-credential holder faces opaque UUIDs
+under `__swarm_encrypted/` with no key, size pattern or metadata to go on, so "delete the
+2026 invoices and leave everything else" is not an operation available to them. "Delete
+the prefix" is, and so is "delete half of it" — both destroy data under retention, and
+neither is prevented by this product. That is a meaningfully stronger position than
+`external` (where every object is addressable by its real name) and meaningfully weaker
+than `internal` (where there is no second path at all). The console and the listing must
+state it as the middle case, not as a strong one.
 
 The upload-time headers are **consumed, never forwarded** (D3), on every mode. The reason
 is specific to `external`: forwarding `x-amz-object-lock-*` to a backend that is a real
@@ -511,14 +619,16 @@ discovered by a customer.
 > `external` bucket protects against anything coming through the S3 API you hand to
 > applications; it is not a lock on the storage account behind it. For protection that
 > does not depend on who else holds a key to the backend, use an `internal` bucket, where
-> the storage engine is reachable only through the gateway, or an `external_encrypted`
-> bucket, where the backend holds ciphertext under object names it cannot read.
+> the storage lives inside the deployment and has no second path to it. An
+> `external_encrypted` bucket sits in between: because the backend holds ciphertext under
+> object names it cannot read, nobody there can single out one object to destroy — but
+> they can still delete the whole prefix, and that destroys locked data too.
 
 > **Object Lock protects objects, not the deployment.** Retention and legal-hold records
 > live in this deployment's database, inside the confidential environment, alongside the
 > encryption keys (ADR-001 §5). Destroying the deployment or its storage volume destroys
-> the data and the locks together — for an `external_encrypted` bucket the ciphertext on
-> the backend is already unreadable without this deployment. What Object Lock guarantees
+> the data and the locks together — for an `external_encrypted` bucket the ciphertext left
+> on the backend is already unreadable without this deployment. What Object Lock guarantees
 > here is that no object can be *selectively and silently* replaced or erased before its
 > date by anyone holding S3 credentials. It is not AWS COMPLIANCE mode's "not even the
 > account root": whoever can delete the whole deployment can delete everything in it.
@@ -541,9 +651,11 @@ claim stronger than that sentence.
   "would let a caller configure behaviour the gateway does not model and cannot enforce" —
   is satisfied by the enforcement landing in the same change, and nowhere else.
 - `gateway-core/src/error.rs`: `InvalidBucketState`, `NoSuchVersion`,
-  `ObjectLockConfigurationNotFoundError`, `NoSuchObjectLockConfiguration`, and the
-  `InvalidRequest` messages of §7. The existing `AccessDenied` and `MalformedXml` variants
-  cover the rest unchanged.
+  `ObjectLockConfigurationNotFoundError`, `NoSuchObjectLockConfiguration`,
+  `InvalidArgument`, `BadDigest`, and the `InvalidRequest` messages of §7. The existing
+  `AccessDenied` and `MalformedXml` variants cover the rest unchanged. `InvalidArgument`
+  and `InvalidRequest` are separate variants, not one with two messages — §7's split is a
+  contract, and a single variant would let either message appear under either code.
 - `gateway-core/src/types.rs` + `contracts/policy/` + `docs/contracts/policy-input.md`:
   `lock_read`, `lock_write`, `lock_bypass`. A `contracts/` change is a cross-component
   change by CONTRIBUTING's rule — schema, TypeScript types and Rego move together.
@@ -552,30 +664,42 @@ claim stronger than that sentence.
   bucket's mode — the backend's listing for `internal` and `external`, the object index for
   `external_encrypted` (ADR-001 §5) — projected one `<Version>` per key. It is a
   re-rendering of a listing the gateway already obtains, not a second source of truth, and
-  it must not introduce a per-object lookup per listed key: the `VersionId` of §1.1 is
-  computed from the key, ETag and last-modified the listing already carries. The cost
-  `?versionId=` carries on `internal` and `external` is the mirror of that: validating the
-  id needs the object's ETag and last-modified, so it costs one backend `HEAD` before the
-  request is served. Acceptable, and only paid by a request that names a version.
+  it must not introduce a per-object lookup per listed key: §1.1's discriminator is the
+  ETag (plaintext modes) or the `backend_key` (encrypted), both of which the listing
+  already carries. The cost `?versionId=` carries on `internal` and `external` is the
+  mirror of that: validating the id needs the object's ETag, so it costs one backend `HEAD`
+  before the request is served. Acceptable, and only paid by a request that names a
+  version.
 - One retention check in the proxy, ahead of backend resolution, on the five write paths of
   §6.
 - `apps/api` migration + `control-plane-contract.sql`: `object_retention`
   `(bucket_id, object_key)` with rows only for locked objects — which is what keeps
   `internal` and `external` buckets out of needing a full object index — plus
-  `object_lock_enabled` and the default rule on `gateway_buckets`, and the `action` CHECK
-  constraint. The `gateway-views` suite asserts the fixture against the real views, so both
-  move together.
-- A test pinning that `x-amz-object-lock-*` is **not** in the re-sign allowlist.
+  `object_lock_enabled`, the default rule and `max_retention_days` (§6.1) on
+  `gateway_buckets`, and the `action` CHECK constraint. The `gateway-views` suite asserts
+  the fixture against the real views, so both move together. `max_retention_days` is
+  raisable but not lowerable — enforce that in the control plane, not only in the console.
+- The version-id MAC key: one HKDF label off the app master key (§1.1), derived where the
+  bucket KEKs already are, so it never leaves the confidential environment and is not a new
+  secret to manage.
+- A test pinning that `x-amz-object-lock-*` is **not** in the re-sign allowlist — the
+  requirement that replaced the non-existent forwarding defect (*Context*).
 - e2e in `tests/e2e` against both Garage engines: retention blocks overwrite, blocks
   delete, expires; bypass works with `lock_bypass` and fails without it; `COMPLIANCE`
-  cannot be shortened; a legal hold survives retention expiry; `GetBucketVersioning` says
-  `Enabled`; `ListObjectVersions` returns one version per key; the upload-time headers
-  create a lock that `GET ?retention` then reports.
+  cannot be shortened; a legal hold survives retention expiry and is not liftable by
+  bypass; `DeleteObjects` reports a per-key `AccessDenied` without failing the batch;
+  multipart is refused at `Create` and again at `Complete`; a retention past
+  `max_retention_days` is `InvalidArgument`; a version id changes across an overwrite and
+  the stale one answers `NoSuchVersion`; `GetBucketVersioning` says `Enabled`;
+  `ListObjectVersions` returns one version per key; the upload-time headers create a lock
+  that `GET ?retention` then reports.
 
 ### For stage 3 (console, listing, docs)
 
-- The lock flag at bucket creation only; the default rule editable afterwards; per-object
-  retention and legal hold in the file browser; the `COMPLIANCE` wording bounded by §11.
+- The lock flag and `max_retention_days` at bucket creation; the default rule and a raise
+  of the ceiling editable afterwards; per-object retention and legal hold in the file
+  browser; the `COMPLIANCE` wording bounded by §11; the `external_encrypted` claim stated
+  as the middle case of §9, not as a strong one.
 - The two §11 paragraphs in the listing description, and the `external`-mode one wherever
   the console shows an `external` bucket's lock settings.
 - `apps/gateway/README.md`'s capability table gains the nine verbs.
