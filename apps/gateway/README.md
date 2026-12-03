@@ -166,6 +166,68 @@ this deployment's database *and* its master key. The ciphertext on the backend s
 losing either, but nothing can open it or even say what it was. Backup guidance ships with
 the listing; there is no recovery path here to document because there is none.
 
+### Conditional reads
+
+`If-Match`, `If-None-Match`, `If-Modified-Since` and `If-Unmodified-Since` are honoured on
+`GetObject` and `HeadObject` on **all three modes**, with RFC 9110 §13.2.2's precedence and
+AWS's status codes: `412 PreconditionFailed` for the two that fail a read outright, and
+`304 Not Modified` for `If-None-Match` matching or `If-Modified-Since` not being passed.
+`If-Match` outranks `If-Unmodified-Since` and `If-None-Match` outranks `If-Modified-Since`,
+so a contradictory pair gets the validator's answer rather than the stricter of the two.
+
+One evaluator decides them, in `crates/gateway-proxy/src/conditional.rs`. Where it gets the
+validators is the only thing the mode changes:
+
+| Mode | What the condition is judged against |
+| --- | --- |
+| `internal`, `external` | the ETag and `Last-Modified` of the backend's own response, after the four headers were forwarded to it (`PRESERVED_HEADERS` in `crates/gateway-proxy/src/s3_resign.rs`) |
+| `external_encrypted` | the object index row, before any ciphertext is fetched |
+
+**Forwarding the headers is not the same as honouring them**, which is why the plaintext
+modes are screened rather than trusted. Garage implements only the two that answer `304`
+and ignores `If-Match` and `If-Unmodified-Since` outright, so a plaintext bucket handed a
+contradictory `If-Match` served the object the client had just said it did not want; and an
+`external` bucket's backend is somebody else's S3, which may implement any subset of the
+four. So the backend gets the first word — it holds the object, and a `304` it answers costs
+nothing — and `screen_conditional_read` in `crates/gateway/src/server.rs` gets the last, over
+the validators the response it just received carries. No extra round trip. The cost lands
+only on the request that fails: the backend has by then begun a body that is dropped, which
+is cheaper than an unconditional extra `HEAD` on every conditional read.
+
+With one thing kept back from it. `If-None-Match` and `If-Modified-Since` are also the pair
+§13.2.2 evaluates **last**, so a backend allowed to answer one of them when an `If-Match`,
+an `If-Unmodified-Since` or a `?versionId=` guard was *also* stated answers the outranked
+question — and leaves nothing to answer the real one with, because Garage's `304` carries no
+`ETag`. In exactly those cases `withhold_outranked_conditions` keeps the two back and the
+backend is asked unconditionally; a plain cache revalidation, which states nothing else,
+still costs one body-less round trip.
+
+The encrypted mode has no such first word available: its backend holds ciphertext under an
+opaque name, so there is nothing there to compare an ETag or a last-modified against.
+**The ETag compared is the one the bucket presents to clients** — the plaintext's digest,
+recorded in the index — never the backend object's, which is a digest of ciphertext no
+client has ever seen. A `304` there is answered from the index row alone and fetches
+nothing.
+
+A `304` the **gateway** composes carries the validators and nothing else (§15.4.5): sending
+the content type and the user metadata too would describe a body the response does not have.
+That is every `304` from an `external_encrypted` bucket, and the plaintext ones the screen
+decided. A `304` a *backend* composed is passed through as it wrote it, which for Garage
+means a bare one with no validators — the same answer a client talking to that backend
+directly would get, and enough for the cache that sent the `If-None-Match` and still holds
+the ETag it sent.
+
+`x-amz-version-id` is reported on a `304` as it is on a `200`, because ADR-002 §5 is about
+every response that names one object. The `x-amz-object-lock-*` headers are **not**: those
+describe the representation, and a `304` carries none.
+
+This was a gap until SUP-1001 — reported against `external_encrypted`, where it was total,
+and found on the plaintext modes while fixing it. The shape of both halves is worth
+remembering: the encrypted path re-implements what a backend does, so every HTTP feature
+that lives *in* a backend has to be found and ported one at a time rather than inherited;
+and on the modes that do have a backend, a header reaching it is not evidence that anything
+read it.
+
 ### Object Lock (ADR-002)
 
 Served on all three modes, from the gateway's own retention store rather than from any
@@ -251,7 +313,7 @@ conditional on it:
 
 | Mode | Operation | What holds it to the version |
 | --- | --- | --- |
-| `internal`, `external` | `GetObject`, `HeadObject` | `If-Match` with the verified ETag; a backend `412` becomes `404 NoSuchVersion` |
+| `internal`, `external` | `GetObject`, `HeadObject` | `If-Match` with the verified ETag; a backend `412` becomes `404 NoSuchVersion` — on a backend that honours `If-Match`, which Garage does not (see the race below) |
 | `internal`, `external` | `DeleteObject` | nothing — see the race below |
 | `external_encrypted` | `GetObject`, `HeadObject` | the `backend_key`, compared where the index row is read |
 | `external_encrypted` | `DeleteObject` | the `backend_key`, compared **inside** the per-key advisory-lock transaction that deletes |
@@ -259,10 +321,10 @@ conditional on it:
 A client's own `If-Match` is not quietly loosened: `If-Match` is a disjunction, so replacing
 its list with the one verified ETag is equivalent only when that ETag is in the list. When it
 is not, the request is one that cannot succeed and the gateway answers the
-`412 PreconditionFailed` the backend would have given it. That decision is a plaintext one,
-because only the plaintext paths replace the header — an `external_encrypted` bucket serves
-the object from the index and ignores conditional headers altogether, which is older than
-this surface and is not narrowed by it.
+`412 PreconditionFailed` the backend would have given it. The same answer on all three
+modes: the plaintext paths pre-screen the header they are about to replace, and
+`external_encrypted` compares the client's list with the ETag the index row presents — see
+**Conditional reads** below.
 
 One exception is written down rather than discovered: **a `DeleteObjects` entry's
 `<VersionId>` is accepted and not validated** — and, on a plaintext bucket, forwarded to the
@@ -315,8 +377,15 @@ so the two are one decision. What is done about it on the plaintext modes:
 
 - the check is the last thing before the request is forwarded, so the window is that one hop
   and no more;
-- `GetObject` and `HeadObject` *are* conditional, through `If-Match`, so a version-qualified
-  **read** never serves the wrong bytes on any mode. The window is the delete alone;
+- `GetObject` and `HeadObject` *are* conditional, through `If-Match`, so on a backend that
+  honours it the window is the delete alone. **Garage does not honour `If-Match`** (see
+  **Conditional reads**), so on the internal engine a version-qualified read has the same
+  one-hop window as the delete: the id is checked a hop before the read rather than carried
+  into it. The check is still the thing that retires a replaced id, so an overwrite that
+  landed *before* the read answers `404 NoSuchVersion` as §1.1 requires; only one that lands
+  inside that hop is served. Closing it needs the gateway to compare the response's own ETag
+  with the verified one, the way the conditional screen already compares the client's —
+  recorded here rather than implied, and not done in SUP-1001;
 - it is written here rather than implied, because the caller that walks into it is an
   ordinary one: a backup tool pruning by stored version id while something rewrites the same
   key is its normal behaviour, not an exotic race.

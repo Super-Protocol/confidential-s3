@@ -527,24 +527,14 @@ impl VersionGuard {
 /// otherwise the request is one that cannot succeed, and the caller answers `412` rather
 /// than quietly loosening the client's condition.
 ///
-/// Comparison is on the entity-tag, weak prefix stripped: a backend that answers `W/"x"`
-/// and a client that asks for `"x"` mean the same object.
+/// Comparison is [`crate::conditional::etag_list_contains`]'s, which is the one every
+/// conditional read uses: an absent header admits anything, and `*` admits an object that
+/// exists.
 pub fn if_match_admits(header: Option<&str>, etag: &str) -> bool {
-    let Some(header) = header else {
-        return true;
-    };
-    let header = header.trim();
-    if header == "*" {
-        return true;
+    match header {
+        None => true,
+        Some(header) => crate::conditional::etag_list_contains(header, etag),
     }
-    let wanted = strip_weak(etag);
-    header
-        .split(',')
-        .any(|candidate| strip_weak(candidate.trim()) == wanted)
-}
-
-fn strip_weak(etag: &str) -> &str {
-    etag.strip_prefix("W/").unwrap_or(etag)
 }
 
 /// The version id a truncated page's `NextVersionIdMarker` reports: the last version of

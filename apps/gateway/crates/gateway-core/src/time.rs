@@ -15,6 +15,10 @@
 //! and rendered back in the one form §3 fixes (ISO 8601 UTC with milliseconds). That is
 //! still arithmetic rather than a calendar library, because the comparison is on an
 //! instant and the only calendar question is which day a second belongs to.
+//!
+//! SUP-1001 added the third: `If-Modified-Since` and `If-Unmodified-Since` arrive in the
+//! *header* format, which has to be read back to an instant to be compared against an
+//! object's last-modified. The same arithmetic, one more spelling of a date.
 
 /// `2026-09-12T07:56:01.266Z` → `Sat, 12 Sep 2026 07:56:01 GMT`.
 ///
@@ -211,6 +215,83 @@ fn zone_offset_seconds(tail: &str) -> Option<i64> {
     }
 }
 
+/// Seconds since the Unix epoch for an HTTP-date, or `None` if the value is not one.
+///
+/// What `If-Modified-Since` and `If-Unmodified-Since` carry. RFC 9110 §13.1 is explicit
+/// that a recipient *ignores* a conditional date it cannot parse rather than refusing the
+/// request, so `None` here means "this header states no condition" and never `400` — the
+/// opposite of [`epoch_seconds_from_iso8601`], whose input is a retention a client is
+/// asking to set.
+///
+/// All three forms §5.6.7 obliges a recipient to accept: the preferred IMF-fixdate every
+/// AWS SDK sends, the obsolete RFC 850 form with its two-digit year, and C's `asctime`.
+/// The day-of-week is not checked against the date — it is redundant with it, and a client
+/// that computed it wrong still named an instant.
+pub fn epoch_seconds_from_http_date(value: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    // `Sun, 06 Nov 1994 08:49:37 GMT` and `Sunday, 06-Nov-94 08:49:37 GMT` both put the
+    // day-of-week before a comma; `Sun Nov  6 08:49:37 1994` has none. The RFC 850 form's
+    // hyphens are separators like the spaces around them, so flattening them leaves one
+    // shape to match.
+    let value = value.trim();
+    let (fields, asctime) = match value.split_once(',') {
+        Some((_weekday, rest)) => (rest.replace('-', " "), false),
+        None => (value.to_string(), true),
+    };
+    let fields: Vec<&str> = fields.split_whitespace().collect();
+
+    let (day, month, year, clock) = match (asctime, fields.as_slice()) {
+        // IMF-fixdate, and the RFC 850 form once its hyphens are spaces. Both name a zone,
+        // and `GMT` is the only one HTTP allows: anything else is a value to ignore.
+        (false, [day, month, year, clock, zone]) if zone.eq_ignore_ascii_case("GMT") => {
+            (*day, *month, *year, *clock)
+        }
+        // `asctime` carries no zone at all and is UTC by definition.
+        (true, [_weekday, month, day, clock, year]) => (*day, *month, *year, *clock),
+        _ => return None,
+    };
+
+    let number = |text: &str| -> Option<i64> {
+        (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| text.parse().ok())
+            .flatten()
+    };
+
+    let month = MONTHS.iter().position(|name| *name == month)? as i64 + 1;
+    let day = number(day)?;
+    // §5.6.7 reads a two-digit year as the most recent year in the past with those
+    // digits, which for every date HTTP actually carries is this century until 2070.
+    let year = match (year.len(), number(year)?) {
+        (4, year) => year,
+        (2, year) if year < 70 => 2_000 + year,
+        (2, year) => 1_900 + year,
+        _ => return None,
+    };
+
+    let mut parts = clock.split(':');
+    let (hour, minute, second) = (
+        number(parts.next()?)?,
+        number(parts.next()?)?,
+        number(parts.next()?)?,
+    );
+    if parts.next().is_some() {
+        return None;
+    }
+
+    if day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    // A leap second is reported as :60 by some clients; everything above is not a time.
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
 /// The one form ADR-002 §3 renders a date in: ISO 8601 UTC with milliseconds.
 ///
 /// The milliseconds are always `.000` — a retention is stored at second resolution, and
@@ -339,6 +420,90 @@ mod object_lock_tests {
         ] {
             let epoch = epoch_seconds_from_iso8601(iso).expect(iso);
             assert_eq!(iso8601_from_epoch_seconds(epoch), iso);
+        }
+    }
+
+    #[test]
+    fn an_http_date_parses_in_all_three_forms_rfc_9110_obliges_a_recipient_to_accept() {
+        // `Fri, 01 Jan 2027 00:00:00 GMT`. The IMF-fixdate is what every AWS SDK sends;
+        // the other two arrive from older tooling and a recipient MUST still read them.
+        for value in [
+            "Fri, 01 Jan 2027 00:00:00 GMT",
+            "Friday, 01-Jan-27 00:00:00 GMT",
+            "Fri Jan  1 00:00:00 2027",
+            // The day-of-week is redundant with the date and is not checked against it: a
+            // client that computed it wrong still named an instant.
+            "Mon, 01 Jan 2027 00:00:00 GMT",
+            "  Fri, 01 Jan 2027 00:00:00 gmt  ",
+        ] {
+            assert_eq!(
+                epoch_seconds_from_http_date(value),
+                Some(1_798_761_600),
+                "{value}"
+            );
+        }
+        // A two-digit year is the most recent one in the past with those digits, so the
+        // RFC 850 form does not silently move a condition a century.
+        assert_eq!(
+            epoch_seconds_from_http_date("Thu, 01-Jan-70 00:00:00 GMT"),
+            Some(0)
+        );
+        assert_eq!(
+            epoch_seconds_from_http_date("Wed, 01-Jan-69 00:00:00 GMT"),
+            epoch_seconds_from_http_date("Wed, 01 Jan 2069 00:00:00 GMT")
+        );
+    }
+
+    #[test]
+    fn an_http_date_that_is_not_one_states_no_condition_rather_than_an_error() {
+        // RFC 9110 §13.1: a conditional date a recipient cannot parse is *ignored*. Every
+        // one of these therefore has to come back `None` and never a wrong instant — a
+        // date read wrong would serve a `304` for bytes that did change.
+        for junk in [
+            "",
+            "tomorrow",
+            // ISO 8601, which is the index's format and not the header's.
+            "2027-01-01T00:00:00Z",
+            "Fri, 01 Jan 2027",
+            "Fri, 01 Jan 2027 00:00:00",
+            // Only GMT is a zone HTTP allows here; anything else is a value to ignore
+            // rather than an offset to guess at.
+            "Fri, 01 Jan 2027 00:00:00 PST",
+            "Fri, 01 Jan 2027 00:00:00 +0300",
+            "Fri, 01 Jan 2027 00:00:00 GMT extra",
+            "Fri, 01 Smarch 2027 00:00:00 GMT",
+            "Fri, 01 jan 2027 00:00:00 GMT",
+            "Fri, 32 Jan 2027 00:00:00 GMT",
+            // 2027 is not a leap year.
+            "Mon, 29 Feb 2027 00:00:00 GMT",
+            "Fri, 01 Jan 2027 24:00:00 GMT",
+            "Fri, 01 Jan 2027 00:60:00 GMT",
+            "Fri, 01 Jan 2027 00:00:00:00 GMT",
+            "Fri, 01 Jan 2027 0x:00:00 GMT",
+            "Fri, 01 Jan 027 00:00:00 GMT",
+        ] {
+            assert_eq!(epoch_seconds_from_http_date(junk), None, "{junk}");
+        }
+    }
+
+    #[test]
+    fn a_last_modified_header_parses_back_to_the_instant_it_was_rendered_from() {
+        // The two sides of one conditional read: the gateway renders `Last-Modified` from
+        // the index, the client sends it back as `If-Modified-Since`, and the comparison
+        // is only right if the round trip is exact to the second.
+        for iso in [
+            "1970-01-01T00:00:00.000Z",
+            "2000-02-29T12:00:00.000Z",
+            "2026-09-12T07:56:01.266Z",
+            "2026-12-31T23:59:59.000Z",
+            "2126-07-04T08:09:10.000Z",
+        ] {
+            let header = http_date_from_iso8601(iso).expect(iso);
+            assert_eq!(
+                epoch_seconds_from_http_date(&header),
+                epoch_seconds_from_iso8601(iso),
+                "{iso}"
+            );
         }
     }
 

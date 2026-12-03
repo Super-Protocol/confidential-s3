@@ -464,6 +464,183 @@ async fn a_missing_object_is_a_404_from_the_index_without_asking_the_backend() {
     assert!(backend.seen().is_empty());
 }
 
+/// A conditional read on a sealed bucket, which the gateway has to decide itself: the
+/// backend holds ciphertext under an opaque name, so there is nothing there to compare an
+/// `If-Match` against (SUP-1001).
+#[tokio::test]
+async fn a_contradictory_if_match_is_refused_rather_than_served_from_the_index() {
+    let backend = fake_object_store().await;
+    let app = gateway(&backend);
+    put(&app, "doc.bin", &filler(100), &[]).await;
+    let etag = get(&app, "doc.bin", &[]).await.header("etag").unwrap();
+
+    // The ETag the *client* was given, which is the plaintext's — never the ciphertext's,
+    // which is the only ETag the backend could have answered with.
+    let served = get(&app, "doc.bin", &[("if-match", &etag)]).await;
+    assert_eq!(served.status, 200);
+    assert_eq!(served.body, filler(100));
+    let wildcard = get(&app, "doc.bin", &[("if-match", "*")]).await;
+    assert_eq!(wildcard.status, 200);
+
+    for method in ["GET", "HEAD"] {
+        let refused = call(
+            &app,
+            signed(
+                method,
+                &format!("/{BUCKET}/doc.bin"),
+                "",
+                b"",
+                &[("if-match", "\"not-this-object\"")],
+            ),
+        )
+        .await;
+        assert_eq!(refused.status, 412, "{method}");
+    }
+    // The body only a GET carries, since a HEAD's is dropped before it leaves.
+    let refused = get(&app, "doc.bin", &[("if-match", "\"not-this-object\"")]).await;
+    assert!(
+        refused.text().contains("PreconditionFailed"),
+        "{}",
+        refused.text()
+    );
+}
+
+#[tokio::test]
+async fn an_if_none_match_the_client_already_satisfies_is_a_304_with_the_validators() {
+    let backend = fake_object_store().await;
+    let app = gateway(&backend);
+    put(
+        &app,
+        "doc.bin",
+        &filler(100),
+        &[("content-type", "text/plain")],
+    )
+    .await;
+    let read = get(&app, "doc.bin", &[]).await;
+    let etag = read.header("etag").unwrap();
+    let last_modified = read.header("last-modified").unwrap();
+
+    let asked_before_the_backend = backend.seen().len();
+    for method in ["GET", "HEAD"] {
+        let unchanged = call(
+            &app,
+            signed(
+                method,
+                &format!("/{BUCKET}/doc.bin"),
+                "",
+                b"",
+                &[("if-none-match", &etag)],
+            ),
+        )
+        .await;
+        assert_eq!(unchanged.status, 304, "{method}");
+        assert!(unchanged.body.is_empty(), "{method}");
+        // §15.4.5's fields and only those: enough for the client to re-validate, and no
+        // claim about a body this response does not have.
+        assert_eq!(unchanged.header("etag").as_deref(), Some(etag.as_str()));
+        assert_eq!(
+            unchanged.header("last-modified").as_deref(),
+            Some(last_modified.as_str())
+        );
+        assert_eq!(unchanged.header("content-type"), None, "{method}");
+    }
+    // And no ciphertext was fetched to answer a response with no body — the index row the
+    // decision was made from is the whole of the work.
+    assert_eq!(backend.seen().len(), asked_before_the_backend);
+
+    let changed = get(&app, "doc.bin", &[("if-none-match", "\"something-else\"")]).await;
+    assert_eq!(changed.status, 200);
+    assert_eq!(changed.body, filler(100));
+}
+
+#[tokio::test]
+async fn the_date_conditions_are_evaluated_against_the_last_modified_the_client_was_given() {
+    let backend = fake_object_store().await;
+    let app = gateway(&backend);
+    put(&app, "doc.bin", &filler(100), &[]).await;
+    let read = get(&app, "doc.bin", &[]).await;
+    let etag = read.header("etag").unwrap();
+    // The header the object itself reports, parsed back: the one value a client has to
+    // compare with, and the one this must therefore agree with to the second.
+    let stated = read.header("last-modified").unwrap();
+    let modified = gateway_core::epoch_seconds_from_http_date(&stated).expect(&stated);
+    let http_date = |epoch: i64| {
+        gateway_core::http_date_from_iso8601(&gateway_core::iso8601_from_epoch_seconds(epoch))
+            .expect("a rendered date is a date")
+    };
+    let (before, after) = (http_date(modified - 60), http_date(modified + 60));
+
+    // `If-Modified-Since`: earlier than or equal to the last modification is unchanged.
+    assert_eq!(
+        get(&app, "doc.bin", &[("if-modified-since", &stated)])
+            .await
+            .status,
+        304
+    );
+    assert_eq!(
+        get(&app, "doc.bin", &[("if-modified-since", &after)])
+            .await
+            .status,
+        304
+    );
+    assert_eq!(
+        get(&app, "doc.bin", &[("if-modified-since", &before)])
+            .await
+            .status,
+        200
+    );
+
+    // `If-Unmodified-Since`: the mirror, and a `412` rather than a `304`.
+    assert_eq!(
+        get(&app, "doc.bin", &[("if-unmodified-since", &stated)])
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        get(&app, "doc.bin", &[("if-unmodified-since", &before)])
+            .await
+            .status,
+        412
+    );
+
+    // RFC 9110 §13.2.2's precedence, which S3 implements: the ETag header decides and the
+    // date beside it is never consulted. A client sending a contradictory pair gets the
+    // exact statement's answer rather than the stricter of the two.
+    assert_eq!(
+        get(
+            &app,
+            "doc.bin",
+            &[("if-match", &etag), ("if-unmodified-since", &before)]
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        get(
+            &app,
+            "doc.bin",
+            &[
+                ("if-none-match", "\"other\""),
+                ("if-modified-since", &after)
+            ]
+        )
+        .await
+        .status,
+        200
+    );
+
+    // §13.1: a date that is not a date states no condition, and is ignored rather than
+    // refused — a client's bad header is not a reason to fail a well-formed read.
+    assert_eq!(
+        get(&app, "doc.bin", &[("if-modified-since", "tomorrow")])
+            .await
+            .status,
+        200
+    );
+}
+
 #[tokio::test]
 async fn listing_is_answered_from_the_index_with_s3_prefix_and_delimiter_semantics() {
     let backend = fake_object_store().await;

@@ -151,6 +151,15 @@ async fn handle(
         .get("range")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    // The one conditional header this backend honours, and it honours it the way Garage
+    // does — a bare `304` with no validators. Garage implements `If-None-Match` and
+    // `If-Modified-Since` and ignores `If-Match` and `If-Unmodified-Since` entirely, which
+    // is what the gateway's conditional-read screen has to be correct against.
+    let if_none_match = request
+        .headers()
+        .get("if-none-match")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
 
     sent.lock()
         .unwrap()
@@ -198,7 +207,15 @@ async fn handle(
             contents.lock().unwrap().objects.insert(key, body.to_vec());
             reply(200, etag(&body), Vec::new())
         }
-        (&axum::http::Method::GET, _, None) => read(&contents, &key, range.as_deref()),
+        (&axum::http::Method::GET, _, None) => {
+            read(&contents, &key, range.as_deref(), if_none_match.as_deref())
+        }
+        // The same answer, whose body hyper drops on the way out. A real S3 serves `HEAD`
+        // on every object, and the gateway's `?versionId=` check and its conditional-read
+        // screen both read a plaintext bucket's validators from one.
+        (&axum::http::Method::HEAD, _, None) => {
+            read(&contents, &key, range.as_deref(), if_none_match.as_deref())
+        }
         (&axum::http::Method::DELETE, _, None) => {
             contents.lock().unwrap().objects.remove(&key);
             reply(204, None, Vec::new())
@@ -257,17 +274,33 @@ fn finish_upload(
     )
 }
 
+/// The `Last-Modified` this backend reports for every object it serves.
+///
+/// Fixed, because nothing here needs it to move and a test that computed one would be
+/// comparing two clocks. It is here at all because a real S3 sends one on every read and
+/// the gateway's conditional-read screen judges `If-Modified-Since` and
+/// `If-Unmodified-Since` against it — a backend that omitted it would leave those two
+/// headers with nothing to compare (SUP-1001).
+pub const STORED_AT: &str = "Fri, 11 Sep 2026 12:00:00 GMT";
+
 fn read(
     contents: &Arc<Mutex<Contents>>,
     key: &str,
     range: Option<&str>,
+    if_none_match: Option<&str>,
 ) -> axum::response::Response {
     let contents = contents.lock().unwrap();
     let Some(stored) = contents.objects.get(key) else {
         return reply(404, None, b"<Error><Code>NoSuchKey</Code></Error>".to_vec());
     };
 
-    match range.and_then(|header| header.strip_prefix("bytes=")) {
+    if let (Some(sent), Some(held)) = (if_none_match, etag(stored)) {
+        if sent.trim() == "*" || sent.split(',').any(|candidate| candidate.trim() == held) {
+            return reply(304, None, Vec::new());
+        }
+    }
+
+    let mut response = match range.and_then(|header| header.strip_prefix("bytes=")) {
         None => reply(200, etag(stored), stored.clone()),
         Some(spec) => {
             let (first, last) = spec.split_once('-').unwrap();
@@ -279,7 +312,12 @@ fn read(
                 stored[first..=last.min(stored.len() - 1)].to_vec(),
             )
         }
-    }
+    };
+    response.headers_mut().insert(
+        axum::http::header::LAST_MODIFIED,
+        axum::http::HeaderValue::from_static(STORED_AT),
+    );
+    response
 }
 
 fn etag(body: &[u8]) -> Option<String> {

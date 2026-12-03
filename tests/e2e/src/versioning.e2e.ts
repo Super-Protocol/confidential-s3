@@ -170,20 +170,22 @@ describe.each(LOCKED_BUCKETS)('the versioned presentation of a $mode lock bucket
   });
 });
 
-// Plaintext only: the `external_encrypted` path serves the object from the index and has
-// never honoured a conditional header at all, so there is no client `If-Match` there to
-// contradict and nothing for the gateway to decide. That gap is older than this surface and
-// is not narrowed here.
-describe.each(LOCKED_BUCKETS.filter(({ mode }) => mode !== 'external-encrypted'))(
+// All three modes, which it did not used to be: the `external_encrypted` path served every
+// read `200` and ignored the conditional headers entirely, because there is no backend
+// behind it to evaluate them (SUP-1001). It decides them from the index row now, so this
+// is one answer on every mode; `crud.e2e.ts` covers the four headers on their own.
+describe.each(LOCKED_BUCKETS)(
   'a contradictory If-Match on a version-qualified read of a $mode bucket',
   ({ bucket }) => {
     const key = `versioning/${bucket}.txt`;
 
     it('is answered rather than quietly loosened', async () => {
-      // The gateway replaces `If-Match` with the ETag the version id was verified against.
-      // `If-Match` is a disjunction, so that is only equivalent when the client's own list
-      // contains it — when it does not, the request cannot succeed, and the gateway gives
-      // it the 412 the backend would have.
+      // On a plaintext bucket the gateway replaces `If-Match` with the ETag the version id
+      // was verified against; on an encrypted one the id is the index row's backend key and
+      // the client's `If-Match` is compared with the ETag that row presents. Either way
+      // `If-Match` is a disjunction, so the substitution is equivalent only when the
+      // client's own list contains that ETag — when it does not, the request cannot succeed
+      // and the gateway gives it the 412 the backend would have.
       const read = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
       const refused = await failure(
         s3.send(

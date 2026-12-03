@@ -88,8 +88,11 @@ use gateway_core::xml::{list_all_my_buckets, BucketEntry};
 use gateway_core::{
     classify, Bucket, BucketMode, Decision, GatewayError, NormalizedRequest, Operation,
 };
-use gateway_core::{iso8601_from_epoch_seconds, PolicyAction, VersionIds};
+use gateway_core::{
+    epoch_seconds_from_http_date, iso8601_from_epoch_seconds, PolicyAction, VersionIds,
+};
 use gateway_policy::{PolicyEngine, PolicyStore, SubjectPolicy};
+use gateway_proxy::conditional::{self, Precondition};
 use gateway_proxy::encrypted::xml::DeleteOutcome;
 use gateway_proxy::{
     bulk_delete, proxy_to_backend, BackendResolver, BucketProvisioner, ControlPlaneBackendResolver,
@@ -574,7 +577,14 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
         // `DeleteObject` gets no such guard: Garage has no conditional delete, so the
         // window stays open on `internal` and `external` and is recorded in
         // `apps/gateway/README.md` beside the retention one rather than left implied.
+        //
+        // And the client's *own* conditional headers, taken before that guard overwrites
+        // `If-Match`: on this path the backend gets the first word on them and the gateway
+        // the last — see [`screen_conditional_read`].
+        let conditions = conditional_headers(&parts.headers);
+
         let guarded = guard_with_if_match(&mut parts, operation, version_guard.as_ref())?;
+        withhold_outranked_conditions(&mut parts.headers, &conditions, guarded);
 
         // A completion restates each part's checksum, and the algorithm that would have
         // made the backend store one was dropped before re-signing — so the document is
@@ -604,7 +614,7 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
         if guarded && response.status() == axum::http::StatusCode::PRECONDITION_FAILED {
             return Err(GatewayError::NoSuchVersion);
         }
-        response
+        screen_conditional_read(operation, &conditions, response)?
     };
 
     // 7. The lock the write asked for, now that there is an object to attach it to, and
@@ -643,6 +653,137 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
         response,
     )
     .await
+}
+
+/// The four conditional headers a client sent, kept so that the answer to them does not
+/// depend on what the backend chose to implement.
+///
+/// Taken before [`guard_with_if_match`] replaces `If-Match`: after that the header on the
+/// request is the gateway's condition rather than the client's.
+fn conditional_headers(headers: &axum::http::HeaderMap) -> axum::http::HeaderMap {
+    use axum::http::header::{IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_UNMODIFIED_SINCE};
+
+    let mut kept = axum::http::HeaderMap::new();
+    for name in [
+        IF_MATCH,
+        IF_NONE_MATCH,
+        IF_MODIFIED_SINCE,
+        IF_UNMODIFIED_SINCE,
+    ] {
+        if let Some(value) = headers.get(&name) {
+            kept.insert(name, value.clone());
+        }
+    }
+    kept
+}
+
+/// Keep from the backend the two conditions RFC 9110 §13.2.2 outranks, when something on
+/// this request outranks them.
+///
+/// `If-None-Match` and `If-Modified-Since` are the cheap pair to leave with the backend: it
+/// holds the object, and a `304` it answers saves sending a body nobody wanted. But they
+/// are also the pair §13.2.2 evaluates *last*, so a backend allowed to answer one when an
+/// `If-Match`, an `If-Unmodified-Since` or a version guard was also stated answers the
+/// wrong question — and leaves nothing behind to ask the right one with: Garage's `304`
+/// carries no `ETag` at all, so [`screen_conditional_read`] would have no validator to
+/// judge the outranking condition against.
+///
+/// So in exactly those cases the backend is asked unconditionally and the gateway decides
+/// the whole precedence itself. Everywhere else the request goes out as the client wrote it
+/// and a plain cache revalidation still costs one body-less round trip.
+fn withhold_outranked_conditions(
+    headers: &mut axum::http::HeaderMap,
+    conditions: &axum::http::HeaderMap,
+    guarded: bool,
+) {
+    use axum::http::header::{IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_UNMODIFIED_SINCE};
+
+    let outranked = guarded
+        || conditions.contains_key(IF_MATCH)
+        || conditions.contains_key(IF_UNMODIFIED_SINCE);
+    if !outranked {
+        return;
+    }
+    headers.remove(IF_NONE_MATCH);
+    headers.remove(IF_MODIFIED_SINCE);
+}
+
+/// Hold a proxied read to the conditions its client stated, whatever the backend did with
+/// them (RFC 9110 §13.2.2).
+///
+/// Forwarding the four headers is not the same as honouring them. Garage — the internal
+/// engine, and the stand-in for somebody else's S3 in the e2e suite — implements only the
+/// two that answer `304`, `If-None-Match` and `If-Modified-Since`, and ignores `If-Match`
+/// and `If-Unmodified-Since` outright: a plaintext bucket handed a contradictory `If-Match`
+/// served the object the client had just said it did not want. An `external` bucket's
+/// backend is somebody else's S3 and may implement any subset of the four, so "the backend
+/// decides" is not a contract this gateway can offer at all.
+///
+/// So the backend gets the first word — it already has the object, and a `304` it answers
+/// costs nothing — and the gateway the last, over the validators the response itself
+/// carries. No extra round trip: the ETag and `Last-Modified` needed to judge the condition
+/// are in the response that just arrived.
+///
+/// The cost is in the case that fails: on a `GetObject` the backend has by then begun
+/// sending a body that is dropped. That is one wasted transfer on a request the client
+/// asked to be refused, against one unconditional extra `HEAD` on *every* conditional read
+/// if the check ran first instead.
+///
+/// A response that is neither the object nor a `304` is left alone: an error has already
+/// decided the request, and a `404` must not become a `412`.
+fn screen_conditional_read(
+    operation: Operation,
+    conditions: &axum::http::HeaderMap,
+    response: Response,
+) -> Result<Response, GatewayError> {
+    use axum::http::header::{ETAG, LAST_MODIFIED};
+    use axum::http::StatusCode;
+
+    if conditions.is_empty() || !matches!(operation, Operation::GetObject | Operation::HeadObject) {
+        return Ok(response);
+    }
+    let not_modified = response.status() == StatusCode::NOT_MODIFIED;
+    if !response.status().is_success() && !not_modified {
+        return Ok(response);
+    }
+
+    let header = |name: axum::http::HeaderName| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+    // Without an ETag there is nothing to compare an entity-tag with, and guessing would
+    // turn a backend that reports no validator into a `412` on every conditional read.
+    // After [`withhold_outranked_conditions`] the only response that reaches here without
+    // one is a backend's own `304` over a condition nothing outranked — which is the
+    // answer, and is passed through as the backend composed it.
+    let Some(etag) = header(ETAG) else {
+        return Ok(response);
+    };
+    let last_modified = header(LAST_MODIFIED)
+        .as_deref()
+        .and_then(epoch_seconds_from_http_date);
+
+    match conditional::evaluate_read(conditions, &etag, last_modified) {
+        Precondition::Failed => Err(GatewayError::PreconditionFailed),
+        // Either the response is the object and may be passed on, or the backend already
+        // answered `304` over a validator it can see and this gateway cannot — in which
+        // case its answer stands, there being no body left here to serve instead.
+        Precondition::Serve => Ok(response),
+        Precondition::NotModified if not_modified => Ok(response),
+        Precondition::NotModified => {
+            let mut stripped = Response::new(Body::empty());
+            *stripped.status_mut() = StatusCode::NOT_MODIFIED;
+            for name in [ETAG, LAST_MODIFIED] {
+                if let Some(value) = response.headers().get(&name) {
+                    stripped.headers_mut().insert(name, value.clone());
+                }
+            }
+            Ok(stripped)
+        }
+    }
 }
 
 /// Make a plaintext read conditional on the ETag its `?versionId=` was verified against.
@@ -721,6 +862,13 @@ fn version_qualified(operation: Operation) -> bool {
 ///
 /// `x-amz-delete-marker` is never sent, because this product has no delete markers to
 /// report (ADR-002 §1.2).
+///
+/// A `304` counts as a response that names an object, which is why the gate below is not
+/// `is_success()` alone: AWS reports the version id on one, and §5 says *every* response
+/// naming one object of a lock-enabled bucket carries it — a conditional read that
+/// answered "the version you hold is still the one here" is exactly such a response. The
+/// object-lock headers are not reported on a `304`, because those describe the
+/// representation and a `304` carries none (RFC 9110 §15.4.5).
 async fn report_version_id(
     state: &AppState,
     bucket: &Bucket,
@@ -729,7 +877,9 @@ async fn report_version_id(
     known: Option<String>,
     response: Response,
 ) -> Result<Response, GatewayError> {
-    if !bucket.lock.enabled || !response.status().is_success() {
+    let reportable =
+        response.status().is_success() || response.status() == axum::http::StatusCode::NOT_MODIFIED;
+    if !bucket.lock.enabled || !reportable {
         return Ok(response);
     }
 
