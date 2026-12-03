@@ -244,6 +244,15 @@ impl ObjectIndex for PostgresControlPlane {
         bucket_id: &str,
         query: &ListQuery,
     ) -> Result<ListPage, GatewayError> {
+        // A client that asked for nothing gets nothing, and is told the listing is *not*
+        // truncated — the guard `list_versions` carries, for the same reason: there is no
+        // key to resume after when no entry was reported. Without it the first row trips
+        // the truncation branch while `resume` is still the caller's own cursor, and the
+        // client is handed back the token it just sent.
+        if query.max_keys == 0 {
+            return Ok(ListPage::default());
+        }
+
         let mut page = ListPage::default();
         let mut resume = query.after.clone();
         let mut counted = 0usize;

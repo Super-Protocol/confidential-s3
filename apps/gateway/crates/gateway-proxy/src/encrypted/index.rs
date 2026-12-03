@@ -229,6 +229,12 @@ pub trait ObjectIndex: Send + Sync {
         key: &str,
     ) -> Result<Option<String>, GatewayError>;
 
+    /// One page of a listing, in S3's key order.
+    ///
+    /// A `max_keys` of 0 is an empty page that is **not** truncated, as AWS answers
+    /// `MaxKeys=0`: a truncated page carries no cursor when it reported no entry, so a
+    /// client paging until `IsTruncated` is false would page forever. Stated here because
+    /// both implementations have to agree on it.
     async fn list_objects(
         &self,
         bucket_id: &str,
@@ -452,6 +458,13 @@ impl ObjectIndex for InMemoryObjectIndex {
         bucket_id: &str,
         query: &ListQuery,
     ) -> Result<ListPage, GatewayError> {
+        // A client that asked for nothing gets nothing, and is told the listing is *not*
+        // truncated — the guard `list_versions` carries, for the same reason: there is no
+        // key to resume after when no entry was reported.
+        if query.max_keys == 0 {
+            return Ok(ListPage::default());
+        }
+
         let objects = self.objects.lock().expect("poisoned");
         // BTreeMap orders String by bytes, which is the order S3 lists in.
         let mut keys: Vec<&IndexedObject> = objects
@@ -654,5 +667,65 @@ mod tests {
             q.common_prefix_of("2026-09-12.log").as_deref(),
             Some("2026-")
         );
+    }
+
+    fn indexed(key: &str) -> IndexedObject {
+        IndexedObject {
+            object_key: key.into(),
+            backend_key: format!("__swarm_encrypted/{key}"),
+            size: 1,
+            content_type: None,
+            etag: "\"deadbeef\"".into(),
+            layout: ObjectLayout::single(4096, 1),
+            wrapped_dek: "wrapped".into(),
+            user_metadata: BTreeMap::new(),
+            last_modified: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_of_nothing_is_not_truncated() {
+        let index = InMemoryObjectIndex::new();
+        for key in ["a", "b"] {
+            index.put_object("vault", &indexed(key)).await.unwrap();
+        }
+
+        // A truncated empty page carries no cursor to resume after, so a client paging
+        // until `IsTruncated` is false never terminates. `max_keys` of 0 is the one query
+        // that can produce one, and it asked for nothing. The SQL store answers the same
+        // way — `gateway-store/tests/object_index.rs` pins its half.
+        let page = index
+            .list_objects(
+                "vault",
+                &ListQuery {
+                    max_keys: 0,
+                    ..query("", None)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(page.objects.is_empty());
+        assert!(page.common_prefixes.is_empty());
+        assert!(!page.is_truncated);
+        assert_eq!(page.next, None);
+
+        // And a resumed one must not hand back the cursor it was given: that is the token
+        // the client would send again, forever.
+        let resumed = index
+            .list_objects(
+                "vault",
+                &ListQuery {
+                    max_keys: 0,
+                    after: Some(ListCursor {
+                        key: "a".into(),
+                        skip_prefix: false,
+                    }),
+                    ..query("", None)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!resumed.is_truncated);
+        assert_eq!(resumed.next, None);
     }
 }
