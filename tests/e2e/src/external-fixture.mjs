@@ -48,4 +48,33 @@ export const EXTERNAL_BUCKETS = [
     backendBucket: 'tenant-sealed',
     createdAt: '2026-09-07T16:00:00Z',
   },
+  {
+    /**
+     * `external` with Object Lock on (ADR-002 §9, §10). The weakest of the three modes
+     * for this feature — the guarantee rests on the gateway being the only path to the
+     * backend — and the one a customer is most likely to pick, so the enforcement suite
+     * runs against it rather than only against the strong cases.
+     */
+    id: 'c0000000-0000-4000-8000-000000000004',
+    workspace: WORKSPACE,
+    name: 'outsourced-vault',
+    mode: 'external',
+    backStorageId: 'd0000000-0000-4000-8000-000000000001',
+    backendBucket: 'tenant-vault',
+    objectLockEnabled: true,
+    maxRetentionDays: 365,
+    createdAt: '2026-09-08T17:00:00Z',
+  },
+  {
+    /** The same, in the mode where the gateway seals what it stores. */
+    id: 'c0000000-0000-4000-8000-000000000005',
+    workspace: WORKSPACE,
+    name: 'sealed-vault',
+    mode: 'external_encrypted',
+    backStorageId: 'd0000000-0000-4000-8000-000000000001',
+    backendBucket: 'tenant-sealed-vault',
+    objectLockEnabled: true,
+    maxRetentionDays: 365,
+    createdAt: '2026-09-09T18:00:00Z',
+  },
 ];

@@ -223,17 +223,70 @@ The client-visible consequence, which the console must not imply otherwise: **se
 then verify what it protects.** That is the only sequence that is safe against a concurrent
 writer on a plaintext bucket.
 
-#### What is not enforced yet
+#### What refuses a write, and where it is decided
 
-`DeleteObjects` (`POST /{bucket}?delete`) is **not** checked against a lock, on any mode —
-so `aws s3 rm --recursive` deletes locked objects today. Neither is the
-`x-amz-bypass-governance-retention` relaxation of a `GOVERNANCE` lock implemented, which
-means a `GOVERNANCE` object is currently refused as strictly as a `COMPLIANCE` one on the
-paths that *are* checked. Both are SUP-993; this section exists so that the gap is written
-down somewhere a reader of this file will find it rather than discovered.
+One gate, in front of all three modes: `refuse_protected_write` in
+`crates/gateway/src/server.rs`, before the backend is resolved and before any
+mode-specific write path, so no route is a second way around the check. The exception is
+`DeleteObjects`, whose answer is per key rather than per request — see below.
 
-The paths that are checked: `PutObject`, `CreateMultipartUpload`,
-`CompleteMultipartUpload` and `DeleteObject`.
+| Operation | `internal` / `external` | `external_encrypted` |
+| --- | --- | --- |
+| `PutObject` | the gate, immediately before the forward | inside the index transaction |
+| `DeleteObject` | the gate | inside the index transaction |
+| `CreateMultipartUpload` | the gate | the gate, **advisory** |
+| `CompleteMultipartUpload` | the gate | inside the index transaction |
+| `DeleteObjects` | per key, `bulk_delete` | per key, in the index transaction |
+
+`CreateMultipartUpload` on an encrypted bucket is the one advisory check in the feature,
+and deliberately so: it has no commit point to be atomic with, and its purpose is to fail
+before a client streams gigabytes into a key the completion will refuse anyway. The
+authoritative refusal is the completion's transaction.
+
+`x-amz-bypass-governance-retention` is decided once per request, in the same place: the
+header alone is nothing, the `lock_bypass` grant alone is nothing, and the header without
+the grant is `403 AccessDenied` **whatever the object's lock turns out to be** — refusing
+it only where it would have mattered would make sending it a way to ask which objects are
+under a `GOVERNANCE` retention. Neither half, nor both, reaches a `COMPLIANCE` retention
+or a legal hold.
+
+#### `DeleteObjects` costs a round trip per key when it refuses one
+
+ADR-002 §6 answers a locked key with an `<Error>` inside an otherwise successful `200` and
+deletes the rest, which is what an SDK removing a prefix expects. A forwarded batch cannot
+carry that answer, so on a lock-enabled **plaintext** bucket the shape depends on what the
+locks say:
+
+- **nothing refused** — the batch is forwarded exactly as it arrived, one request, and the
+  backend's own `DeleteResult` is the answer. This is the ordinary case and it costs
+  nothing extra;
+- **something refused** — the surviving keys are deleted one signed `DELETE` at a time and
+  the document is composed by the gateway. Only a client that tried to delete locked bytes
+  reaches this. Rewriting the request body instead would mean re-deriving its payload hash
+  and `Content-MD5` and then splicing refusals into whatever the backend answered, which
+  is more machinery than an error path earns.
+
+One consequence of reading the batch at all: a `Delete` document sent as signed
+`aws-chunked` is refused with `501 NotImplemented` on a lock-enabled bucket, because the
+bytes are chunk framing rather than XML and decoding them here would mean re-running the
+chunk-signature chain outside the path that owns it. No SDK sends one that way — chunked
+signing is for streamed uploads — and a bucket without locking still forwards it
+untouched.
+
+#### The alias an `external` lock could be deleted around
+
+ADR-002 §9 rests the `external` and `external_encrypted` guarantee on one sentence: *the
+gateway is the only path to the backend*. A second bucket over the same
+`(back_storage_id, backend_bucket)` **without** the lock flag breaks that sentence from
+inside: the gateway would delete a locked object through the other name with nothing but
+`delete` — no bypass header, no `lock_bypass` — because the request never names the bucket
+whose refusals would have applied.
+
+The fix is in the control plane, not here: `BucketsService.create` refuses to create a
+bucket over a backend bucket a lock-enabled one already owns, and refuses the reverse
+ordering too, naming the bucket it collides with. Two buckets over one backend bucket when
+neither has locking stay allowed. Re-pointing an existing bucket needs no check because
+there is no way to do it.
 
 Two more rough edges worth knowing about rather than discovering:
 

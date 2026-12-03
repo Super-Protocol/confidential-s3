@@ -43,7 +43,7 @@ use http::request::Parts;
 use http::StatusCode;
 use md5::{Digest as _, Md5};
 
-use gateway_core::object_lock::ObjectLock;
+use gateway_core::object_lock::{Bypass, ObjectLock};
 use gateway_core::{http_date_from_iso8601, Bucket, GatewayError, Operation};
 use gateway_crypto::{
     decrypting_stream, encrypting_stream, opaque_backend_key, parse_range, part_cipher_len,
@@ -51,6 +51,7 @@ use gateway_crypto::{
 };
 
 use crate::backend::ResolvedBackend;
+use crate::bulk_delete::MAX_DELETE_KEYS;
 use crate::chunked_body::verified_empty_stream;
 
 use aws_chunked::{plaintext_of, Plaintext};
@@ -65,8 +66,6 @@ use xml::{DeleteOutcome, KeyEncoding};
 
 /// S3's default and maximum page size for a listing.
 const DEFAULT_MAX_KEYS: usize = 1000;
-/// The largest `DeleteObjects` request S3 accepts.
-const MAX_DELETE_KEYS: usize = 1000;
 /// A `Delete` or `CompleteMultipartUpload` body past this is not a real request.
 const MAX_REQUEST_DOCUMENT: usize = 2 * 1024 * 1024;
 
@@ -98,6 +97,11 @@ pub struct EncryptedRequest<'a> {
     /// the *same* transaction as the index commit, which is what closes the race on this
     /// mode. `None` on a bucket without locking, and on every read.
     pub requested_lock: Option<ObjectLock>,
+    /// Whether this caller asked to bypass a `GOVERNANCE` retention and is allowed to
+    /// (ADR-002 §4). Decided by the pipeline, which owns both halves — the header and the
+    /// `lock_bypass` grant — and carried in so that the transaction deciding the refusal
+    /// knows what this caller may relax. Never a legal hold, whatever it says.
+    pub bypass: Bypass,
 }
 
 /// The request without its body.
@@ -113,6 +117,7 @@ struct Context<'a> {
     key: &'a str,
     signed_chunks: Option<&'a SignedChunkedPayload>,
     requested_lock: Option<ObjectLock>,
+    bypass: Bypass,
 }
 
 impl<'a> EncryptedRequest<'a> {
@@ -125,6 +130,7 @@ impl<'a> EncryptedRequest<'a> {
                 key: self.key,
                 signed_chunks: self.signed_chunks,
                 requested_lock: self.requested_lock,
+                bypass: self.bypass,
             },
             self.body,
         )
@@ -346,7 +352,7 @@ impl EncryptedGateway {
         let orphan = if ctx.bucket.lock.enabled {
             match self
                 .index
-                .delete_object_if_unlocked(&ctx.bucket.id, ctx.key, now_epoch())
+                .delete_object_if_unlocked(&ctx.bucket.id, ctx.key, ctx.bypass, now_epoch())
                 .await?
             {
                 IndexedDelete::Deleted(orphan) => orphan,
@@ -381,13 +387,45 @@ impl EncryptedGateway {
             )));
         }
 
+        let now = now_epoch();
         let mut outcomes = Vec::with_capacity(parsed.keys.len());
         for key in parsed.keys {
-            match self.index.delete_object(&ctx.bucket.id, &key).await {
-                Ok(orphan) => {
+            // Per key, through the same transaction a single `DeleteObject` takes: the
+            // batch is a thousand independent deletes as far as a lock is concerned, and
+            // one of them being refused is reported in its own `<Error>` rather than
+            // failing the other nine hundred and ninety-nine (ADR-002 §6). That is what
+            // an SDK deleting a prefix expects, and the reason `aws s3 rm --recursive`
+            // over a vault bucket now leaves the locked objects standing instead of
+            // taking them.
+            let deleted = if ctx.bucket.lock.enabled {
+                self.index
+                    .delete_object_if_unlocked(&ctx.bucket.id, &key, ctx.bypass, now)
+                    .await
+                    .map(|outcome| match outcome {
+                        IndexedDelete::Deleted(orphan) => Some(orphan),
+                        IndexedDelete::Protected => None,
+                    })
+            } else {
+                self.index
+                    .delete_object(&ctx.bucket.id, &key)
+                    .await
+                    .map(Some)
+            };
+
+            match deleted {
+                Ok(Some(orphan)) => {
                     self.forget_ciphertext(ctx.backend, orphan).await;
                     outcomes.push(DeleteOutcome::Deleted(key));
                 }
+                // ADR-002 §6 and §7: `200` on the batch, `AccessDenied` on the key, with
+                // the same opaque message a refused single delete carries — the batch
+                // must not become a probe for which keys are locked and which are merely
+                // absent.
+                Ok(None) => outcomes.push(DeleteOutcome::Failed {
+                    key,
+                    code: "AccessDenied",
+                    message: "Access Denied".into(),
+                }),
                 // One key failing does not fail the batch: S3 reports per key, and a
                 // client that got a blanket 500 could not tell what was deleted.
                 Err(err) => {
@@ -800,7 +838,13 @@ impl EncryptedGateway {
 
         match self
             .index
-            .put_object_if_unlocked(&ctx.bucket.id, object, ctx.requested_lock, now_epoch())
+            .put_object_if_unlocked(
+                &ctx.bucket.id,
+                object,
+                ctx.requested_lock,
+                ctx.bypass,
+                now_epoch(),
+            )
             .await?
         {
             PutOutcome::Written(replaced) => {

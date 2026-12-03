@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, QueryFailedError, Repository } from 'typeorm';
+import { type EntityManager, In, QueryFailedError, Repository } from 'typeorm';
 import type { Principal } from '../auth/principal';
 import { SecretsService } from '../crypto/secrets.service';
 import { BackStorage, Bucket, EncryptedObject, ObjectLockRule } from '../db/entities';
@@ -9,6 +9,13 @@ import { type BucketView, toBucketView } from './bucket.view';
 import type { CreateBucketDto, DefaultRetentionDto, UpdateBucketObjectLockDto } from './dto/bucket.dto';
 
 const UNIQUE_VIOLATION = '23505';
+/**
+ * Advisory-lock namespace for "one backend bucket, one owner" (see
+ * {@link BucketsService.assertBackendNotAliased}). Its own number, so it cannot collide
+ * with the gateway's per-object lock namespace in the same database.
+ */
+const BACKEND_LOCK_NAMESPACE = 0x424b4231; // "BKB1"
+
 /** `object_retention` references `buckets` with RESTRICT, so a live lock surfaces here. */
 const FK_VIOLATION = '23503';
 const KEK_BYTES = 32;
@@ -66,6 +73,8 @@ export class BucketsService {
     // has to delete rather than fix.
     try {
       return await this.buckets.manager.transaction(async (tx) => {
+        await this.assertBackendNotAliased(tx, backend, objectLockEnabled);
+
         const bucket = await tx.save(
           tx.create(Bucket, {
             workspaceId: principal.workspaceId,
@@ -246,6 +255,61 @@ export class BucketsService {
       }
       throw error;
     }
+  }
+
+  /**
+   * Refuse a second bucket over a backend bucket that a lock-enabled one already owns.
+   *
+   * ADR-002 §9 rests the `external` and `external_encrypted` guarantee on one sentence:
+   * *the gateway is the only path to the backend*. Nothing in that sentence survives a
+   * second bucket pointing at the same `(back_storage_id, backend_bucket)` without the
+   * lock flag — the gateway would then delete a locked object through the other name,
+   * with nothing but `delete`, no bypass header and no `lock_bypass`, because the request
+   * never names the bucket whose refusals would have applied. The lock would be real and
+   * aliasable, which is worse than not offering it.
+   *
+   * Both orderings are refused, and for the same reason rather than for symmetry's sake:
+   * a plain bucket created over a locked one's backend is the hole, and a locked bucket
+   * created over a plain one's backend is a lock that was aliasable from the moment it
+   * existed.
+   *
+   * Two buckets over one backend bucket when *neither* has locking stay allowed. That
+   * has always worked, it promises nothing this check is defending, and taking it away
+   * would break deployments for a guarantee they never asked for.
+   *
+   * The advisory lock is what makes the check hold under concurrency: the read and the
+   * insert are in one transaction, but two transactions reading before either inserts
+   * would both pass. It is keyed by the backend bucket rather than taken globally, so
+   * creations against different backends do not serialize behind one another.
+   *
+   * Re-pointing an existing bucket needs no check because there is no way to do it:
+   * `backStorageId` and `backendBucket` are set at creation and no endpoint updates them
+   * (ADR-001 §3 — the mode and its backend are the bucket).
+   */
+  private async assertBackendNotAliased(
+    tx: EntityManager,
+    backend: Partial<Bucket>,
+    objectLockEnabled: boolean,
+  ): Promise<void> {
+    const { backStorageId, backendBucket } = backend;
+    if (!backStorageId || !backendBucket) return;
+
+    await tx.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [
+      BACKEND_LOCK_NAMESPACE,
+      `${backStorageId}/${backendBucket}`,
+    ]);
+
+    const neighbours = await tx.find(Bucket, { where: { backStorageId, backendBucket } });
+    const collision = objectLockEnabled ? neighbours[0] : neighbours.find((bucket) => bucket.objectLockEnabled);
+    if (!collision) return;
+
+    // Which bucket it collides with, by name, because an existing deployment may already
+    // have such a pair and "refused" on its own leaves the operator nothing to act on.
+    throw new ConflictException(
+      collision.objectLockEnabled
+        ? `bucket "${collision.name}" already serves "${backendBucket}" on this backend with Object Lock enabled; a second bucket over the same backend bucket would be a way around its retentions`
+        : `bucket "${collision.name}" already serves "${backendBucket}" on this backend without Object Lock; an Object Lock bucket over the same backend bucket would be a lock that bucket could delete around`,
+    );
   }
 
   private async require(principal: Principal, id: string): Promise<Bucket> {

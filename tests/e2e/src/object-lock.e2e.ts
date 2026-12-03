@@ -6,7 +6,8 @@
  * verb is authorized against its own action, the ceiling refuses what it must, and a bucket
  * created without locking is untouched. Refusing a write or a delete over a protected
  * object across every path of §6 — `DeleteObjects` per-key errors, multipart at `Create`
- * and again at `Complete`, the bypass relaxation — is the sibling issue's surface.
+ * and again at `Complete`, the bypass relaxation — is `object-lock-enforcement.e2e.ts`,
+ * which runs against one lock-enabled bucket per mode.
  *
  * The SDK is the point of running this at all. `PutObjectRetention` and friends are
  * modelled commands with their own XML and their own required headers, so "the gateway

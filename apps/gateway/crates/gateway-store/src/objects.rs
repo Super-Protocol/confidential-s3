@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use sqlx::postgres::PgRow;
 use sqlx::Row;
 
-use gateway_core::object_lock::ObjectLock;
+use gateway_core::object_lock::{Bypass, ObjectLock};
 use gateway_core::sealed::{open, SealPurpose};
 use gateway_core::GatewayError;
 use gateway_crypto::{BucketKek, ObjectLayout};
@@ -133,13 +133,14 @@ impl ObjectIndex for PostgresControlPlane {
         bucket_id: &str,
         object: &IndexedObject,
         lock: Option<ObjectLock>,
+        bypass: Bypass,
         now: i64,
     ) -> Result<PutOutcome, GatewayError> {
         let mut tx = self.pool.begin().await.map_err(store_error)?;
         self.lock_key(&mut tx, bucket_id, &object.object_key)
             .await?;
 
-        if is_protected(&mut tx, bucket_id, &object.object_key, now).await? {
+        if is_protected(&mut tx, bucket_id, &object.object_key, bypass, now).await? {
             // Roll back rather than commit an empty transaction, and release the lock.
             tx.rollback().await.map_err(store_error)?;
             return Ok(PutOutcome::Protected);
@@ -171,12 +172,13 @@ impl ObjectIndex for PostgresControlPlane {
         &self,
         bucket_id: &str,
         key: &str,
+        bypass: Bypass,
         now: i64,
     ) -> Result<IndexedDelete, GatewayError> {
         let mut tx = self.pool.begin().await.map_err(store_error)?;
         self.lock_key(&mut tx, bucket_id, key).await?;
 
-        if is_protected(&mut tx, bucket_id, key, now).await? {
+        if is_protected(&mut tx, bucket_id, key, bypass, now).await? {
             tx.rollback().await.map_err(store_error)?;
             return Ok(IndexedDelete::Protected);
         }

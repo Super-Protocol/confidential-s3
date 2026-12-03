@@ -127,7 +127,18 @@ describe('ListBuckets', () => {
     // to hide it. `sealed` is here too — it is a bucket the user created, and the 501 its
     // objects answer with is about the mode being unimplemented, not about access.
     expect(names).toEqual(
-      ['archive', 'photos', 'vault', EXTERNAL.adopted.name, EXTERNAL.outsourced.name, EXTERNAL.sealed.name].sort(),
+      [
+        'archive',
+        'photos',
+        'vault',
+        EXTERNAL.adopted.name,
+        EXTERNAL.outsourced.name,
+        EXTERNAL.sealed.name,
+        // The lock-enabled external pair, one per mode, that the enforcement suite runs
+        // against (ADR-002 §9).
+        EXTERNAL['outsourced-vault'].name,
+        EXTERNAL['sealed-vault'].name,
+      ].sort(),
     );
     // `ungranted` is in the workspace but granted to nobody.
     expect(names).not.toContain('ungranted');

@@ -29,9 +29,24 @@ export const SEED = {
 
 /** The external buckets, seeded by `bootstrap-external.mjs` from the shared fixture. */
 export const EXTERNAL = Object.fromEntries(EXTERNAL_BUCKETS.map((bucket) => [bucket.name, bucket])) as Record<
-  'outsourced' | 'adopted' | 'sealed',
+  'outsourced' | 'adopted' | 'sealed' | 'outsourced-vault' | 'sealed-vault',
   (typeof EXTERNAL_BUCKETS)[number]
 >;
+
+/**
+ * The lock-enabled buckets, one per bucket mode (ADR-002 §9).
+ *
+ * The enforcement suite runs over this list for the same reason the CRUD suite runs over
+ * {@link SERVED_BUCKETS}: a refusal that holds on `internal` and not on `external` is the
+ * feature not working, and the only way to know is to ask all three the same questions.
+ * `external_encrypted` is the one whose refusal is *inside* the index transaction rather
+ * than before the forward, so it is the one most likely to drift.
+ */
+export const LOCK_BUCKETS = [
+  { mode: 'internal', bucket: 'vault' },
+  { mode: 'external', bucket: 'outsourced-vault' },
+  { mode: 'external-encrypted', bucket: 'sealed-vault' },
+] as const;
 
 /**
  * The buckets the object API is exercised against, one per mode.
@@ -78,6 +93,12 @@ export const ACCOUNTS = {
   broken: { id: '77777777-7777-4777-8777-777777777777', salt: 'salt-broken' },
   /** Confined in advanced mode by the tenant's own Rego; full grants on `photos`. */
   advanced: { id: '88888888-8888-4888-8888-888888888888', salt: 'salt-advanced' },
+  /**
+   * Everything the full account has on the three lock buckets **except** `lock_bypass`.
+   * The control for every bypass case: it may write, delete and set locks, and still
+   * cannot relax a GOVERNANCE retention (ADR-002 §4).
+   */
+  vaultWriter: { id: '12121212-1212-4212-8212-121212121212', salt: 'salt-vault-writer' },
 } as const;
 
 /** The digest the confined accounts' policies name, as `seed.sql` writes it. */

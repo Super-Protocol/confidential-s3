@@ -282,6 +282,100 @@ describe('back storages and buckets', () => {
         .expect(400);
     });
 
+    it('refuses a second bucket over a backend bucket a lock-enabled one already owns', async () => {
+      // ADR-002 §9 rests the external modes' guarantee on "the gateway is the only path
+      // to the backend". A second, non-lock bucket over the same (backStorageId,
+      // backendBucket) is a second path *through the gateway*: a plain `delete` on that
+      // name erases a locked object, with no bypass header and no lock_bypass, because
+      // the request never names the bucket whose refusals would have applied.
+      const { body: storage } = await registerStorage();
+
+      const { body: locked } = await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({
+          name: 'sealed-vault',
+          mode: 'external',
+          backStorageId: storage.id,
+          backendBucket: 'shared',
+          objectLockEnabled: true,
+        })
+        .expect(201);
+
+      const alias = await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({ name: 'alias', mode: 'external', backStorageId: storage.id, backendBucket: 'shared' })
+        .expect(409);
+      // The message names the bucket it collides with: an existing deployment may already
+      // have such a pair, and "refused" on its own leaves the operator nothing to act on.
+      expect(alias.body.message).toContain(locked.name);
+
+      // The encrypted mode is no different — the backend sees ciphertext, but the gateway
+      // deleting through a second name does not care what the bytes look like.
+      const encrypted = await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({ name: 'alias-sealed', mode: 'external_encrypted', backStorageId: storage.id, backendBucket: 'shared' })
+        .expect(409);
+      expect(encrypted.body.message).toContain(locked.name);
+
+      // Another backend bucket on the same backend is untouched: the collision is over
+      // the pair, not over the registration.
+      await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({ name: 'elsewhere', mode: 'external', backStorageId: storage.id, backendBucket: 'other' })
+        .expect(201);
+    });
+
+    it('refuses the other ordering too, and leaves two plain buckets alone', async () => {
+      // A locked bucket created over a backend bucket a plain one already uses is a lock
+      // that was aliasable from the moment it existed, which is the same hole discovered
+      // from the other end.
+      const { body: storage } = await registerStorage();
+
+      const { body: plain } = await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({ name: 'plain-first', mode: 'external', backStorageId: storage.id, backendBucket: 'shared' })
+        .expect(201);
+
+      const refused = await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({
+          name: 'vault-second',
+          mode: 'external',
+          backStorageId: storage.id,
+          backendBucket: 'shared',
+          objectLockEnabled: true,
+        })
+        .expect(409);
+      expect(refused.body.message).toContain(plain.name);
+
+      // And the refusal is about Object Lock, not about sharing a backend bucket: two
+      // plain buckets over one have always worked and promise nothing this defends.
+      await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({ name: 'plain-second', mode: 'external', backStorageId: storage.id, backendBucket: 'shared' })
+        .expect(201);
+
+      // Nothing was left behind by either refusal.
+      const names = (await harness.http().get('/api/buckets').set(asMember()).expect(200)).body.map(
+        (bucket: { name: string }) => bucket.name,
+      );
+      expect(names.sort()).toEqual(['plain-first', 'plain-second']);
+    });
+
     it('raises the retention ceiling but never lowers it', async () => {
       // ADR-002 §6.1, enforced here and not only in the console: lowering the ceiling
       // would be a way to shorten locks already in force, which is the one thing a
