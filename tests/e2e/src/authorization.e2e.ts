@@ -127,7 +127,7 @@ describe('ListBuckets', () => {
     // to hide it. `sealed` is here too — it is a bucket the user created, and the 501 its
     // objects answer with is about the mode being unimplemented, not about access.
     expect(names).toEqual(
-      ['archive', 'photos', EXTERNAL.adopted.name, EXTERNAL.outsourced.name, EXTERNAL.sealed.name].sort(),
+      ['archive', 'photos', 'vault', EXTERNAL.adopted.name, EXTERNAL.outsourced.name, EXTERNAL.sealed.name].sort(),
     );
     // `ungranted` is in the workspace but granted to nobody.
     expect(names).not.toContain('ungranted');
@@ -135,8 +135,10 @@ describe('ListBuckets', () => {
 
   it('narrows the listing to the grants of the account asking', async () => {
     const listed = await readonly.send(new ListBucketsCommand({}));
-    // `salt-readonly` holds read/list on `photos` and on `outsourced`, and nothing else.
-    expect(listed.Buckets?.map((b) => b.Name).sort()).toEqual([EXTERNAL.outsourced.name, 'photos'].sort());
+    // `salt-readonly` holds read/list on `photos` and `outsourced`, and read/write/list on
+    // `vault` — but no lock action on any of them, which is what makes it the control for
+    // the Object Lock refusals.
+    expect(listed.Buckets?.map((b) => b.Name).sort()).toEqual([EXTERNAL.outsourced.name, 'photos', 'vault'].sort());
   });
 
   it('returns an empty listing rather than an error for a credential with no grants', async () => {

@@ -27,6 +27,22 @@
 //! calls for a denial on fetch failure whenever a policy is set, while an unconfined
 //! account is an ordinary S3 credential that never consults the evidence service and
 //! must not be taken down by its outage.
+//!
+//! ## Object Lock (ADR-002)
+//!
+//! Three places in the pipeline, all of them *after* step 4 so that nothing about a lock
+//! is decided before the caller is known to be allowed the operation at all:
+//!
+//! - the six lock verbs are served from the retention store at step 5, on every bucket
+//!   mode, because the lock is this deployment's record and no backend holds it;
+//! - the `x-amz-object-lock-*` headers on a write are honoured by the gateway and never
+//!   forwarded (D3), and setting one needs `lock_write` **in addition to** `write` —
+//!   otherwise the upload path would be a way around the lock grant;
+//! - the same headers come back on a read only to a caller holding `lock_read`, which is
+//!   a second policy decision on the same request rather than a different mechanism.
+//!
+//! Every lock action is decided by the same engine, against the same rules, as every other
+//! action. A caller's grants are never consulted anywhere else.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -41,14 +57,19 @@ use axum::Router;
 use gateway_auth::evidence::{EvidenceCache, HttpEvidenceClient};
 use gateway_auth::iam::{BucketStore, ServiceAccount};
 use gateway_auth::{AuthenticatedRequest, SigV4Authenticator};
+use gateway_core::object_lock::{
+    check_retention_ceiling, parse_lock_headers, require_signed_lock_headers, ObjectLock,
+    RequestedLock, HEADER_LEGAL_HOLD, HEADER_MODE, HEADER_RETAIN_UNTIL, NO_BUCKET_CONFIGURATION,
+};
 use gateway_core::xml::{list_all_my_buckets, BucketEntry};
 use gateway_core::{
     classify, Bucket, BucketMode, Decision, GatewayError, NormalizedRequest, Operation,
 };
+use gateway_core::{iso8601_from_epoch_seconds, PolicyAction};
 use gateway_policy::{PolicyEngine, PolicyStore, SubjectPolicy};
 use gateway_proxy::{
     proxy_to_backend, BackendResolver, BucketProvisioner, ControlPlaneBackendResolver,
-    EncryptedGateway, EncryptedRequest,
+    EncryptedGateway, EncryptedRequest, LockRequest, LockStore, ObjectIndex, ObjectLockGateway,
 };
 use gateway_store::{PostgresControlPlane, StoreConfig};
 
@@ -82,6 +103,8 @@ pub struct AppState {
     backends: Arc<dyn BackendResolver>,
     provisioner: Arc<BucketProvisioner>,
     encrypted: Arc<EncryptedGateway>,
+    locks: Arc<dyn LockStore>,
+    object_lock: Arc<ObjectLockGateway>,
     readiness: Arc<dyn Readiness>,
 }
 
@@ -94,6 +117,12 @@ pub struct AppStateParts {
     pub provisioner: Arc<BucketProvisioner>,
     /// Serves `external_encrypted` buckets, which cannot be proxied.
     pub encrypted: Arc<EncryptedGateway>,
+    /// The Object Lock retention store (ADR-002), read and written on every bucket mode.
+    pub locks: Arc<dyn LockStore>,
+    /// The object index, for the exists-test the two lock-creating verbs need on an
+    /// encrypted bucket. The same index [`Self::encrypted`] serves from — one authority on
+    /// what a bucket contains, not two.
+    pub index: Arc<dyn ObjectIndex>,
     pub readiness: Arc<dyn Readiness>,
 }
 
@@ -107,6 +136,11 @@ impl AppState {
             backends: parts.backends,
             provisioner: parts.provisioner,
             encrypted: parts.encrypted,
+            object_lock: Arc::new(ObjectLockGateway::new(
+                parts.locks.clone(),
+                parts.index.clone(),
+            )),
+            locks: parts.locks,
             readiness: parts.readiness,
         })
     }
@@ -163,6 +197,8 @@ pub async fn build_resolved(config: &ResolvedConfig) -> Result<Router, GatewayEr
             control_plane.clone(),
             config.encryption.chunk_size,
         )),
+        locks: control_plane.clone(),
+        index: control_plane.clone(),
         readiness: control_plane,
     })?;
 
@@ -259,7 +295,29 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
         )));
     }
 
-    // 6. Route, provision if need be, and serve.
+    // One instant for the whole request, so every comparison in it — a retain-until date,
+    // a ceiling, a protection test — agrees about when "now" was.
+    let now = now_epoch();
+
+    // Decoded only where something reads it: the encrypted path is keyed by the name the
+    // client means, and so is the retention store. On an `internal` or `external` bucket
+    // without locking nothing here consumes it, and decoding anyway would turn a key the
+    // re-sign path has always proxied — `%FF`, say — into a `400`, which is exactly the
+    // "byte-identical without the flag" promise broken for a key nobody asked about.
+    let decoded_key = if bucket.mode == BucketMode::ExternalEncrypted || bucket.lock.enabled {
+        decode_key(&key)?
+    } else {
+        String::new()
+    };
+
+    // 5a. Every lock header must be covered by the signature, whatever the operation.
+    //     Checked here rather than beside the parsing, because it has to hold for the
+    //     bypass header on a request that sets no lock at all.
+    require_signed_lock_headers(&parts.headers, |name| authed.request.header_is_signed(name))?;
+
+    // 6. Route and provision. Before the lock verbs, because the two that *create* a lock
+    //    have to know the object exists first, and on a plaintext bucket only the backend
+    //    can say.
     let backend = state.backends.resolve_backend(&bucket).await?;
     if bucket.mode == BucketMode::Internal {
         state.provisioner.ensure(&backend).await?;
@@ -274,10 +332,70 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
         "serving"
     );
 
+    // 6a. The six Object Lock verbs (ADR-002 §2) are answered from the retention store on
+    //     every bucket mode: the lock is this deployment's record, no backend holds it,
+    //     and on an encrypted bucket the backend does not even know the object's name.
+    if operation.is_object_lock() {
+        let bypass_granted = holds(
+            &state,
+            &authed,
+            &bucket,
+            &decoded_key,
+            PolicyAction::LockBypass,
+            &policy,
+        );
+        return state
+            .object_lock
+            .serve(LockRequest {
+                parts: &parts,
+                body: Body::new(body),
+                bucket: &bucket,
+                backend: Some(&backend),
+                key: &decoded_key,
+                encoded_key: &key,
+                operation,
+                bypass_granted,
+                now,
+            })
+            .await;
+    }
+
+    // 6b. The lock this write will carry: from its own headers, from the bucket's default
+    //     rule, or — for a completion — from the intent its `CreateMultipartUpload` left.
+    //     Resolved before anything is written, so a request whose lock cannot be honoured
+    //     never stores its bytes.
+    let upload_id = gateway_core::s3::param(&query, "uploadId");
+    let requested_lock = resolve_requested_lock(
+        &state,
+        &authed,
+        &bucket,
+        &decoded_key,
+        operation,
+        upload_id.as_deref(),
+        &parts.headers,
+        &policy,
+        now,
+    )
+    .await?;
+
+    // 6c. The retention check for the paths whose commit point the gateway does not own.
+    //
+    //     The one honest answer for `internal` and `external`: the backend write *is* the
+    //     commit and we do not own it, so the window between this check and the write
+    //     landing cannot be closed from here. It is narrowed to exactly that — the check
+    //     is the last thing before the bytes leave — and recorded as a known limitation in
+    //     `apps/gateway/README.md` rather than pretended away.
+    //
+    //     An encrypted bucket is deliberately absent: there the retention test, the index
+    //     commit and the lock write are one transaction under a per-key advisory lock, so
+    //     a check here would be a second authority over the same decision, with a race of
+    //     its own.
+    refuse_protected_write(&state, &bucket, &decoded_key, operation, now).await?;
+
     // An encrypted bucket has nothing on the backend to forward a request to: the names
     // there are opaque and the bytes are ciphertext. The gateway answers it instead.
-    if bucket.mode == BucketMode::ExternalEncrypted {
-        return state
+    let mut response = if bucket.mode == BucketMode::ExternalEncrypted {
+        state
             .encrypted
             .serve(EncryptedRequest {
                 parts: &parts,
@@ -286,23 +404,500 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
                 backend: &backend,
                 // Decoded: the index is keyed by the name the client means, while the
                 // re-sign path wants the encoded form its signature covered.
-                key: &decode_key(&key)?,
+                key: &decoded_key,
                 operation,
                 // The same chunk chain the re-sign path gets: an encrypted bucket
                 // verifies it too, and seals only what it has verified (SUP-129).
                 signed_chunks: authed.signed_chunks.as_ref(),
+                // Written inside the index transaction on this mode, which is what makes
+                // the commit and the lock one event.
+                requested_lock,
             })
-            .await;
+            .await?
+    } else {
+        proxy_to_backend(
+            parts.clone(),
+            Body::new(body),
+            &backend,
+            &key,
+            authed.signed_chunks.as_ref(),
+        )
+        .await?
+    };
+
+    // 7. The lock the write asked for, now that there is an object to attach it to, and
+    //    the lock an object already carries, for a reader allowed to see it.
+    response = record_requested_lock(
+        &state,
+        &bucket,
+        &decoded_key,
+        operation,
+        upload_id.as_deref(),
+        requested_lock,
+        response,
+    )
+    .await?;
+    report_lock_headers(
+        &state,
+        &authed,
+        &bucket,
+        &decoded_key,
+        operation,
+        &policy,
+        &mut response,
+    )
+    .await?;
+
+    Ok(response)
+}
+
+/// Refuse a write or a delete of an object under a retention or a legal hold.
+///
+/// **Scope.** This covers `PutObject`, `CreateMultipartUpload` and
+/// `CompleteMultipartUpload` on the two plaintext modes, and `DeleteObject` on all three.
+/// On an encrypted bucket the write paths are checked inside the index transaction
+/// instead — atomically, which a check here could not be.
+///
+/// `CreateMultipartUpload` is checked to fail fast before megabytes are uploaded, and
+/// `CompleteMultipartUpload` again because a lock can land while the upload is in flight;
+/// that is ADR-002 §6's pair, and it is here rather than in the sibling issue because this
+/// PR is what makes those two paths *write a lock row*, and a write that can downgrade a
+/// `COMPLIANCE` retention is this PR's damage to prevent.
+///
+/// What is still SUP-993's: `DeleteObjects` — which is unchecked on every mode, so
+/// `aws s3 rm --recursive` deletes locked objects today — and the
+/// `x-amz-bypass-governance-retention` relaxation of a `GOVERNANCE` lock. Until that
+/// lands, a `GOVERNANCE` object is refused as strictly as a `COMPLIANCE` one on the paths
+/// below, which is the safe direction, and `DeleteObjects` is open, which is not.
+async fn refuse_protected_write(
+    state: &AppState,
+    bucket: &Bucket,
+    key: &str,
+    operation: Operation,
+    now: i64,
+) -> Result<(), GatewayError> {
+    if !bucket.lock.enabled {
+        return Ok(());
     }
 
-    proxy_to_backend(
-        parts,
-        Body::new(body),
-        &backend,
-        &key,
-        authed.signed_chunks.as_ref(),
-    )
-    .await
+    let plaintext = bucket.mode != BucketMode::ExternalEncrypted;
+    let checked = match operation {
+        Operation::DeleteObject => plaintext,
+        Operation::PutObject
+        | Operation::CreateMultipartUpload
+        | Operation::CompleteMultipartUpload => plaintext,
+        _ => false,
+    };
+    if !checked {
+        return Ok(());
+    }
+
+    let protected = state
+        .locks
+        .object_lock(&bucket.id, key)
+        .await?
+        .is_some_and(|lock| lock.is_protected(now));
+
+    if protected {
+        // ADR-002 D2 and §7: with exactly one version, every delete is a permanent delete
+        // and an overwrite destroys the protected bytes just as surely — so both take
+        // AWS's permanent-delete answer, `403 AccessDenied`, opaque body and all.
+        return Err(GatewayError::Forbidden(format!(
+            "object lock: '{}' is under a retention or a legal hold",
+            key
+        )));
+    }
+    Ok(())
+}
+
+/// Whether this caller holds `action` on this object.
+///
+/// A second evaluation of the same rules by the same engine — never a second mechanism.
+/// ADR-002's three lock actions are independent of the four ordinary ones in both
+/// directions, so each has to be asked for separately.
+fn holds(
+    state: &AppState,
+    authed: &AuthenticatedRequest,
+    bucket: &Bucket,
+    key: &str,
+    action: PolicyAction,
+    policy: &SubjectPolicy,
+) -> bool {
+    let mut normalized = normalized_request(authed, bucket, key, Operation::GetObject);
+    normalized.action = action;
+    state.policy.decide(&normalized, policy) == Decision::Allow
+}
+
+/// The lock a write will carry (ADR-002 §4).
+///
+/// Everything that can refuse the request happens here, before a byte is written: the
+/// grant, the bucket's state, the values, and the bucket's retention ceiling. A write that
+/// stores its bytes and then fails to store the lock would be the defect this feature
+/// exists to fix, in a new place.
+///
+/// Three sources, in order of precedence: the request's own `x-amz-object-lock-*` headers;
+/// for a `CompleteMultipartUpload`, the intent its `CreateMultipartUpload` left behind; and
+/// the bucket's default retention rule, which applies only when the request states nothing
+/// of its own (§6).
+#[allow(clippy::too_many_arguments)]
+async fn resolve_requested_lock(
+    state: &AppState,
+    authed: &AuthenticatedRequest,
+    bucket: &Bucket,
+    key: &str,
+    operation: Operation,
+    upload_id: Option<&str>,
+    headers: &axum::http::HeaderMap,
+    policy: &SubjectPolicy,
+    now: i64,
+) -> Result<Option<ObjectLock>, GatewayError> {
+    // A completion carries no lock headers of its own: its lock was stated at `Create` and
+    // has been waiting as an intent, keyed by the upload id so it cannot be another
+    // upload's.
+    if operation == Operation::CompleteMultipartUpload {
+        if !bucket.lock.enabled {
+            return Ok(None);
+        }
+        let intent = match upload_id {
+            Some(upload_id) => {
+                state
+                    .locks
+                    .upload_intent(upload_id, &bucket.id, key)
+                    .await?
+            }
+            None => None,
+        };
+        return Ok(match intent {
+            Some(lock) => Some(lock),
+            // No intent: the upload stated no lock, so the bucket's default rule applies
+            // to the object the completion is about to create.
+            None => {
+                let rule = state.locks.default_retention(&bucket.id).await?;
+                let lock = ObjectLock::from_bucket_default(rule, now);
+                (!lock.is_empty()).then_some(lock)
+            }
+        });
+    }
+
+    if !matches!(
+        operation,
+        Operation::PutObject | Operation::CreateMultipartUpload
+    ) {
+        return Ok(None);
+    }
+
+    let requested = parse_lock_headers(headers, now)?;
+
+    // No lock headers, no locking on the bucket: the path every request took before
+    // ADR-002, and nothing below runs.
+    if requested.is_none() && !bucket.lock.enabled {
+        return Ok(None);
+    }
+
+    let Some(requested) = requested else {
+        // A lock-enabled bucket applies its default retention rule to a write that states
+        // nothing of its own. Read from the store rather than the cached bucket record,
+        // because `PUT ?object-lock` can have changed it since.
+        let rule = state.locks.default_retention(&bucket.id).await?;
+        let lock = ObjectLock::from_bucket_default(rule, now);
+        return Ok((!lock.is_empty()).then_some(lock));
+    };
+
+    // ADR-002 §4, and AWS's own wording: the headers are never ignored on a bucket that
+    // cannot honour them.
+    if !bucket.lock.enabled {
+        return Err(GatewayError::InvalidRequest(
+            NO_BUCKET_CONFIGURATION.to_string(),
+        ));
+    }
+
+    // In *addition to* `write`, which step 5 already checked. Without this the upload path
+    // would be a way around the `lock_write` grant, and a write-only credential could make
+    // a bucket's objects undeletable for decades.
+    if !holds(state, authed, bucket, key, PolicyAction::LockWrite, policy) {
+        return Err(GatewayError::Auth(format!(
+            "setting an object lock at upload time needs lock_write, which {} does not hold",
+            authed.service_account.id
+        )));
+    }
+
+    let lock = RequestedLock::resolve(requested);
+    if let Some((_, retain_until)) = lock.retention() {
+        check_retention_ceiling(retain_until, now, bucket.lock.max_retention_days)?;
+    }
+    Ok((!lock.is_empty()).then_some(lock))
+}
+
+/// Store the lock the write asked for, once the write itself has succeeded.
+///
+/// What happens where, and why it is not one branch:
+///
+/// - **encrypted `PutObject` / `CompleteMultipartUpload`** — nothing. The lock was written
+///   inside the index transaction, which is the only way the commit and the lock can be
+///   one event (ADR-002's race).
+/// - **plaintext `PutObject` / `CompleteMultipartUpload`** — write it now, refusing to
+///   replace a row that is still protected. The protection check already ran before the
+///   forward; this is the second half of it, at the moment the row is touched.
+/// - **`CreateMultipartUpload`** — record an intent against the upload id this response
+///   just minted, because the object does not exist yet and locking the key now would make
+///   the completion refuse its own upload.
+/// - **`AbortMultipartUpload`** — discard the intent, and only on a response that says the
+///   upload is actually gone. Without this an abandoned upload leaves its lock waiting for
+///   whoever completes that key next, which is how one caller's `COMPLIANCE` lands on
+///   another caller's bytes.
+///
+/// Takes and returns the response because two operations have to read their own body: a
+/// `CreateMultipartUpload` for the upload id, and a plaintext `CompleteMultipartUpload`
+/// for the `<Error>` document AWS can put inside a `200`.
+async fn record_requested_lock(
+    state: &AppState,
+    bucket: &Bucket,
+    key: &str,
+    operation: Operation,
+    upload_id: Option<&str>,
+    requested: Option<ObjectLock>,
+    response: Response,
+) -> Result<Response, GatewayError> {
+    if !bucket.lock.enabled {
+        return Ok(response);
+    }
+
+    // Only a response that says the upload is gone discards its intent, and only for the
+    // upload *and key* the request actually named. On any other status the upload is still
+    // there, so its lock has to still be waiting for it — a transient `503` on a genuine
+    // abort must not silently unlock the completion that follows.
+    if operation == Operation::AbortMultipartUpload {
+        if let (Some(upload_id), true) = (upload_id, response.status().is_success()) {
+            state
+                .locks
+                .discard_upload_intent(upload_id, &bucket.id, key)
+                .await?;
+        }
+        return Ok(response);
+    }
+
+    // A backend that refused the write has nothing to lock. 2xx only, so a 403 or a 404
+    // from the backend does not leave a lock over bytes that were never replaced.
+    if !response.status().is_success() {
+        return Ok(response);
+    }
+
+    match operation {
+        Operation::CreateMultipartUpload => {
+            let Some(lock) = requested else {
+                return Ok(response);
+            };
+            let (upload_id, response) = read_upload_id(response).await?;
+            state
+                .locks
+                .record_upload_intent(&upload_id, &bucket.id, key, lock)
+                .await?;
+            Ok(response)
+        }
+
+        // A delete leaves no object, so it must leave no lock row either. By here the row
+        // can only be an expired one — the check before the forward refused anything else
+        // — and an expired row outliving its object would make the *next* object at that
+        // key report a retention it was never written under. The encrypted path clears it
+        // inside the delete's own transaction.
+        Operation::DeleteObject if bucket.mode != BucketMode::ExternalEncrypted => {
+            state
+                .locks
+                .set_object_lock_if_unprotected(&bucket.id, key, ObjectLock::default(), now_epoch())
+                .await?;
+            Ok(response)
+        }
+
+        Operation::PutObject | Operation::CompleteMultipartUpload => {
+            // Already written, atomically, by the index transaction.
+            if bucket.mode == BucketMode::ExternalEncrypted {
+                if operation == Operation::CompleteMultipartUpload {
+                    if let Some(upload_id) = upload_id {
+                        state
+                            .locks
+                            .discard_upload_intent(upload_id, &bucket.id, key)
+                            .await?;
+                    }
+                }
+                return Ok(response);
+            }
+
+            // AWS can answer `CompleteMultipartUpload` with `200` and an `<Error>`
+            // document — a `200` that did not complete anything. Locking on it would put
+            // this upload's lock on whatever object happens to sit at that key, which on
+            // an `external` bucket may be someone else's. The body is small and already
+            // fully formed, so reading it is the same trick `read_upload_id` uses.
+            let response = if operation == Operation::CompleteMultipartUpload {
+                let (completed, response) = read_completion_outcome(response).await?;
+                if !completed {
+                    tracing::warn!(
+                        bucket = %bucket.id,
+                        %key,
+                        "the backend answered CompleteMultipartUpload with 200 and an \
+                         <Error> body, so no object lock was recorded"
+                    );
+                    return Ok(response);
+                }
+                response
+            } else {
+                response
+            };
+
+            let lock = requested.unwrap_or_default();
+            // Refusing here is defence in depth rather than the primary check: a blind
+            // upsert would let an ordinary write replace a `COMPLIANCE` retention running
+            // to 2036 with the bucket default's `GOVERNANCE` for a day.
+            //
+            // And the failure is reported as a `5xx`, not the `403` the pre-forward check
+            // uses, because by this point the backend has already replaced the bytes and
+            // consumed the upload. A `403` would tell the client nothing happened. This is
+            // reachable only through the plaintext window `apps/gateway/README.md` records
+            // as accepted — a retention that landed after the check and before the write.
+            if !state
+                .locks
+                .set_object_lock_if_unprotected(&bucket.id, key, lock, now_epoch())
+                .await?
+            {
+                tracing::error!(
+                    bucket = %bucket.id,
+                    %key,
+                    operation = operation.name(),
+                    "the write landed and its object lock was refused by a retention that \
+                     arrived after the pre-forward check; the object's existing lock is \
+                     unchanged"
+                );
+                // The intent goes either way: the upload it belonged to is consumed, so
+                // leaving it would hand this lock to the next completion on this key.
+                if operation == Operation::CompleteMultipartUpload {
+                    if let Some(upload_id) = upload_id {
+                        state
+                            .locks
+                            .discard_upload_intent(upload_id, &bucket.id, key)
+                            .await?;
+                    }
+                }
+                return Err(GatewayError::LockNotRecorded(key.to_string()));
+            }
+            if operation == Operation::CompleteMultipartUpload {
+                if let Some(upload_id) = upload_id {
+                    state
+                        .locks
+                        .discard_upload_intent(upload_id, &bucket.id, key)
+                        .await?;
+                }
+            }
+            Ok(response)
+        }
+
+        _ => Ok(response),
+    }
+}
+
+/// Whether a `CompleteMultipartUpload` response actually completed anything, and an
+/// equivalent response to hand on.
+///
+/// S3 streams this document after it has already answered `200`, so a failure half way
+/// through cannot change the status — it arrives as an `<Error>` element in the body
+/// instead. A client that ignores it gets a success for an object that was never created;
+/// a *gateway* that ignores it records a lock against whatever object is at that key.
+async fn read_completion_outcome(response: Response) -> Result<(bool, Response), GatewayError> {
+    const MAX_COMPLETE_RESPONSE: usize = 64 * 1024;
+
+    let (parts, body) = response.into_parts();
+    let bytes = gateway_proxy::encrypted::origin::collect(body, MAX_COMPLETE_RESPONSE).await?;
+    let completed = !std::str::from_utf8(&bytes).is_ok_and(|text| text.contains("<Error"));
+    Ok((completed, Response::from_parts(parts, Body::from(bytes))))
+}
+
+/// The upload id a `CreateMultipartUpload` response just minted, and an equivalent
+/// response to hand on.
+///
+/// The one place the data path buffers a body, and it is bounded by the document S3
+/// defines: an `InitiateMultipartUploadResult` is a handful of elements. Buffering is
+/// unavoidable — a plaintext bucket's upload id is the *backend's*, so the response is the
+/// only place it appears — and it happens only on a lock-enabled bucket for a request that
+/// actually asked for a lock.
+///
+/// A response whose id cannot be read fails the request rather than succeeding without the
+/// lock: answering `200` with nothing locked is precisely the defect ADR-002 was filed on.
+async fn read_upload_id(response: Response) -> Result<(String, Response), GatewayError> {
+    const MAX_CREATE_RESPONSE: usize = 64 * 1024;
+
+    let (parts, body) = response.into_parts();
+    let bytes = gateway_proxy::encrypted::origin::collect(body, MAX_CREATE_RESPONSE).await?;
+
+    let upload_id = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| {
+            let open = text.find("<UploadId>")? + "<UploadId>".len();
+            let close = text[open..].find("</UploadId>")? + open;
+            Some(text[open..close].trim().to_string())
+        })
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            GatewayError::Backend(
+                "the backend's CreateMultipartUpload response carried no upload id, so the \
+                 object lock this request asked for could not be recorded"
+                    .into(),
+            )
+        })?;
+
+    Ok((upload_id, Response::from_parts(parts, Body::from(bytes))))
+}
+
+/// ADR-002 §5: an object's lock headers come back on a read, to a caller holding
+/// `lock_read` and to nobody else.
+///
+/// Omitted rather than refused for a caller with `read` alone: a reader that may not
+/// inspect locks can still read bytes it was granted, and failing the GET would be worse.
+/// Emitting them to everyone would leak the retention schedule to a credential that was
+/// never granted it — a map of exactly which bytes cannot be touched, and until when.
+async fn report_lock_headers(
+    state: &AppState,
+    authed: &AuthenticatedRequest,
+    bucket: &Bucket,
+    key: &str,
+    operation: Operation,
+    policy: &SubjectPolicy,
+    response: &mut Response,
+) -> Result<(), GatewayError> {
+    if !bucket.lock.enabled
+        || !matches!(operation, Operation::GetObject | Operation::HeadObject)
+        || !response.status().is_success()
+        || !holds(state, authed, bucket, key, PolicyAction::LockRead, policy)
+    {
+        return Ok(());
+    }
+
+    let Some(lock) = state.locks.object_lock(&bucket.id, key).await? else {
+        return Ok(());
+    };
+
+    let mut set = |name: &'static str, value: String| {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&value) {
+            response
+                .headers_mut()
+                .insert(axum::http::HeaderName::from_static(name), value);
+        }
+    };
+    if let Some((mode, until)) = lock.retention() {
+        set(HEADER_MODE, mode.as_str().to_string());
+        set(HEADER_RETAIN_UNTIL, iso8601_from_epoch_seconds(until));
+    }
+    // Only when on: AWS omits the header for an object with no hold, and a client that
+    // sees `OFF` where AWS sends nothing has learned something about our storage model.
+    if lock.legal_hold {
+        set(HEADER_LEGAL_HOLD, "ON".to_string());
+    }
+    Ok(())
+}
+
+/// Seconds since the epoch.
+fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or_default()
 }
 
 /// The object key as the client means it, out of the percent-encoded form it arrived in.
@@ -435,7 +1030,7 @@ mod tests {
     use gateway_auth::sigv4::signature::{derive_secret_key, sign_s3_request, SigningParams};
     use gateway_core::BucketMode;
     use gateway_policy::{InMemoryPolicyStore, PolicyRule};
-    use gateway_proxy::{BackStorage, InMemoryBackStorages, InternalEngine};
+    use gateway_proxy::{BackStorage, InMemoryBackStorages, InMemoryLockStore, InternalEngine};
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
 
@@ -489,7 +1084,46 @@ mod tests {
                     .unwrap()
                     .push(format!("{} {}{}", req.method(), req.uri().path(), query));
                 k.lock().unwrap().push(signer_of(req.headers()));
-                "engine-ok"
+                // A `CreateMultipartUpload` answers the document S3 answers, because the
+                // gateway reads the upload id out of it to key the lock intent an
+                // ADR-002 §4 request asked for. `BACKEND_UPLOAD_ID` is the backend's own
+                // id, which is the point: on a plaintext bucket the gateway never chose it.
+                if query == "?uploads" || query == "?uploads=" {
+                    return (
+                        StatusCode::OK,
+                        format!(
+                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                             <InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key>\
+                             <UploadId>{BACKEND_UPLOAD_ID}</UploadId>\
+                             </InitiateMultipartUploadResult>"
+                        ),
+                    );
+                }
+                // The two shapes a lock test needs from a backend it cannot otherwise
+                // steer. A key under `refuse-abort/` answers `404 NoSuchUpload` to an
+                // abort, as a backend does for an upload that is not there; a key under
+                // `complete-error/` answers S3's `200` with an `<Error>` body, which is
+                // how `CompleteMultipartUpload` reports a failure it discovered after the
+                // status line had already gone out.
+                if req.uri().path().contains("/refuse-abort/")
+                    && req.method() == http::Method::DELETE
+                {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        "<?xml version=\"1.0\"?><Error><Code>NoSuchUpload</Code></Error>"
+                            .to_string(),
+                    );
+                }
+                if req.uri().path().contains("/complete-error/") && query.starts_with("?uploadId") {
+                    return (
+                        StatusCode::OK,
+                        "<?xml version=\"1.0\"?><Error><Code>InternalError</Code>\
+                         <Message>We encountered an internal error. Please try again.</Message>\
+                         </Error>"
+                            .to_string(),
+                    );
+                }
+                (StatusCode::OK, "engine-ok".to_string())
             }
         }));
 
@@ -525,6 +1159,7 @@ mod tests {
             back_storage_id: None,
             backend_bucket: None,
             created_at: "2026-09-11T12:00:00.000Z".into(),
+            lock: Default::default(),
         }
     }
 
@@ -554,6 +1189,18 @@ mod tests {
         }
     }
 
+    /// A bucket created with Object Lock on, and a retention ceiling (ADR-002 §10, §6.1).
+    fn locked_bucket(workspace: &str, name: &str, id: &str) -> Bucket {
+        Bucket {
+            lock: gateway_core::BucketLock {
+                enabled: true,
+                default_retention: None,
+                max_retention_days: Some(365),
+            },
+            ..bucket(workspace, name, id)
+        }
+    }
+
     fn iam() -> InMemoryIam {
         InMemoryIam::new()
             .with_service_account(gateway_auth::ServiceAccount {
@@ -566,6 +1213,7 @@ mod tests {
             .with_bucket(bucket("ws-1", "locked", "bkt-2"))
             .with_bucket(bucket("ws-2", "theirs", "bkt-3"))
             .with_bucket(external_bucket("ws-1", "outsourced", "bkt-4"))
+            .with_bucket(locked_bucket("ws-1", "vault", "bkt-5"))
     }
 
     /// What the control plane materializes for a service account granted read, write and
@@ -590,6 +1238,11 @@ mod tests {
     }
 
     const ENGINE_ACCESS_KEY: &str = "GK1";
+
+    /// The upload id the fake backend mints. The gateway has to read it out of the
+    /// `CreateMultipartUpload` response, because on a plaintext bucket the id is the
+    /// backend's and appears nowhere else.
+    const BACKEND_UPLOAD_ID: &str = "backend-upload-7f3c";
 
     /// The gateway with its internal engine and the external bucket's back storage on
     /// two different servers, so a request landing on the wrong one is visible.
@@ -623,6 +1276,8 @@ mod tests {
                 Arc::new(gateway_proxy::InMemoryBucketKeys::new()),
                 gateway_crypto::DEFAULT_CHUNK_SIZE,
             )),
+            locks: Arc::new(InMemoryLockStore::new()),
+            index: Arc::new(gateway_proxy::InMemoryObjectIndex::new()),
             readiness: Arc::new(AlwaysReady),
         })
         .unwrap()
@@ -630,6 +1285,28 @@ mod tests {
 
     fn state_with(engine: &FakeEngine, rules: Vec<PolicyRule>) -> AppState {
         state_with_external(engine, engine, rules)
+    }
+
+    /// The same state, with the retention store handed back so a test can read what the
+    /// pipeline wrote into it.
+    ///
+    /// `vault` is an `internal` bucket here, so the object-exists test the two
+    /// lock-creating verbs run goes to the fake engine — which answers `200` to anything,
+    /// and so reports every key as present. The refusal for a key that is *not* there is
+    /// covered where a backend that can say so exists: in `gateway-proxy`'s own tests
+    /// against the index, and end-to-end against Garage.
+    fn state_with_locks(
+        engine: &FakeEngine,
+        rules: Vec<PolicyRule>,
+        locks: Arc<InMemoryLockStore>,
+    ) -> AppState {
+        let mut state = state_with_external(engine, engine, rules);
+        state.object_lock = Arc::new(gateway_proxy::ObjectLockGateway::new(
+            locks.clone(),
+            Arc::new(gateway_proxy::InMemoryObjectIndex::new()),
+        ));
+        state.locks = locks;
+        state
     }
 
     fn granted(engine: &FakeEngine) -> AppState {
@@ -682,6 +1359,1312 @@ mod tests {
             .and_then(|rest| rest.split("</Code>").next())
             .unwrap_or("")
             .to_string()
+    }
+
+    // ------------------------------------------------------------ Object Lock (ADR-002)
+
+    /// `vault` is created with Object Lock on and a 365-day ceiling; `photos` is not.
+    const VAULT: &str = "/vault/a.jpg";
+
+    /// Rules for a caller granted the ordinary four on `vault`, plus whichever lock
+    /// actions a test names.
+    ///
+    /// The same lock actions are granted on `photos` (`bkt-1`), which has no locking: that
+    /// is how a test can tell "refused for want of a grant" apart from "refused because
+    /// this bucket has no Object Lock", which are different answers to different questions.
+    fn vault_rules(lock_actions: &[&str]) -> Vec<PolicyRule> {
+        default_rules()
+            .into_iter()
+            .chain(
+                ["read", "write", "delete", "list"]
+                    .iter()
+                    .chain(lock_actions.iter())
+                    .map(|action| PolicyRule::allow("sa-1", "/s3/bkt-5/**", action)),
+            )
+            .chain(
+                lock_actions
+                    .iter()
+                    .map(|action| PolicyRule::allow("sa-1", "/s3/bkt-1/**", action)),
+            )
+            .collect()
+    }
+
+    /// A signed request whose extra headers are deliberately **outside** the signature's
+    /// `SignedHeaders`.
+    ///
+    /// That is the shape a presigned URL has — signed with `host` alone — and the shape
+    /// every lock header must be refused in. Every other test uses [`signed_with`], which
+    /// signs what it sends.
+    fn signed_unsigned_headers(
+        method: &str,
+        path: &str,
+        query: &str,
+        sa_id: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Request {
+        let mut request = signed(method, path, query, sa_id);
+        for (name, value) in headers {
+            request.headers_mut().insert(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        *request.body_mut() = Body::from(body.to_string());
+        request
+    }
+
+    /// A signed request carrying extra headers and a body, with the signature covering
+    /// them — which is how an SDK signs a request, and what the gateway now requires for
+    /// every `x-amz-object-lock-*` header.
+    fn signed_with(
+        method: &str,
+        path: &str,
+        query: &str,
+        sa_id: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Request {
+        let access_key = AccessKeyPayload::plain(sa_id).encode();
+        let secret = derive_secret_key(&access_key, SALT);
+        let extra: Vec<(String, String)> = headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        let signed = sign_s3_request(&SigningParams {
+            method,
+            path,
+            query,
+            host: HOST,
+            access_key: &access_key,
+            secret_key: &secret,
+            region: "us-east-1",
+            payload_hash: "UNSIGNED-PAYLOAD",
+            extra_headers: &extra,
+        });
+
+        let uri = if query.is_empty() {
+            path.to_string()
+        } else {
+            format!("{}?{}", path, query)
+        };
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", HOST)
+            .header("x-amz-date", &signed.x_amz_date)
+            .header("x-amz-content-sha256", &signed.x_amz_content_sha256)
+            .header("authorization", &signed.authorization);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::from(body.to_string())).unwrap()
+    }
+
+    /// A retain-until date the tests can set: far enough ahead to outlive any clock here,
+    /// and inside `vault`'s 365-day ceiling.
+    fn soon() -> String {
+        soon_days(30)
+    }
+
+    /// A retain-until date `days` ahead. Over 365 it is outside `vault`'s ceiling, which
+    /// is what the ceiling tests want.
+    fn soon_days(days: i64) -> String {
+        gateway_core::iso8601_from_epoch_seconds(now_epoch() + days * 86_400)
+    }
+
+    fn retention_body(mode: &str, until: &str) -> String {
+        format!(
+            "<Retention><Mode>{}</Mode><RetainUntilDate>{}</RetainUntilDate></Retention>",
+            mode, until
+        )
+    }
+
+    #[tokio::test]
+    async fn the_lock_verbs_are_answered_by_the_gateway_and_never_reach_a_backend() {
+        // ADR-002 §2: the lock is this deployment's record, so no backend is asked about
+        // it — not even on an `internal` bucket, where there is one that would answer.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let state = || {
+            state_with_locks(
+                &engine,
+                vault_rules(&["lock_read", "lock_write"]),
+                locks.clone(),
+            )
+        };
+        let until = soon();
+
+        let (status, _) = send(
+            state(),
+            signed_with(
+                "PUT",
+                VAULT,
+                "retention=",
+                "sa-1",
+                &[],
+                &retention_body("GOVERNANCE", &until),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = send(state(), signed("GET", VAULT, "retention=", "sa-1")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<Mode>GOVERNANCE</Mode>"), "{body}");
+        assert!(
+            body.contains(&format!("<RetainUntilDate>{until}</RetainUntilDate>")),
+            "{body}"
+        );
+
+        // The bucket configuration round-trips through the same path.
+        let (status, _) = send(
+            state(),
+            signed_with(
+                "PUT",
+                "/vault",
+                "object-lock=",
+                "sa-1",
+                &[],
+                "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled>\
+                 <Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>30</Days></DefaultRetention></Rule>\
+                 </ObjectLockConfiguration>",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, body) = send(state(), signed("GET", "/vault", "object-lock=", "sa-1")).await;
+        assert!(
+            body.contains("<Mode>GOVERNANCE</Mode><Days>30</Days>"),
+            "{body}"
+        );
+
+        // No lock subresource was forwarded: the documents came from the retention store.
+        // The backend *is* spoken to on the way — one CreateBucket to provision the
+        // internal bucket, and a HEAD per lock-creating verb to check the object is there
+        // — and neither of those asks it about a lock.
+        let seen = engine.seen.lock().unwrap().clone();
+        assert!(
+            !seen.iter().any(|request| request.contains("retention")
+                || request.contains("object-lock")
+                || request.contains("legal-hold")),
+            "a lock subresource reached the backend: {seen:?}"
+        );
+        assert!(seen.iter().all(
+            |request| request.starts_with("PUT /bkt-5") || request.starts_with("HEAD /bkt-5/")
+        ));
+    }
+
+    #[tokio::test]
+    async fn each_lock_verb_needs_its_own_action_and_not_read_or_write() {
+        // ADR-002 §8. A caller holding every ordinary action and no lock action must be
+        // refused all six, or the lock grants would be decoration.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let until = soon();
+
+        let cases: &[(&str, &str, &str, &str, &str)] = &[
+            ("GET", "/vault", "object-lock=", "", "lock_read"),
+            (
+                "PUT",
+                "/vault",
+                "object-lock=",
+                "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>",
+                "lock_write",
+            ),
+            ("GET", VAULT, "retention=", "", "lock_read"),
+            ("GET", VAULT, "legal-hold=", "", "lock_read"),
+            (
+                "PUT",
+                VAULT,
+                "legal-hold=",
+                "<LegalHold><Status>ON</Status></LegalHold>",
+                "lock_write",
+            ),
+        ];
+
+        for (method, path, query, body, needed) in cases {
+            // Without the action: 403, and the body says nothing about why.
+            let (status, response) = send(
+                state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+                signed_with(method, path, query, "sa-1", &[], body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}?{query}");
+            assert_eq!(error_code(&response), "AccessDenied");
+
+            // With it: served, or at least not refused for the grant.
+            let (status, _) = send(
+                state_with_locks(&engine, vault_rules(&[needed]), locks.clone()),
+                signed_with(method, path, query, "sa-1", &[], body),
+            )
+            .await;
+            assert_ne!(status, StatusCode::FORBIDDEN, "{method} {path}?{query}");
+        }
+
+        // `PUT ?retention` on its own, because it is the one whose body depends on a date.
+        let (status, _) = send(
+            state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+            signed_with(
+                "PUT",
+                VAULT,
+                "retention=",
+                "sa-1",
+                &[],
+                &retention_body("GOVERNANCE", &until),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(
+            state_with_locks(&engine, vault_rules(&["lock_write"]), locks.clone()),
+            signed_with(
+                "PUT",
+                VAULT,
+                "retention=",
+                "sa-1",
+                &[],
+                &retention_body("GOVERNANCE", &until),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn setting_a_lock_at_upload_time_needs_lock_write_as_well_as_write() {
+        // ADR-002 §4, and the reason it is not just `write`: a COMPLIANCE lock removes
+        // *everyone's* ability to delete, so a write-only credential that could set one
+        // could make a customer's own storage permanent.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let until = soon();
+        let lock_headers = [
+            ("x-amz-object-lock-mode", "COMPLIANCE"),
+            ("x-amz-object-lock-retain-until-date", until.as_str()),
+        ];
+
+        let (status, body) = send(
+            state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+            signed_with("PUT", VAULT, "", "sa-1", &lock_headers, "bytes"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&body), "AccessDenied");
+        // Refused *before* the write: the object was never addressed, and nothing was
+        // locked. (The backend does see a CreateBucket, which provisions the internal
+        // bucket and writes no object.)
+        assert!(
+            !engine
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.contains("/bkt-5/a.jpg")),
+            "the object was written despite the refusal"
+        );
+        assert_eq!(locks.object_lock("bkt-5", "a.jpg").await.unwrap(), None);
+
+        // With `lock_write`, the headers are honoured and the lock is where the retention
+        // verbs read it — which is the whole defect ADR-002 set out to fix, since this
+        // request used to answer 200 with nothing locked anywhere.
+        let (status, _) = send(
+            state_with_locks(
+                &engine,
+                vault_rules(&["lock_write", "lock_read"]),
+                locks.clone(),
+            ),
+            signed_with("PUT", VAULT, "", "sa-1", &lock_headers, "bytes"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = send(
+            state_with_locks(&engine, vault_rules(&["lock_read"]), locks.clone()),
+            signed("GET", VAULT, "retention=", "sa-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<Mode>COMPLIANCE</Mode>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn an_upload_time_lock_header_is_checked_before_a_byte_is_written() {
+        // Every refusal has to land before the write, or the bytes are stored under a lock
+        // the request was told it could not have.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let rules = || vault_rules(&["lock_write"]);
+
+        /// One case: the headers a request sent, the status it must get, the code in it.
+        type Case = (
+            &'static [(&'static str, &'static str)],
+            StatusCode,
+            &'static str,
+        );
+
+        let cases: &[Case] = &[
+            // A mode with no date is not a retention (ADR-002 §4).
+            (
+                &[("x-amz-object-lock-mode", "GOVERNANCE")],
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+            ),
+            (
+                &[(
+                    "x-amz-object-lock-retain-until-date",
+                    "2027-01-01T00:00:00Z",
+                )],
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+            ),
+            // A value outside the mode enum.
+            (
+                &[
+                    ("x-amz-object-lock-mode", "ARCHIVE"),
+                    (
+                        "x-amz-object-lock-retain-until-date",
+                        "2027-01-01T00:00:00Z",
+                    ),
+                ],
+                StatusCode::BAD_REQUEST,
+                "InvalidArgument",
+            ),
+            // A malformed date.
+            (
+                &[
+                    ("x-amz-object-lock-mode", "GOVERNANCE"),
+                    ("x-amz-object-lock-retain-until-date", "next Tuesday"),
+                ],
+                StatusCode::BAD_REQUEST,
+                "InvalidArgument",
+            ),
+            // A date in the past: a lock that protects nothing, reported as locked.
+            (
+                &[
+                    ("x-amz-object-lock-mode", "GOVERNANCE"),
+                    (
+                        "x-amz-object-lock-retain-until-date",
+                        "2020-01-01T00:00:00Z",
+                    ),
+                ],
+                StatusCode::BAD_REQUEST,
+                "InvalidArgument",
+            ),
+            // Past the bucket's 365-day ceiling (ADR-002 §6.1).
+            (
+                &[
+                    ("x-amz-object-lock-mode", "COMPLIANCE"),
+                    (
+                        "x-amz-object-lock-retain-until-date",
+                        "2126-01-01T00:00:00Z",
+                    ),
+                ],
+                StatusCode::BAD_REQUEST,
+                "InvalidArgument",
+            ),
+            // A legal hold outside its enum.
+            (
+                &[("x-amz-object-lock-legal-hold", "yes")],
+                StatusCode::BAD_REQUEST,
+                "InvalidArgument",
+            ),
+        ];
+
+        for (headers, expected, code) in cases {
+            let (status, body) = send(
+                state_with_locks(&engine, rules(), locks.clone()),
+                signed_with("PUT", VAULT, "", "sa-1", headers, "bytes"),
+            )
+            .await;
+            assert_eq!(status, *expected, "{headers:?}: {body}");
+            assert_eq!(error_code(&body), *code, "{headers:?}");
+            // The object itself was never addressed: every refusal lands before the
+            // bytes leave. Provisioning the internal bucket is the only thing the backend
+            // hears, and it writes no object.
+            assert!(
+                !engine
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|request| request.contains("/bkt-5/a.jpg")),
+                "{headers:?} reached the object"
+            );
+        }
+
+        // The ceiling's refusal is the one that says why, because the caller can act on it.
+        let (_, body) = send(
+            state_with_locks(&engine, rules(), locks.clone()),
+            signed_with(
+                "PUT",
+                VAULT,
+                "",
+                "sa-1",
+                &[
+                    ("x-amz-object-lock-mode", "COMPLIANCE"),
+                    (
+                        "x-amz-object-lock-retain-until-date",
+                        "2126-01-01T00:00:00Z",
+                    ),
+                ],
+                "bytes",
+            ),
+        )
+        .await;
+        assert!(body.contains("365"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_lock_headers_come_back_on_a_read_only_to_a_caller_holding_lock_read() {
+        // ADR-002 §5. Omitted rather than refused for a reader with `read` alone: it may
+        // not inspect locks, and it may still read the bytes it was granted. Emitting them
+        // to everyone would hand out a map of which objects cannot be touched, and until
+        // when.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let until = soon();
+
+        send(
+            state_with_locks(&engine, vault_rules(&["lock_write"]), locks.clone()),
+            signed_with(
+                "PUT",
+                VAULT,
+                "",
+                "sa-1",
+                &[
+                    ("x-amz-object-lock-mode", "GOVERNANCE"),
+                    ("x-amz-object-lock-retain-until-date", until.as_str()),
+                    ("x-amz-object-lock-legal-hold", "ON"),
+                ],
+                "bytes",
+            ),
+        )
+        .await;
+
+        let headers_of = |actions: &'static [&'static str]| {
+            let (engine, locks) = (&engine, locks.clone());
+            async move {
+                let state = state_with_locks(engine, vault_rules(actions), locks);
+                let response = router(state)
+                    .oneshot(signed("HEAD", VAULT, "", "sa-1"))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                response.headers().clone()
+            }
+        };
+
+        let reader = headers_of(&[]).await;
+        assert!(reader.get("x-amz-object-lock-mode").is_none());
+        assert!(reader.get("x-amz-object-lock-retain-until-date").is_none());
+        assert!(reader.get("x-amz-object-lock-legal-hold").is_none());
+
+        let inspector = headers_of(&["lock_read"]).await;
+        assert_eq!(
+            inspector.get("x-amz-object-lock-mode").unwrap(),
+            "GOVERNANCE"
+        );
+        assert_eq!(
+            inspector
+                .get("x-amz-object-lock-retain-until-date")
+                .unwrap(),
+            until.as_str()
+        );
+        assert_eq!(inspector.get("x-amz-object-lock-legal-hold").unwrap(), "ON");
+    }
+
+    #[tokio::test]
+    async fn a_bucket_without_the_flag_behaves_exactly_as_it_did_before_object_lock() {
+        // The promise this whole change rests on, asserted rather than assumed. `photos`
+        // was never created with locking, so: the verbs refuse, the headers are an error
+        // rather than silently dropped, and an ordinary request is untouched.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let state = || {
+            state_with_locks(
+                &engine,
+                vault_rules(&["lock_read", "lock_write"]),
+                locks.clone(),
+            )
+        };
+
+        // `GET ?object-lock` is the one that answers 404: it is asking for a configuration
+        // that does not exist. Enabling it afterwards is 409 — AWS's restriction, kept.
+        let (status, body) = send(state(), signed("GET", "/photos", "object-lock=", "sa-1")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error_code(&body), "ObjectLockConfigurationNotFoundError");
+
+        let (status, body) = send(
+            state(),
+            signed_with(
+                "PUT",
+                "/photos",
+                "object-lock=",
+                "sa-1",
+                &[],
+                "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error_code(&body), "InvalidBucketState");
+
+        // The object verbs are requests that cannot be made against this bucket at all.
+        for (method, query, body) in [
+            ("GET", "retention=", ""),
+            ("GET", "legal-hold=", ""),
+            (
+                "PUT",
+                "legal-hold=",
+                "<LegalHold><Status>ON</Status></LegalHold>",
+            ),
+        ] {
+            let (status, response) = send(
+                state(),
+                signed_with(method, "/photos/a.jpg", query, "sa-1", &[], body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} ?{query}");
+            assert_eq!(error_code(&response), "InvalidRequest");
+            assert!(response.contains("Bucket is missing Object Lock Configuration"));
+        }
+
+        // The upload-time headers are an error, never ignored: a 200 with nothing locked
+        // is the defect ADR-002 exists to fix, and it must not survive on this bucket.
+        let (status, body) = send(
+            state(),
+            signed_with(
+                "PUT",
+                "/photos/a.jpg",
+                "",
+                "sa-1",
+                &[
+                    ("x-amz-object-lock-mode", "GOVERNANCE"),
+                    ("x-amz-object-lock-retain-until-date", soon().as_str()),
+                ],
+                "bytes",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error_code(&body), "InvalidRequest");
+
+        // And an ordinary request is byte-for-byte the request it was — one CreateBucket
+        // for the internal engine, then the GET, exactly as
+        // `a_granted_read_reaches_the_engine_under_the_bucket_id` pins it. Each `state()`
+        // has its own provisioner cache, so the `PUT` is this call's own.
+        let before = engine.seen.lock().unwrap().len();
+        let (status, body) = send(state(), signed("GET", "/photos/2026/a.jpg", "", "sa-1")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "engine-ok");
+        assert_eq!(
+            engine.seen.lock().unwrap()[before..],
+            ["PUT /bkt-1", "GET /bkt-1/2026/a.jpg"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_versioning_family_still_answers_501_with_the_wording_the_adr_chose() {
+        // SUP-994's surface, until SUP-994. The message is the contract here: a client
+        // that reads "not supported" and one that reads where versioning is set take
+        // different actions.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+
+        for (path, query) in [
+            ("/vault", "versioning="),
+            ("/vault", "versions="),
+            (VAULT, "versionId=abc"),
+        ] {
+            let (status, body) = send(
+                state_with_locks(
+                    &engine,
+                    vault_rules(&["lock_read", "lock_write"]),
+                    locks.clone(),
+                ),
+                signed("GET", path, query, "sa-1"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{path}?{query}");
+            assert_eq!(error_code(&body), "NotImplemented");
+            assert!(body.contains("control plane"), "{path}?{query}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_protected_object_refuses_an_overwrite_and_a_delete_on_a_plaintext_bucket() {
+        // The accepted outcome for `internal` and `external`, asserted so a later change
+        // cannot alter it silently.
+        //
+        // The *window* is what is accepted here, not the behaviour: the backend write is
+        // the commit and the gateway does not own it, so a lock landing between this check
+        // and the bytes arriving does not protect them. The check sits immediately before
+        // the forward, which narrows the window to that hop and no more, and
+        // `apps/gateway/README.md` records the residual race rather than pretending it is
+        // closed. An encrypted bucket has no such window: there the test is inside the
+        // index upsert.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        locks
+            .set_object_lock_if_unprotected(
+                "bkt-5",
+                "a.jpg",
+                gateway_core::ObjectLock {
+                    mode: Some(gateway_core::RetentionMode::Compliance),
+                    retain_until: Some(now_epoch() + 86_400),
+                    legal_hold: false,
+                },
+                now_epoch(),
+            )
+            .await
+            .unwrap();
+
+        for method in ["PUT", "DELETE"] {
+            let (status, body) = send(
+                state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+                signed_with(method, VAULT, "", "sa-1", &[], "bytes"),
+            )
+            .await;
+            // ADR-002 D2: with one version an overwrite destroys the protected bytes just
+            // as a delete does, so both take AWS's permanent-delete answer.
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method}");
+            assert_eq!(error_code(&body), "AccessDenied");
+            // Nothing touched the object. The engine does see a `PUT /bkt-5` on the way —
+            // that is the internal bucket being provisioned, which happens before any
+            // object is addressed and destroys nothing.
+            assert!(
+                !engine
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|seen| seen.contains("/bkt-5/a.jpg")),
+                "{method} reached the backend: {:?}",
+                engine.seen.lock().unwrap()
+            );
+        }
+
+        // A read is untouched: a lock restricts writes, never reads.
+        let (status, _) = send(
+            state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+            signed("GET", VAULT, "", "sa-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // An unlocked key in the same bucket is written as it always was.
+        let (status, _) = send(
+            state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+            signed_with("PUT", "/vault/other.jpg", "", "sa-1", &[], "bytes"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_multipart_upload_carries_its_lock_from_create_to_complete() {
+        // The object does not exist until the completion, so locking the key at `Create`
+        // would make the completion refuse its own upload. The intent waits instead —
+        // keyed by the upload id the backend minted, which the gateway reads out of its
+        // own `CreateMultipartUpload` response.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let until = soon();
+        let state = || {
+            state_with_locks(
+                &engine,
+                vault_rules(&["lock_write", "lock_read"]),
+                locks.clone(),
+            )
+        };
+
+        let (status, _) = send(
+            state(),
+            signed_with(
+                "POST",
+                "/vault/big.bin",
+                "uploads=",
+                "sa-1",
+                &[
+                    ("x-amz-object-lock-mode", "GOVERNANCE"),
+                    ("x-amz-object-lock-retain-until-date", until.as_str()),
+                ],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // Nothing is locked yet: there is no object to lock, and an eager lock here would
+        // refuse the completion that creates it.
+        assert_eq!(locks.object_lock("bkt-5", "big.bin").await.unwrap(), None);
+        // The intent is under the *backend's* upload id, not the object's name.
+        assert!(locks
+            .upload_intent(BACKEND_UPLOAD_ID, "bkt-5", "big.bin")
+            .await
+            .unwrap()
+            .is_some());
+
+        let (status, _) = send(
+            state(),
+            signed_with(
+                "POST",
+                "/vault/big.bin",
+                &format!("uploadId={BACKEND_UPLOAD_ID}"),
+                "sa-1",
+                &[],
+                "<CompleteMultipartUpload/>",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let lock = locks
+            .object_lock("bkt-5", "big.bin")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lock.mode, Some(gateway_core::RetentionMode::Governance));
+        // Consumed: the completion discarded it, so it is not waiting for anything else.
+        assert_eq!(
+            locks
+                .upload_intent(BACKEND_UPLOAD_ID, "bkt-5", "big.bin")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn an_aborted_uploads_lock_does_not_wait_for_the_next_completion() {
+        // The blocker this keying and this cleanup exist for. A holds `lock_write` and
+        // starts a COMPLIANCE upload, then abandons it. B holds `write` only, sends no
+        // lock headers, and completes a multipart upload on the same key. B's bytes must
+        // not come out under A's irreversible lock.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let a = || {
+            state_with_locks(
+                &engine,
+                vault_rules(&["lock_write", "lock_read"]),
+                locks.clone(),
+            )
+        };
+        // B: the ordinary four on `vault` and no lock action at all.
+        let b = || state_with_locks(&engine, vault_rules(&[]), locks.clone());
+
+        let (status, _) = send(
+            a(),
+            signed_with(
+                "POST",
+                "/vault/shared.bin",
+                "uploads=",
+                "sa-1",
+                &[
+                    ("x-amz-object-lock-mode", "COMPLIANCE"),
+                    (
+                        "x-amz-object-lock-retain-until-date",
+                        soon_days(300).as_str(),
+                    ),
+                ],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(locks
+            .upload_intent(BACKEND_UPLOAD_ID, "bkt-5", "shared.bin")
+            .await
+            .unwrap()
+            .is_some());
+
+        // A abandons it.
+        let (status, _) = send(
+            a(),
+            signed(
+                "DELETE",
+                "/vault/shared.bin",
+                &format!("uploadId={BACKEND_UPLOAD_ID}"),
+                "sa-1",
+            ),
+        )
+        .await;
+        // The fake backend answers 200 to everything it is not asked to shape; a real S3
+        // answers 204. What matters here is that the abort was forwarded and the intent
+        // went with it.
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            locks
+                .upload_intent(BACKEND_UPLOAD_ID, "bkt-5", "shared.bin")
+                .await
+                .unwrap(),
+            None
+        );
+
+        // B completes its own upload on the same key, and gets no lock from it.
+        let (status, _) = send(
+            b(),
+            signed_with(
+                "POST",
+                "/vault/shared.bin",
+                &format!("uploadId={BACKEND_UPLOAD_ID}"),
+                "sa-1",
+                &[],
+                "<CompleteMultipartUpload/>",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            locks.object_lock("bkt-5", "shared.bin").await.unwrap(),
+            None,
+            "an abandoned upload's lock landed on another caller's bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_abort_that_names_another_uploads_id_does_not_strip_its_lock() {
+        // An upload id is the backend's on a plaintext bucket, and a client can read it
+        // off `ListMultipartUploads`. Discarding on the id alone was therefore a way for
+        // anyone holding `write` to unlock someone else's upload: abort their id against
+        // your own key, take the 404 the backend answers, and their completion lands with
+        // nothing locked — the original defect, reintroduced.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let victim = gateway_core::ObjectLock {
+            mode: Some(gateway_core::RetentionMode::Compliance),
+            retain_until: Some(now_epoch() + 300 * 86_400),
+            legal_hold: false,
+        };
+        locks
+            .record_upload_intent(BACKEND_UPLOAD_ID, "bkt-5", "victims-key.bin", victim)
+            .await
+            .unwrap();
+
+        // The attacker's own key, the victim's upload id.
+        let (status, _) = send(
+            state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+            signed(
+                "DELETE",
+                "/vault/attackers-key.bin",
+                &format!("uploadId={BACKEND_UPLOAD_ID}"),
+                "sa-1",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            locks
+                .upload_intent(BACKEND_UPLOAD_ID, "bkt-5", "victims-key.bin")
+                .await
+                .unwrap(),
+            Some(victim),
+            "an abort against another key stripped the victim's lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_abort_the_backend_refused_leaves_the_intent_alone() {
+        // Same end state, no attacker needed: a transient failure on a genuine abort would
+        // otherwise unlock the completion that follows. The upload is still there, so its
+        // lock has to still be waiting for it.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let lock = gateway_core::ObjectLock {
+            mode: Some(gateway_core::RetentionMode::Compliance),
+            retain_until: Some(now_epoch() + 300 * 86_400),
+            legal_hold: false,
+        };
+        locks
+            .record_upload_intent(BACKEND_UPLOAD_ID, "bkt-5", "refuse-abort/big.bin", lock)
+            .await
+            .unwrap();
+
+        let (status, _) = send(
+            state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+            signed(
+                "DELETE",
+                "/vault/refuse-abort/big.bin",
+                &format!("uploadId={BACKEND_UPLOAD_ID}"),
+                "sa-1",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            locks
+                .upload_intent(BACKEND_UPLOAD_ID, "bkt-5", "refuse-abort/big.bin")
+                .await
+                .unwrap(),
+            Some(lock),
+            "a refused abort discarded the intent anyway"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_completion_that_answers_200_with_an_error_body_locks_nothing() {
+        // AWS streams this document after the status line has already gone out, so a
+        // failure half way through arrives as an `<Error>` element inside a `200`. Locking
+        // on it would put this upload's lock on whatever object currently sits at that key
+        // — on an `external` bucket, possibly someone else's.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let key = "complete-error/big.bin";
+        let lock = gateway_core::ObjectLock {
+            mode: Some(gateway_core::RetentionMode::Compliance),
+            retain_until: Some(now_epoch() + 300 * 86_400),
+            legal_hold: false,
+        };
+        locks
+            .record_upload_intent(BACKEND_UPLOAD_ID, "bkt-5", key, lock)
+            .await
+            .unwrap();
+
+        let (status, body) = send(
+            state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+            signed_with(
+                "POST",
+                &format!("/vault/{key}"),
+                &format!("uploadId={BACKEND_UPLOAD_ID}"),
+                "sa-1",
+                &[],
+                "<CompleteMultipartUpload/>",
+            ),
+        )
+        .await;
+
+        // The backend's answer is passed through unchanged — body included, which is what
+        // the client has to read to learn it failed.
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<Error>"), "{body}");
+        assert_eq!(
+            locks.object_lock("bkt-5", key).await.unwrap(),
+            None,
+            "a completion that completed nothing recorded a lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_write_that_landed_without_its_lock_does_not_report_a_refusal() {
+        // The plaintext window `apps/gateway/README.md` records as accepted: a retention
+        // that arrives after the pre-forward check and before the write reaches the
+        // backend. By the time the late lock write is refused the bytes have already
+        // replaced the object, so a `403` would be telling the client nothing happened.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+
+        // Stand in for the race by locking the key *after* the check would have run: the
+        // store is shared, so a lock recorded here is what the late write meets.
+        let protected = gateway_core::ObjectLock {
+            mode: Some(gateway_core::RetentionMode::Compliance),
+            retain_until: Some(now_epoch() + 300 * 86_400),
+            legal_hold: false,
+        };
+        let state = state_with_locks(&engine, vault_rules(&["lock_write"]), locks.clone());
+        locks
+            .record_upload_intent(BACKEND_UPLOAD_ID, "bkt-5", "raced.bin", protected)
+            .await
+            .unwrap();
+        locks
+            .set_object_lock_if_unprotected("bkt-5", "raced.bin", protected, now_epoch())
+            .await
+            .unwrap();
+
+        // `refuse_protected_write` would normally stop this; it is bypassed here by going
+        // straight at the recording step, which is the only thing the race can reach.
+        let response = record_requested_lock(
+            &state,
+            &locked_bucket("ws-1", "vault", "bkt-5"),
+            "raced.bin",
+            Operation::CompleteMultipartUpload,
+            Some(BACKEND_UPLOAD_ID),
+            Some(protected),
+            "engine-ok".into_response(),
+        )
+        .await;
+
+        let err = response.unwrap_err();
+        let s3 = err.to_s3_error();
+        assert_eq!(s3.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(s3.message.contains("was written"), "{}", s3.message);
+        // The existing lock is untouched, and the intent is gone — the upload it belonged
+        // to is consumed, so leaving it would hand this lock to the next completion.
+        assert_eq!(
+            locks.object_lock("bkt-5", "raced.bin").await.unwrap(),
+            Some(protected)
+        );
+        assert_eq!(
+            locks
+                .upload_intent(BACKEND_UPLOAD_ID, "bkt-5", "raced.bin")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_completion_cannot_claim_another_uploads_lock() {
+        // Even without an abort: an intent belongs to the upload that made it. A second
+        // upload on the same key completes under its own terms, not under the first's.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+
+        locks
+            .record_upload_intent(
+                "someone-elses-upload",
+                "bkt-5",
+                "shared.bin",
+                gateway_core::ObjectLock {
+                    mode: Some(gateway_core::RetentionMode::Compliance),
+                    retain_until: Some(now_epoch() + 300 * 86_400),
+                    legal_hold: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        let (status, _) = send(
+            state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+            signed_with(
+                "POST",
+                "/vault/shared.bin",
+                "uploadId=my-own-upload",
+                "sa-1",
+                &[],
+                "<CompleteMultipartUpload/>",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            locks.object_lock("bkt-5", "shared.bin").await.unwrap(),
+            None
+        );
+        // And the other upload's intent is still its own, untouched.
+        assert!(locks
+            .upload_intent("someone-elses-upload", "bkt-5", "shared.bin")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn a_completion_cannot_downgrade_the_lock_on_a_protected_object() {
+        // A `COMPLIANCE` retention to 2027 and a bucket default of `GOVERNANCE` for a
+        // day. Overwriting the *bytes* is the sibling issue's to refuse; replacing the
+        // lock row with the weaker one is this PR's damage to prevent, since this PR is
+        // what makes the completion write a lock at all.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        locks
+            .set_default_retention(
+                "bkt-5",
+                Some(gateway_core::DefaultRetention {
+                    mode: gateway_core::RetentionMode::Governance,
+                    days: Some(1),
+                    years: None,
+                }),
+            )
+            .await
+            .unwrap();
+        let compliance = gateway_core::ObjectLock {
+            mode: Some(gateway_core::RetentionMode::Compliance),
+            retain_until: Some(now_epoch() + 300 * 86_400),
+            legal_hold: false,
+        };
+        locks
+            .set_object_lock_if_unprotected("bkt-5", "locked.bin", compliance, now_epoch())
+            .await
+            .unwrap();
+
+        for (method, query, body) in [
+            ("PUT", "", "bytes"),
+            ("POST", "uploads=", ""),
+            ("POST", "uploadId=u1", "<CompleteMultipartUpload/>"),
+            ("DELETE", "", ""),
+        ] {
+            let (status, response) = send(
+                state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+                signed_with(method, "/vault/locked.bin", query, "sa-1", &[], body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} ?{query}");
+            assert_eq!(error_code(&response), "AccessDenied");
+        }
+
+        // The lock is exactly as it was.
+        assert_eq!(
+            locks.object_lock("bkt-5", "locked.bin").await.unwrap(),
+            Some(compliance)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lock_header_the_signature_did_not_cover_is_refused() {
+        // A presigned URL is a bearer token for one operation, signed with
+        // `SignedHeaders=host`. Without this, whoever holds a presigned `PutObject` URL
+        // could bolt on a COMPLIANCE lock the signer never authorised — and nobody could
+        // lift it.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+
+        // `signed_with` deliberately leaves the extra headers out of `SignedHeaders`.
+        for header in [
+            "x-amz-object-lock-mode",
+            "x-amz-object-lock-retain-until-date",
+            "x-amz-object-lock-legal-hold",
+            "x-amz-bypass-governance-retention",
+        ] {
+            let (status, body) = send(
+                state_with_locks(
+                    &engine,
+                    vault_rules(&["lock_write", "lock_read"]),
+                    locks.clone(),
+                ),
+                signed_unsigned_headers(
+                    "PUT",
+                    VAULT,
+                    "",
+                    "sa-1",
+                    &[(header, "GOVERNANCE")],
+                    "bytes",
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{header}");
+            assert_eq!(error_code(&body), "AccessDenied");
+        }
+
+        // The same request with the header in the signature is served. `signed_full`
+        // signs what it sends.
+        let until = soon();
+        let (status, _) = send(
+            state_with_locks(
+                &engine,
+                vault_rules(&["lock_write", "lock_read"]),
+                locks.clone(),
+            ),
+            signed_with(
+                "PUT",
+                VAULT,
+                "",
+                "sa-1",
+                &[
+                    ("x-amz-object-lock-mode", "GOVERNANCE"),
+                    ("x-amz-object-lock-retain-until-date", until.as_str()),
+                ],
+                "bytes",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(locks.object_lock("bkt-5", "a.jpg").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_delete_and_an_overwrite_clear_a_lock_row_their_object_no_longer_has() {
+        // An expired retention row outliving its object would make the *next* object at
+        // that key report a retention it was never written under — a lock reported over
+        // bytes it was never set against.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let expired = gateway_core::ObjectLock {
+            mode: Some(gateway_core::RetentionMode::Governance),
+            retain_until: Some(now_epoch() - 60),
+            legal_hold: false,
+        };
+
+        for (method, body) in [("DELETE", ""), ("PUT", "bytes")] {
+            locks
+                .set_object_lock_if_unprotected("bkt-5", "a.jpg", expired, now_epoch())
+                .await
+                .unwrap();
+            assert!(locks.object_lock("bkt-5", "a.jpg").await.unwrap().is_some());
+
+            let (status, _) = send(
+                state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+                signed_with(method, VAULT, "", "sa-1", &[], body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{method}");
+            assert_eq!(
+                locks.object_lock("bkt-5", "a.jpg").await.unwrap(),
+                None,
+                "{method} left a stale lock row behind"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_buckets_default_rule_locks_a_write_that_states_nothing_of_its_own() {
+        // ADR-002 §6: the rule applies to a request carrying no `x-amz-object-lock-*` of
+        // its own, and never retroactively.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        locks
+            .set_default_retention(
+                "bkt-5",
+                Some(gateway_core::DefaultRetention {
+                    mode: gateway_core::RetentionMode::Governance,
+                    days: Some(30),
+                    years: None,
+                }),
+            )
+            .await
+            .unwrap();
+        let state = || {
+            state_with_locks(
+                &engine,
+                vault_rules(&["lock_write", "lock_read"]),
+                locks.clone(),
+            )
+        };
+
+        let (status, _) = send(
+            state(),
+            signed_with("PUT", "/vault/defaulted.jpg", "", "sa-1", &[], "bytes"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let lock = locks
+            .object_lock("bkt-5", "defaulted.jpg")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lock.mode, Some(gateway_core::RetentionMode::Governance));
+        assert!(lock.retain_until.unwrap() > now_epoch() + 29 * 86_400);
+
+        // A request that states only a legal hold has opted out of the default retention
+        // as much as one that stated a date.
+        let (status, _) = send(
+            state(),
+            signed_with(
+                "PUT",
+                "/vault/held.jpg",
+                "",
+                "sa-1",
+                &[("x-amz-object-lock-legal-hold", "ON")],
+                "bytes",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let held = locks
+            .object_lock("bkt-5", "held.jpg")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(held.legal_hold);
+        assert_eq!(held.retention(), None);
+
+        // And nothing was applied to the bucket that has no rule.
+        let (status, _) = send(
+            state(),
+            signed_with("PUT", "/photos/plain.jpg", "", "sa-1", &[], "bytes"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(locks.object_lock("bkt-1", "plain.jpg").await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -1120,6 +3103,8 @@ mod tests {
                 Arc::new(gateway_proxy::InMemoryBucketKeys::new()),
                 gateway_crypto::DEFAULT_CHUNK_SIZE,
             )),
+            locks: Arc::new(InMemoryLockStore::new()),
+            index: Arc::new(gateway_proxy::InMemoryObjectIndex::new()),
             readiness: Arc::new(AlwaysReady),
         })
         .unwrap()

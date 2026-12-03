@@ -44,6 +44,12 @@ INSERT INTO gateway_buckets (id, workspace_id, name, mode, created_at) VALUES
     -- The other tenant's bucket, deliberately sharing the name `photos`.
     ('b0000000-0000-4000-8000-000000000001', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'photos', 'internal', '2026-09-04T13:00:00Z');
 
+-- A bucket created with Object Lock on and a 365-day retention ceiling (ADR-002 §10,
+-- §6.1). Only a bucket created this way has locking: the flag cannot be turned on
+-- afterwards, which is why the suite needs a separate bucket rather than a setup step.
+INSERT INTO gateway_buckets (id, workspace_id, name, mode, created_at, object_lock_enabled, max_retention_days) VALUES
+    ('a0000000-0000-4000-8000-000000000004', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'vault', 'internal', '2026-09-05T14:00:00Z', TRUE, 365);
+
 -- The external buckets are not here: their rows carry credentials sealed under the master
 -- key this run generated, so `bootstrap-external.mjs` emits them and `run.sh` applies
 -- them after this file. Their ids live in `src/external-fixture.mjs` and are granted
@@ -59,6 +65,14 @@ INSERT INTO gateway_policy_rules (subject, object, action, effect)
 SELECT '11111111-1111-4111-8111-111111111111', '/s3/a0000000-0000-4000-8000-000000000002/**', action, 'allow'
 FROM unnest(ARRAY['read', 'list']) AS action;
 
+-- The lock actions on `photos`, which has **no** Object Lock. A grant is independent of
+-- the bucket's flag (ADR-002 §8), and this is what lets the suite see the answer a lock
+-- verb gives on an ordinary bucket — `ObjectLockConfigurationNotFoundError`, or
+-- `InvalidRequest` — rather than the `AccessDenied` it would get for want of the grant.
+INSERT INTO gateway_policy_rules (subject, object, action, effect)
+SELECT '11111111-1111-4111-8111-111111111111', '/s3/a0000000-0000-4000-8000-000000000001/**', action, 'allow'
+FROM unnest(ARRAY['lock_read', 'lock_write']) AS action;
+
 INSERT INTO gateway_policy_rules (subject, object, action, effect)
 SELECT '22222222-2222-4222-8222-222222222222', '/s3/a0000000-0000-4000-8000-000000000001/**', action, 'allow'
 FROM unnest(ARRAY['read', 'list']) AS action;
@@ -66,6 +80,18 @@ FROM unnest(ARRAY['read', 'list']) AS action;
 INSERT INTO gateway_policy_rules (subject, object, action, effect)
 SELECT '44444444-4444-4444-8444-444444444444', '/s3/b0000000-0000-4000-8000-000000000001/**', action, 'allow'
 FROM unnest(ARRAY['read', 'write', 'delete', 'list']) AS action;
+
+-- `vault`: the full account gets the ordinary four plus the three lock actions; the
+-- read-only account gets the ordinary read and list and *no* lock action, which is how the
+-- suite tells "refused for want of lock_read" apart from "refused for want of read"
+-- (ADR-002 §8). Nobody is granted `lock_bypass` except the full account.
+INSERT INTO gateway_policy_rules (subject, object, action, effect)
+SELECT '11111111-1111-4111-8111-111111111111', '/s3/a0000000-0000-4000-8000-000000000004/**', action, 'allow'
+FROM unnest(ARRAY['read', 'write', 'delete', 'list', 'lock_read', 'lock_write', 'lock_bypass']) AS action;
+
+INSERT INTO gateway_policy_rules (subject, object, action, effect)
+SELECT '22222222-2222-4222-8222-222222222222', '/s3/a0000000-0000-4000-8000-000000000004/**', action, 'allow'
+FROM unnest(ARRAY['read', 'write', 'list']) AS action;
 
 -- A rule the disabled account would use if it were not disabled. The control plane's own
 -- view filters these out; the gateway refuses the account before it ever looks.

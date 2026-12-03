@@ -11,10 +11,12 @@
 
 mod addressing;
 pub mod backend;
+pub mod checksum;
 mod chunked_body;
 pub mod encrypted;
 mod exact_len_body;
 pub mod forwarder;
+pub mod object_lock;
 pub mod provision;
 pub mod s3_resign;
 
@@ -23,10 +25,11 @@ pub use backend::{
     InMemoryBackStorages, InternalEngine, ResolvedBackend,
 };
 pub use encrypted::index::{
-    InMemoryObjectIndex, IndexedObject, IndexedPart, IndexedUpload, ListCursor, ListPage,
-    ListQuery, ObjectIndex, ObjectSummary,
+    InMemoryObjectIndex, IndexedDelete, IndexedObject, IndexedPart, IndexedUpload, ListCursor,
+    ListPage, ListQuery, ObjectIndex, ObjectSummary, PutOutcome,
 };
 pub use encrypted::keys::{BucketKeyStore, InMemoryBucketKeys};
 pub use encrypted::{EncryptedGateway, EncryptedRequest};
+pub use object_lock::{InMemoryLockStore, LockRequest, LockStore, ObjectLockGateway};
 pub use provision::BucketProvisioner;
 pub use s3_resign::proxy_to_backend;

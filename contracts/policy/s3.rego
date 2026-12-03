@@ -12,7 +12,15 @@
 #
 # input:
 #   { "subject": "<sa id>", "object": "/s3/<bucket id>/<key>",
-#     "action": "read|write|delete|list", "evidence": null | { ... } }
+#     "action": "read|write|delete|list|lock_read|lock_write|lock_bypass",
+#     "evidence": null | { ... } }
+#
+# The three lock actions are ADR-002 §8. The model treats them exactly as the other four —
+# `matches_grant` compares `policy.action == input.action` and nothing in this file
+# enumerates the action set — so they are independent of `read`/`write` in both directions
+# by construction rather than by a rule that could be got wrong. A bucket with no lock
+# configuration therefore behaves exactly as it did before they existed: the gateway never
+# normalizes a request into one of them.
 # data.s3.policies: the rules that apply to input.subject, shape per contracts/policy/rule.schema.json
 #
 # Default deny. Three ways a request is admitted, mirroring ADR-001 §8:

@@ -22,6 +22,8 @@ export const SEED = {
     archive: 'a0000000-0000-4000-8000-000000000002',
     ungranted: 'a0000000-0000-4000-8000-000000000003',
     otherTenantPhotos: 'b0000000-0000-4000-8000-000000000001',
+    /** Created with Object Lock on and a 365-day retention ceiling (ADR-002). */
+    vault: 'a0000000-0000-4000-8000-000000000004',
   },
 } as const;
 
@@ -51,9 +53,15 @@ export const SERVED_BUCKETS = [
 
 /** The seeded service accounts and what each was granted. */
 export const ACCOUNTS = {
-  /** read/write/delete/list on `photos`, read/list on `archive`. */
+  /**
+   * read/write/delete/list on `photos`, read/list on `archive`, and on `vault`
+   * everything including all three Object Lock actions.
+   */
   full: { id: '11111111-1111-4111-8111-111111111111', salt: 'salt-full' },
-  /** read/list on `photos` only. */
+  /**
+   * read/list on `photos`; read/write/list on `vault` with **no** lock action, which is
+   * what makes it the control for every lock refusal.
+   */
   readonly: { id: '22222222-2222-4222-8222-222222222222', salt: 'salt-readonly' },
   /** A valid credential with no grants at all. */
   none: { id: '33333333-3333-4333-8333-333333333333', salt: 'salt-none' },
@@ -154,18 +162,28 @@ export function backendClient(): S3Client {
 }
 
 /** What an AWS SDK error turns into once you strip the SDK's wrapping. */
-export type S3Failure = { name: string; code: string | undefined; status: number | undefined };
+export type S3Failure = {
+  name: string;
+  code: string | undefined;
+  status: number | undefined;
+  message: string | undefined;
+};
 
 /** Run `operation`, expecting it to fail, and return the S3 error it failed with. */
 export async function failure(operation: Promise<unknown>): Promise<S3Failure> {
   try {
     await operation;
   } catch (error) {
-    const err = error as { name?: string; $metadata?: { httpStatusCode?: number } };
+    const err = error as { name?: string; message?: string; $metadata?: { httpStatusCode?: number } };
     return {
       name: err.name ?? 'Unknown',
       code: (error as { Code?: string }).Code ?? err.name,
       status: err.$metadata?.httpStatusCode,
+      // ADR-002 §7 makes the *message* the contract for the refusals that name a field —
+      // the retention ceiling says which ceiling, because the caller can act on it. A
+      // helper that dropped it could only assert the status code, which those rows share
+      // with every other wrong value.
+      message: err.message,
     };
   }
   throw new Error('expected the operation to be refused, but it succeeded');

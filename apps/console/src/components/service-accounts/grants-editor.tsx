@@ -12,13 +12,26 @@ import { FormMessage } from '../form-message';
 import { SubmitButton } from '../submit-button';
 import { setGrantAction } from './actions';
 
-/** In the order the gateway normalizes a request into (`contracts/src/policy.ts`). */
+/**
+ * In the order the gateway normalizes a request into (`contracts/src/policy.ts`).
+ *
+ * The three Object Lock actions of ADR-002 §8 are deliberately absent: offering them
+ * before the console can show a retention would be a checkbox with nothing behind it
+ * (SUP-995). A grant that already holds one is shown as a read-only badge and preserved
+ * across a save — but "remove access" still revokes it, because an admin who clears every
+ * box and is told the grant was saved has to be right about what the key can still do.
+ */
 const ACTIONS: { id: PolicyAction; label: string; hint: string }[] = [
   { id: 'list', label: 'List', hint: 'ListObjectsV2, HeadBucket' },
   { id: 'read', label: 'Read', hint: 'GetObject, HeadObject' },
   { id: 'write', label: 'Write', hint: 'PutObject, multipart' },
   { id: 'delete', label: 'Delete', hint: 'DeleteObject(s)' },
 ];
+
+/** The actions a grant holds that this editor has no checkbox for. */
+function unrendered(actions: PolicyAction[]): PolicyAction[] {
+  return actions.filter((action) => !ACTIONS.some((rendered) => rendered.id === action));
+}
 
 export interface GrantsEditorProps {
   accountId: string;
@@ -56,6 +69,7 @@ export function GrantsEditor({ accountId, buckets, grants }: GrantsEditorProps) 
 
 function GrantRow({ accountId, bucket, actions }: { accountId: string; bucket: Bucket; actions: PolicyAction[] }) {
   const [state, submit] = React.useActionState(setGrantAction, IDLE);
+  const preserved = unrendered(actions);
 
   React.useEffect(() => {
     if (state.status === 'ok') toast.success(`Grants for ${bucket.name} saved.`);
@@ -74,6 +88,16 @@ function GrantRow({ accountId, bucket, actions }: { accountId: string; bucket: B
         <form action={submit} className="flex flex-col gap-3">
           <input type="hidden" name="accountId" value={accountId} />
           <input type="hidden" name="bucketId" value={bucket.id} />
+          {/*
+            A save sends the whole action set, so an action this editor cannot show would
+            be revoked by someone ticking an unrelated box. Carrying it as a hidden field
+            keeps a lock grant set through the API intact until SUP-995 gives it a
+            checkbox — and the badges below say it is there, so "nothing ticked" never
+            means "nothing granted" without saying so.
+          */}
+          {unrendered(actions).map((action) => (
+            <input key={action} type="hidden" name="actions" value={action} />
+          ))}
           <div className="flex flex-wrap gap-2">
             {ACTIONS.map((action) => (
               // As on the bucket-mode picker: the label is the action's name, and the
@@ -106,11 +130,29 @@ function GrantRow({ accountId, bucket, actions }: { accountId: string; bucket: B
               </div>
             ))}
           </div>
+          {preserved.length > 0 ? (
+            <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+              <span>Also granted, and kept by a save:</span>
+              {preserved.map((action) => (
+                <Badge key={action} variant="outline" className="font-mono">
+                  {action}
+                </Badge>
+              ))}
+            </p>
+          ) : null}
           <FormMessage error={state.error} />
-          <div>
+          <div className="flex flex-wrap items-center gap-2">
             <SubmitButton size="sm" pendingLabel="Saving…">
               Save {bucket.name}
             </SubmitButton>
+            {actions.length > 0 ? (
+              // Clearing every checkbox preserves the hidden actions, which is right for a
+              // save and wrong for a revocation. This is the revocation: it drops the
+              // whole grant, lock actions included.
+              <SubmitButton size="sm" variant="outline" name="revoke" value="all" pendingLabel="Removing…">
+                Remove all access
+              </SubmitButton>
+            ) : null}
           </div>
         </form>
       </CardContent>
