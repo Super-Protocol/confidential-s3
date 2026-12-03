@@ -249,6 +249,13 @@ Two more rough edges worth knowing about rather than discovering:
   cannot change the status. The gateway reads the body and declines to lock an object the
   completion did not create; the client still sees the backend's answer verbatim, and has
   to read it to learn the upload failed.
+- **A write that lands and whose lock does not is `500 LockNotRecorded`** — its own code,
+  not the `InternalError` that `Config`, `Server`, `Io` and `Policy` failures answer with.
+  It is the only `5xx` here that says something specific about what happened: the bytes
+  replaced the object and the lock the request asked for is missing, so the thing to do is
+  read the object's lock and set it again. Telling it apart from a generic server fault by
+  matching the message would be a client depending on prose, and a control plane that
+  could not tell them apart would report a failed upload as a successful one.
 
 ### Payload signing modes
 

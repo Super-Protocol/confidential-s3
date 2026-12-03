@@ -45,6 +45,34 @@ Bytes do not pass through a server action: `src/app/bff/buckets/[bucketId]/objec
 holds two route handlers that stream a body in either direction, and upload uses
 `XMLHttpRequest` because it is still the only browser API that reports progress.
 
+## Object Lock
+
+ADR-002, and the console is the half of it a human sees. Three things shape the screens:
+
+- **The flag is creation-time only**, so the create form says so rather than letting
+  someone look for it on a bucket that can never have it. The form also collects the
+  retention ceiling, and starts it at a finite value — a `COMPLIANCE` retention is the one
+  thing here no credential can undo, so "unlimited" is the wrong default (ADR-002 §6.1).
+- **A refusal has to be readable.** The data plane answers a locked delete with an opaque
+  `403 AccessDenied` on purpose; the console says what holds the object and until when, and
+  whether the reader can do anything about it. Both halves exist: the browser pre-empts the
+  delete it has just rendered as refused, and the control plane turns the authoritative
+  refusal into the same sentence for the case where the page was stale.
+- **The product's claims are strings, not JSX.** Every sentence the console makes about
+  what a mode guarantees lives in `src/components/objects/object-lock.ts` and is unit
+  tested, because two of them are bounded by ADR-002 §11: a `COMPLIANCE` retention cannot
+  be shortened through any API *this deployment exposes* — not "not even the account root"
+  — and an `external` bucket's protection ends where the gateway's monopoly on its backend
+  ends.
+
+A governance bypass is offered to an `admin` alone, as a disclosure that has to be opened
+rather than a checkbox beside Delete, and never for a `COMPLIANCE` retention or a legal
+hold — neither yields to it. The matching `lock_bypass` checkbox in the service-account
+editor is admin-only for the same reason, and refused by the control plane whatever this
+console renders: an admin-only override here would protect nothing if a `user` could grant
+itself a key that overrides a retention from any S3 client. Everything else about a lock is
+open to both roles, because the control plane's bucket and object routes are.
+
 ## Configuration
 
 | Variable | Meaning |

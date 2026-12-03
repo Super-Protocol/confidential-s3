@@ -43,6 +43,25 @@ export const CONSOLE_GRANT_ACTIONS: readonly PolicyAction[] = POLICY_ACTIONS.fil
 );
 
 /**
+ * What the console's *second* system account is granted, and the only place
+ * `lock_bypass` is handed to the control plane.
+ *
+ * ADR-002 §6 makes bypassing a `GOVERNANCE` retention a deliberate, separately grantable
+ * act, and the console offers it to an `admin` alone. It is a separate credential rather
+ * than three more actions on {@link CONSOLE_GRANT_ACTIONS} so that the key every file
+ * listing, download and upload is signed with cannot bypass a retention at all — and so
+ * that the grant exists only in a workspace where an admin has actually used it, which
+ * makes its row the record that they did.
+ *
+ * Narrower than {@link CONSOLE_GRANT_ACTIONS} in every other respect: a bypass is only
+ * ever used to delete, overwrite or lift a `GOVERNANCE` lock, so this credential has no
+ * `read` and no `list`. It cannot touch a `COMPLIANCE` retention either — that is the
+ * gateway's refusal, not this list's, and ADR-002 §11 promises it to every credential
+ * including one holding `lock_bypass`.
+ */
+export const CONSOLE_BYPASS_GRANT_ACTIONS: readonly PolicyAction[] = ['write', 'delete', 'lock_write', 'lock_bypass'];
+
+/**
  * One declarative condition on a field of the evidence document.
  *
  * `glob` is evaluated by the gateway's Rego engine (regorus, backed by `wax`), which

@@ -261,9 +261,16 @@ impl GatewayError {
                 "NoSuchObjectLockConfiguration",
                 "The specified object does not have an ObjectLock configuration".into(),
             ),
+            // A code of its own, and not `InternalError`. This is the only `5xx` here that
+            // a client can act on — the write landed, so the thing to do is check the
+            // object's lock and set it again — and `InternalError` is what `Config`,
+            // `Server`, `Io` and `Policy` failures above all answer with. A caller that
+            // had to tell them apart by matching the message would be depending on
+            // prose, and a control plane that could not tell them apart would report a
+            // failed upload as a successful one with a missing lock.
             GatewayError::LockNotRecorded(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalError",
+                "LockNotRecorded",
                 "The object was written, but the object lock for it could not be recorded. \
                  The object's existing lock, if any, is unchanged."
                     .into(),
@@ -438,6 +445,11 @@ mod tests {
                 StatusCode::BAD_REQUEST,
                 "BadDigest",
             ),
+            (
+                GatewayError::LockNotRecorded("a.jpg".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "LockNotRecorded",
+            ),
         ] {
             let s3 = err.to_s3_error();
             assert_eq!(s3.status, status, "{code}");
@@ -452,7 +464,14 @@ mod tests {
         // request half-succeeded, because it did.
         let s3 = GatewayError::LockNotRecorded("photos/a.jpg".into()).to_s3_error();
         assert_eq!(s3.status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(s3.code, "InternalError");
+        // Its own code, so that a client — and the control plane rendering this for a
+        // human — can tell it from the `InternalError` that every other server fault
+        // answers with. The two mean opposite things about whether the bytes arrived.
+        assert_eq!(s3.code, "LockNotRecorded");
+        assert_ne!(
+            s3.code,
+            GatewayError::Server("anything".into()).to_s3_error().code
+        );
         assert!(s3.message.contains("was written"), "{}", s3.message);
         assert!(s3.message.contains("unchanged"), "{}", s3.message);
         // And it does not echo the key back, like every other message here.

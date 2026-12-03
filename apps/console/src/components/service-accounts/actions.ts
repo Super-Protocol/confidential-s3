@@ -125,8 +125,9 @@ export async function setGrantAction(previous: FormState, formData: FormData): P
   const id = String(formData.get('accountId') ?? '');
   const bucketId = String(formData.get('bucketId') ?? '');
   // "Remove all access" revokes outright. A save preserves the actions the editor has no
-  // checkbox for — the Object Lock ones, until SUP-995 — so clearing every box is a save
-  // of those, not a revocation; this button is the revocation.
+  // checkbox for on this bucket — an Object Lock grant set through the API on a bucket
+  // without locking — so clearing every box is a save of those, not a revocation; this
+  // button is the revocation.
   const revoke = formData.get('revoke') === 'all';
   const actions = revoke ? [] : (formData.getAll('actions').map(String) as PolicyAction[]);
 
