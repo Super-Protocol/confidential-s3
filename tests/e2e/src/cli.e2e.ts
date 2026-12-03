@@ -16,11 +16,12 @@
  */
 
 import { execFile } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { ACCOUNTS, credentialsFor, gatewayEndpoint, LOCKED_BUCKETS, REGION } from './harness';
+import { ACCOUNTS, credentialsFor, gatewayEndpoint, LOCKED_BUCKETS, REGION, SERVED_BUCKETS } from './harness';
 
 const run = promisify(execFile);
 
@@ -40,14 +41,21 @@ const awsEnv = {
   AWS_S3_ADDRESSING_STYLE: 'path',
   AWS_EC2_METADATA_DISABLED: 'true',
   AWS_PAGER: '',
-  // `aws s3 cp` otherwise frames the body as `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, which
-  // the re-sign path forwards to the backend verbatim — and Garage refuses the literal
-  // ("Invalid content sha256 hash"). That is an upload-path gap, unrelated to Object
-  // Lock, and the same failure appears on a bucket with no locking; the lock and
-  // versioning verbs are what this file is here to witness, so the upload that sets them
-  // up asks for the plain hex SHA-256 every backend understands.
-  AWS_REQUEST_CHECKSUM_CALCULATION: 'when_required',
+  // No `AWS_REQUEST_CHECKSUM_CALCULATION` here, on purpose. The CLI's default frames the
+  // body as `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, which the re-sign path used to forward
+  // verbatim — and Garage refuses the literal ("Invalid content sha256 hash"), so every
+  // `aws s3 cp` below failed and the suite had to ask for the plain hex SHA-256 instead.
+  // SUP-999 decodes the framing at the gateway, and the whole point of this file is that
+  // the tools work the way a customer runs them, with nothing exported first.
 };
+
+/** `aws s3 …` — the high-level commands, which print prose rather than JSON. */
+async function awsS3(...args: string[]): Promise<string> {
+  const { stdout, stderr } = await run(AWS as string, ['--endpoint-url', gatewayEndpoint(), 's3', ...args], {
+    env: awsEnv,
+  });
+  return `${stdout}${stderr}`;
+}
 
 /** `aws s3api …`, with the JSON it prints parsed. */
 async function aws<T = Record<string, unknown>>(...args: string[]): Promise<T> {
@@ -69,8 +77,18 @@ async function awsFailure(...args: string[]): Promise<string> {
 }
 
 /** A local file to upload, so neither client has to be driven through a pipe. */
+const PAYLOAD_TEXT = 'cli bytes';
 const payload = join(mkdtempSync(join(tmpdir(), 'cs3-cli-')), 'payload.txt');
-writeFileSync(payload, 'cli bytes');
+writeFileSync(payload, PAYLOAD_TEXT);
+
+/**
+ * A file past the AWS CLI's 8 MiB multipart threshold, so `aws s3 cp` takes the
+ * `CreateMultipartUpload` / `UploadPart` / `CompleteMultipartUpload` route rather than a
+ * single `PutObject` (SUP-999). Pseudo-random rather than zeroes, so a truncated or
+ * reordered part cannot compare equal by accident.
+ */
+const bigPayload = join(mkdtempSync(join(tmpdir(), 'cs3-cli-big-src-')), 'big.bin');
+writeFileSync(bigPayload, randomBytes(12 * 1024 * 1024));
 
 /** A throwaway config directory, so `mc` never reads or writes the user's own aliases. */
 const mcConfigDir = process.env.E2E_MC_CONFIG_DIR ?? mkdtempSync(join(tmpdir(), 'cs3-mc-'));
@@ -88,6 +106,66 @@ const describeCli = AWS && MC ? describe : describe.skip;
 if (!AWS || !MC) {
   console.warn('skipping the aws/mc specs: E2E_AWS_CLI and E2E_MC are not set (E2E_SKIP_CLI=1?)');
 }
+
+describeCli('the AWS CLI with nothing configured', () => {
+  // SUP-999. The default `request_checksum_calculation = when_supported` frames the body
+  // as `aws-chunked` and announces `x-amz-content-sha256:
+  // STREAMING-UNSIGNED-PAYLOAD-TRAILER`; the gateway used to forward both, and Garage —
+  // behind every `internal` bucket — reads the literal as a hex digest and refuses the
+  // upload. So `aws s3 cp` did not work out of the box on two of the three modes, and the
+  // workaround was an environment variable a customer has no reason to know about.
+  //
+  // Every mode, because the failure was per-backend: `external_encrypted` already decoded
+  // the framing (it has to seal the plaintext), so a suite that only used that one would
+  // have passed throughout.
+  describe.each(SERVED_BUCKETS)('on a $mode bucket', ({ bucket }) => {
+    it('aws s3 cp uploads and downloads the file unchanged', async () => {
+      const key = `cli-default/${bucket}.txt`;
+      await awsS3('cp', payload, `s3://${bucket}/${key}`);
+
+      const readBack = join(mkdtempSync(join(tmpdir(), 'cs3-cli-down-')), 'payload.txt');
+      await awsS3('cp', `s3://${bucket}/${key}`, readBack);
+      expect(readFileSync(readBack, 'utf8')).toBe(PAYLOAD_TEXT);
+    });
+
+    it('aws s3 cp round-trips a file past the multipart threshold', async () => {
+      // The CLI switches to multipart above 8 MiB, and real customer data is over that.
+      // Three more things carry the checksum intent there: `CreateMultipartUpload`
+      // announces the algorithm (`CRC64NVME`, which Garage does not know — it knows
+      // CRC32, CRC32C, SHA1 and SHA256), every `UploadPart` sends that part's checksum in
+      // a trailer, and `CompleteMultipartUpload` restates them in the part list. The
+      // gateway answers all three itself, so the backend's own set of algorithms does not
+      // decide which uploads work.
+      const key = `cli-default/${bucket}-multipart.bin`;
+      await awsS3('cp', bigPayload, `s3://${bucket}/${key}`);
+
+      const readBack = join(mkdtempSync(join(tmpdir(), 'cs3-cli-big-')), 'big.bin');
+      await awsS3('cp', `s3://${bucket}/${key}`, readBack);
+      // Byte for byte, because a reassembled multipart object is exactly where a
+      // mishandled part boundary would show up.
+      expect(readFileSync(readBack).equals(readFileSync(bigPayload))).toBe(true);
+    });
+
+    it('aws s3 sync uploads a whole directory', async () => {
+      // `sync` is the command that uploads many objects in one go, each one framed the
+      // same way — and the one a customer reaches for first with real data.
+      const source = mkdtempSync(join(tmpdir(), 'cs3-cli-sync-'));
+      writeFileSync(join(source, 'one.txt'), 'first');
+      writeFileSync(join(source, 'two.txt'), 'second');
+      // One file over the multipart threshold, so `sync` exercises both upload shapes in
+      // the one command a customer actually runs over a directory of real data.
+      copyFileSync(bigPayload, join(source, 'big.bin'));
+
+      const prefix = `cli-sync/${bucket}`;
+      await awsS3('sync', source, `s3://${bucket}/${prefix}`);
+
+      const listed = await awsS3('ls', '--recursive', `s3://${bucket}/${prefix}/`);
+      expect(listed).toContain('one.txt');
+      expect(listed).toContain('two.txt');
+      expect(listed).toContain('big.bin');
+    });
+  });
+});
 
 describeCli('the AWS CLI against a lock-enabled bucket', () => {
   beforeAll(async () => {
@@ -108,9 +186,7 @@ describeCli('the AWS CLI against a lock-enabled bucket', () => {
     const key = `cli/${bucket}.txt`;
 
     beforeAll(async () => {
-      await run(AWS as string, ['--endpoint-url', gatewayEndpoint(), 's3', 'cp', payload, `s3://${bucket}/${key}`], {
-        env: awsEnv,
-      });
+      await awsS3('cp', payload, `s3://${bucket}/${key}`);
     });
 
     it('get-bucket-versioning says Enabled', async () => {

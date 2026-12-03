@@ -14,10 +14,11 @@
 //!
 //! - a plain body (a full payload hash, or `UNSIGNED-PAYLOAD` from a presigned PUT) —
 //!   the body is the plaintext;
-//! - **`STREAMING-UNSIGNED-PAYLOAD-TRAILER`** — `aws-chunked` framing with the checksum
-//!   in a trailer. The default for a streaming `PutObject` from the JS SDK v3. There is
-//!   no chain to verify, so the decoder strips the framing and holds the payload to the
-//!   length the caller declared;
+//! - **`STREAMING-UNSIGNED-PAYLOAD[-TRAILER]`** — `aws-chunked` framing, with the
+//!   checksum in a trailer in the `-TRAILER` form. The AWS CLI v2 default, and the
+//!   default for a streaming `PutObject` from the JS SDK v3. There is no chain to verify,
+//!   so the decoder strips the framing, holds the payload to the length the caller
+//!   declared, and holds a trailing `x-amz-checksum-*` to the payload itself (SUP-999);
 //! - **`STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-TRAILER]`** — `aws-chunked` framing where
 //!   every frame carries a signature chained from the client's seed. The AWS Java SDK's
 //!   default `PutObject` over plain HTTP. The chain is verified against the caller's own
@@ -55,6 +56,7 @@ use gateway_auth::sigv4::chunked::{ChunkedDecoder, PayloadFraming, SignedChunked
 use gateway_core::GatewayError;
 use gateway_crypto::stream::ByteStream;
 
+use crate::checksum::TrailerDigests;
 use crate::chunked_body::{decode_chunked_stream, VerificationOutcome};
 
 use super::origin::body_stream;
@@ -93,9 +95,9 @@ pub(crate) fn plaintext_of(
                 verification: None,
             })
         }
-        // Framing with nothing signed over it: strip it, and hold the payload to the
-        // length the caller declared, which is all there is to hold it to.
-        (PayloadFraming::Unsigned, _) => ChunkedDecoder::unsigned(Some(len)),
+        // Framing with nothing signed over it: strip it, hold the payload to the length
+        // the caller declared, and hold a trailing checksum to the payload.
+        (PayloadFraming::Unsigned { trailer }, _) => ChunkedDecoder::unsigned(Some(len), trailer),
         // Every frame signed, chained from the seed signature the authenticator already
         // checked. Verified here, byte for byte, before any of it is committed.
         (PayloadFraming::Signed { .. }, Some(chain)) => chain.decoder(len),
@@ -113,7 +115,8 @@ pub(crate) fn plaintext_of(
         }
     };
 
-    let (stream, verification) = decode_chunked_stream(decoder, raw);
+    let (stream, verification) =
+        decode_chunked_stream(decoder, TrailerDigests::announced(&parts.headers), raw);
     Ok(Plaintext {
         stream,
         len,
@@ -169,14 +172,15 @@ mod tests {
         Body::from_stream(futures_util::stream::iter(frames))
     }
 
-    /// The unsigned framing the JS SDK v3 sends, declaring `decoded_length` bytes of
-    /// payload.
+    /// The unsigned framing the AWS CLI v2 and the JS SDK v3 send, declaring
+    /// `decoded_length` bytes of payload and a CRC32 to follow them.
     fn unsigned(decoded_length: usize) -> Parts {
         let length = decoded_length.to_string();
         parts(&[
             ("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
             ("content-encoding", "aws-chunked"),
             ("x-amz-decoded-content-length", &length),
+            ("x-amz-trailer", "x-amz-checksum-crc32"),
         ])
     }
 
@@ -241,14 +245,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_trailer_after_the_last_frame_is_not_payload() {
-        let (read, _) = read(
+    async fn a_trailer_after_the_last_frame_is_not_payload_but_is_checked() {
+        // The trailing block is framing, not plaintext: sealing it would lengthen the
+        // object. What it claims about the payload is still held to the payload — the
+        // CRC32 here is `data`'s own (SUP-999).
+        for frame in [1usize, 5, 1024] {
+            let (read, recorded) = read(
+                4,
+                b"4\r\ndata\r\n0\r\nx-amz-checksum-crc32:rfPzYw==\r\n\r\n",
+                frame,
+            )
+            .await;
+            assert_eq!(read.unwrap(), b"data", "frame size {frame}");
+            assert!(recorded.is_none(), "frame size {frame}: {recorded:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trailing_checksum_of_other_bytes_stops_the_plaintext_short() {
+        // One plaintext byte short is one sealed chunk short, so the backend's write
+        // cannot complete and no index row is written. Accepting it would have told the
+        // caller its bytes arrived intact after checking nothing.
+        let (read, recorded) = read(
             4,
-            b"4\r\ndata\r\n0\r\nx-amz-checksum-crc32:abcd=\r\n\r\n",
+            b"4\r\ndata\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n",
             5,
         )
         .await;
-        assert_eq!(read.unwrap(), b"data");
+
+        assert!(read.is_err());
+        assert!(
+            matches!(recorded, Some(GatewayError::BadDigest)),
+            "{recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_trailing_checksum_the_request_never_announced_is_refused() {
+        // `x-amz-trailer` is signed, so a body sending a trailer it never declared has
+        // contradicted its own signature — and no digest was prepared to check it with.
+        let parts = parts(&[
+            ("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
+            ("content-encoding", "aws-chunked"),
+            ("x-amz-decoded-content-length", "4"),
+        ]);
+        let Plaintext {
+            mut stream,
+            verification,
+            ..
+        } = plaintext_of(
+            &parts,
+            None,
+            body_of(
+                b"4\r\ndata\r\n0\r\nx-amz-checksum-crc32:rfPzYw==\r\n\r\n",
+                5,
+            ),
+        )
+        .expect("unsigned framing is read");
+
+        let mut failed = false;
+        while let Some(next) = stream.next().await {
+            failed |= next.is_err();
+        }
+        assert!(failed);
+        assert!(
+            matches!(
+                verification.and_then(|outcome| outcome.take()),
+                Some(GatewayError::InvalidRequest(_))
+            ),
+            "an unannounced trailing checksum must be refused in words"
+        );
     }
 
     #[tokio::test]
@@ -355,7 +421,7 @@ mod tests {
         // The wire length is larger than the payload; sealing the wire length would
         // produce an object 176 bytes too long.
         assert_eq!(
-            declared_length(&chunked.headers, PayloadFraming::Unsigned).unwrap(),
+            declared_length(&chunked.headers, PayloadFraming::Unsigned { trailer: true }).unwrap(),
             1024
         );
     }

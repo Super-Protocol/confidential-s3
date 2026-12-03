@@ -575,9 +575,27 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
         // window stays open on `internal` and `external` and is recorded in
         // `apps/gateway/README.md` beside the retention one rather than left implied.
         let guarded = guard_with_if_match(&mut parts, operation, version_guard.as_ref())?;
+
+        // A completion restates each part's checksum, and the algorithm that would have
+        // made the backend store one was dropped before re-signing — so the document is
+        // re-emitted without them, keeping the two requests consistent whatever the
+        // backend is. See `gateway_proxy::multipart`.
+        let outbound = if operation == Operation::CompleteMultipartUpload {
+            let completion =
+                gateway_proxy::multipart::without_part_checksums(&parts.headers, Body::new(body))
+                    .await?;
+            // The headers now describe the document the backend is about to receive
+            // rather than the one that arrived — length, payload hash, and the digests
+            // the client stated about its own copy.
+            completion.describe(&mut parts.headers)?;
+            Body::from(completion.document)
+        } else {
+            Body::new(body)
+        };
+
         let response = proxy_to_backend(
             parts.clone(),
-            Body::new(body),
+            outbound,
             &backend,
             &key,
             authed.signed_chunks.as_ref(),
@@ -1972,6 +1990,17 @@ mod tests {
     /// backend's and appears nowhere else.
     const BACKEND_UPLOAD_ID: &str = "backend-upload-7f3c";
 
+    /// A `CompleteMultipartUpload` body with a part list, as a client actually sends one.
+    ///
+    /// An empty document used to reach the backend untouched; since SUP-999 the re-sign
+    /// path re-emits the part list without the checksums the client restates in it, so a
+    /// completion has to carry a list the gateway can read — which is what every SDK
+    /// sends and what S3 itself requires.
+    const COMPLETION: &str = concat!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber>",
+        "<ETag>\"etag-1\"</ETag></Part></CompleteMultipartUpload>",
+    );
+
     /// The ETag the fake backend reports for an object, and the one it reports for a
     /// completed multipart upload. A plaintext bucket's version id is minted over it
     /// (ADR-002 §1.1), so a test can tell "a different object" from "the same one".
@@ -3289,7 +3318,7 @@ mod tests {
         let state = state_with(&engine, vault_rules(&[]));
         let (status, headers, body) = send_response(
             state,
-            signed_with("POST", VAULT, "uploadId=u", "sa-1", &[], ""),
+            signed_with("POST", VAULT, "uploadId=u", "sa-1", &[], COMPLETION),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -3504,7 +3533,7 @@ mod tests {
                     &format!("uploadId={BACKEND_UPLOAD_ID}"),
                     "sa-1",
                     &[],
-                    "<CompleteMultipartUpload/>",
+                    COMPLETION,
                 ),
             ),
         ];
@@ -4225,7 +4254,7 @@ mod tests {
                 &format!("uploadId={BACKEND_UPLOAD_ID}"),
                 "sa-1",
                 &[],
-                "<CompleteMultipartUpload/>",
+                COMPLETION,
             ),
         )
         .await;
@@ -4322,7 +4351,7 @@ mod tests {
                 &format!("uploadId={BACKEND_UPLOAD_ID}"),
                 "sa-1",
                 &[],
-                "<CompleteMultipartUpload/>",
+                COMPLETION,
             ),
         )
         .await;
@@ -4440,7 +4469,7 @@ mod tests {
                 &format!("uploadId={BACKEND_UPLOAD_ID}"),
                 "sa-1",
                 &[],
-                "<CompleteMultipartUpload/>",
+                COMPLETION,
             ),
         )
         .await;
@@ -4550,7 +4579,7 @@ mod tests {
                 "uploadId=my-own-upload",
                 "sa-1",
                 &[],
-                "<CompleteMultipartUpload/>",
+                COMPLETION,
             ),
         )
         .await;
@@ -4605,7 +4634,7 @@ mod tests {
         for (method, query, body) in [
             ("PUT", "", "bytes"),
             ("POST", "uploads=", ""),
-            ("POST", "uploadId=u1", "<CompleteMultipartUpload/>"),
+            ("POST", "uploadId=u1", COMPLETION),
             ("DELETE", "", ""),
         ] {
             let (status, response) = send(
@@ -4910,12 +4939,21 @@ mod tests {
         let external = fake_engine().await;
         let state = state_with_external(&engine, &external, default_rules());
 
-        for (method, path, query) in [
-            ("POST", "/outsourced/big.bin", "uploads="),
-            ("PUT", "/outsourced/big.bin", "partNumber=1&uploadId=u1"),
-            ("POST", "/outsourced/big.bin", "uploadId=u1"),
+        for (method, path, query, body) in [
+            ("POST", "/outsourced/big.bin", "uploads=", ""),
+            (
+                "PUT",
+                "/outsourced/big.bin",
+                "partNumber=1&uploadId=u1",
+                "bytes",
+            ),
+            ("POST", "/outsourced/big.bin", "uploadId=u1", COMPLETION),
         ] {
-            let (status, _) = send(state.clone(), signed(method, path, query, "sa-1")).await;
+            let (status, _) = send(
+                state.clone(),
+                signed_with(method, path, query, "sa-1", &[], body),
+            )
+            .await;
             assert_eq!(status, StatusCode::OK, "{method} {path}?{query}");
         }
 
@@ -5053,12 +5091,21 @@ mod tests {
     async fn the_multipart_sequence_is_forwarded_with_its_subresources_intact() {
         let engine = fake_engine().await;
         let state = granted(&engine);
-        for (method, path, query) in [
-            ("POST", "/photos/big.bin", "uploads="),
-            ("PUT", "/photos/big.bin", "partNumber=1&uploadId=u1"),
-            ("POST", "/photos/big.bin", "uploadId=u1"),
+        for (method, path, query, body) in [
+            ("POST", "/photos/big.bin", "uploads=", ""),
+            (
+                "PUT",
+                "/photos/big.bin",
+                "partNumber=1&uploadId=u1",
+                "bytes",
+            ),
+            ("POST", "/photos/big.bin", "uploadId=u1", COMPLETION),
         ] {
-            let (status, _) = send(state.clone(), signed(method, path, query, "sa-1")).await;
+            let (status, _) = send(
+                state.clone(),
+                signed_with(method, path, query, "sa-1", &[], body),
+            )
+            .await;
             assert_eq!(status, StatusCode::OK, "{method} {path}?{query}");
         }
 

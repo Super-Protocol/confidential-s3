@@ -21,6 +21,7 @@ mod chunked_body;
 pub mod encrypted;
 mod exact_len_body;
 pub mod forwarder;
+pub mod multipart;
 pub mod object_lock;
 pub mod provision;
 pub mod s3_resign;

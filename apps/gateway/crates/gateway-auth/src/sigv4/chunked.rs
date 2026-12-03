@@ -1,16 +1,15 @@
-//! Signed `aws-chunked` payloads — `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`.
+//! `aws-chunked` payloads — signed and unsigned.
 //!
 //! New in stage 3; the source gatekeeper had nothing like it.
 //!
 //! ## Why this exists
 //!
-//! Most clients describe their payload in a way the gateway can forward untouched: a
-//! full-payload SHA-256 (boto3, aws CLI), `UNSIGNED-PAYLOAD` (presigned), or
-//! `STREAMING-UNSIGNED-PAYLOAD-TRAILER` (JS SDK v3 flexible checksums) — in all three
-//! the bytes on the wire are the bytes the backend should see, or framing the backend
-//! itself understands with nothing in it that depends on who signed the request.
+//! Some clients describe their payload in a way the gateway can forward untouched: a
+//! full-payload SHA-256 (boto3, and the aws CLI with checksums off), or
+//! `UNSIGNED-PAYLOAD` (presigned). There the bytes on the wire are the bytes the backend
+//! should see.
 //!
-//! Signed `aws-chunked` is different. The body arrives as
+//! `aws-chunked` framing is not. The body arrives as
 //!
 //! ```text
 //! <hex-size>;chunk-signature=<64 hex>\r\n<size bytes>\r\n
@@ -18,22 +17,37 @@
 //! 0;chunk-signature=<64 hex>\r\n
 //! ```
 //!
-//! and every chunk signature is chained from the *seed* signature in the caller's
-//! `Authorization` header, under the caller's own signing key. The gateway re-signs for
-//! the backend with a different credential, so the seed changes and every chunk
-//! signature in the body becomes wrong: forwarding such a body verbatim earns an opaque
-//! signature error from the backend for a request the gateway had already authenticated
-//! and authorized (SUP-125).
+//! — the unsigned form, `STREAMING-UNSIGNED-PAYLOAD[-TRAILER]`, is the same without the
+//! `;chunk-signature=` extension — and the gateway decodes both, for two different
+//! reasons.
 //!
-//! So the gateway terminates the framing instead: it verifies the chunk chain with the
-//! caller's key — the same integrity check the backend would have performed — and
-//! forwards the decoded bytes. This is the default `PutObject` mode of the AWS Java SDK
-//! and of some Go configurations over plain HTTP, which is how a client reaches a
-//! gateway that terminates TLS in front of it.
+//! The unsigned form it decodes because the backend may not accept it: Garage, the engine
+//! behind every `internal` bucket, reads `x-amz-content-sha256:
+//! STREAMING-UNSIGNED-PAYLOAD-TRAILER` as a malformed hex digest and refuses the upload.
+//! That literal is the AWS CLI v2 default, so forwarding the framing made `aws s3 cp`
+//! fail on the first client anyone points at an S3 endpoint (SUP-999). The gateway has no
+//! way to know what its backend supports, so it terminates the framing itself.
+//!
+//! The signed form it *must* decode, whatever the backend accepts. Every chunk signature
+//! is chained from the *seed* signature in the caller's `Authorization` header, under the
+//! caller's own signing key — and the gateway re-signs for the backend with a different
+//! credential, so the seed changes and every chunk signature in the body becomes wrong:
+//! forwarding such a body verbatim earns an opaque signature error from the backend for a
+//! request the gateway had already authenticated and authorized (SUP-125). Instead the
+//! gateway verifies the chain with the caller's key — the same integrity check the backend
+//! would have performed — and forwards the decoded bytes. This is the default `PutObject`
+//! mode of the AWS Java SDK and of some Go configurations over plain HTTP, which is how a
+//! client reaches a gateway that terminates TLS in front of it.
 //!
 //! ## What is verified
 //!
-//! The chain's root is the `Authorization` signature, which
+//! Unsigned framing signs nothing over its frames, so there is nothing in them to check:
+//! what it is held to is the length it declared, exactly, and a trailing
+//! `x-amz-checksum-*` is held to the payload by whoever streamed the bytes past — this
+//! decoder reports the trailer through [`ChunkedDecoder::trailers`] rather than
+//! discarding it.
+//!
+//! For signed framing the chain's root is the `Authorization` signature, which
 //! [`super::signature::verify_s3_signature`] has already checked, and which covers
 //! `x-amz-content-sha256` and `x-amz-decoded-content-length`. From there each chunk's
 //! signature covers the previous signature and the SHA-256 of the chunk's data, and the
@@ -65,6 +79,11 @@ pub const STREAMING_SIGNED: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
 /// `x-amz-content-sha256` for signed aws-chunked whose last chunk is followed by
 /// trailing headers (a flexible-checksum upload over plain HTTP).
 pub const STREAMING_SIGNED_TRAILER: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER";
+/// `x-amz-content-sha256` for unsigned aws-chunked framing.
+pub const STREAMING_UNSIGNED: &str = "STREAMING-UNSIGNED-PAYLOAD";
+/// `x-amz-content-sha256` for unsigned aws-chunked whose last chunk is followed by
+/// trailing headers. The AWS CLI v2 default, and the JS SDK v3's streaming upload.
+pub const STREAMING_UNSIGNED_TRAILER: &str = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
 
 /// Longest `<hex-size>;chunk-signature=<hex>` line we will wait for, and longest
 /// trailer block we will buffer. Both are two orders of magnitude above anything an SDK
@@ -84,9 +103,10 @@ pub enum PayloadFraming {
     /// presigned PUT.
     Plain,
     /// `aws-chunked` frames with no per-chunk signature: `STREAMING-UNSIGNED-PAYLOAD`
-    /// and its `-TRAILER` form, which is what the JS SDK v3 sends for a streaming
-    /// upload with flexible checksums.
-    Unsigned,
+    /// and its `-TRAILER` form, which is what the AWS CLI v2 sends by default and what
+    /// the JS SDK v3 sends for a streaming upload with flexible checksums. `trailer` is
+    /// the `-TRAILER` variant, where trailing headers follow the last chunk.
+    Unsigned { trailer: bool },
     /// `aws-chunked` frames whose every chunk is signed under the caller's own key,
     /// chained from its seed signature. `trailer` is the `-TRAILER` variant, where
     /// trailing headers follow the last chunk.
@@ -117,7 +137,12 @@ impl PayloadFraming {
                 .is_some_and(|encoding| encoding.to_ascii_lowercase().contains("aws-chunked"));
 
         if chunked {
-            Self::Unsigned
+            // Either signal is enough: the `-TRAILER` literal says a trailing block
+            // follows, and `x-amz-trailer` names the headers it will carry. A client
+            // that sends one without the other still gets its trailer read.
+            let trailer = payload.eq_ignore_ascii_case(STREAMING_UNSIGNED_TRAILER)
+                || headers.contains_key("x-amz-trailer");
+            Self::Unsigned { trailer }
         } else {
             Self::Plain
         }
@@ -168,7 +193,7 @@ impl SignedChunkedPayload {
     /// computed over `UNSIGNED-PAYLOAD`, and AWS defines no chunk chain rooted in it.
     pub fn detect(parts: &Parts, s3_req: &S3Request, derived_secret: &str) -> Option<Self> {
         let trailer = match PayloadFraming::from_headers(&parts.headers) {
-            PayloadFraming::Plain | PayloadFraming::Unsigned => return None,
+            PayloadFraming::Plain | PayloadFraming::Unsigned { .. } => return None,
             PayloadFraming::Signed { trailer } => trailer,
         };
         if s3_req.is_presigned {
@@ -194,6 +219,7 @@ impl SignedChunkedPayload {
     pub fn decoder(&self, decoded_length: u64) -> ChunkedDecoder {
         ChunkedDecoder {
             previous_signature: self.seed_signature.clone(),
+            expects_trailer: self.expects_trailer,
             chain: Some(self.clone()),
             declared_length: Some(decoded_length),
             ..ChunkedDecoder::empty()
@@ -249,6 +275,14 @@ pub struct ChunkedDecoder {
     /// it, so there is nothing for the decoder to hold it to.
     declared_length: Option<u64>,
     decoded: u64,
+    /// Whether trailing headers follow the last chunk. Signed framing signs them, so
+    /// their absence is a broken chain; unsigned framing only announces them.
+    expects_trailer: bool,
+    /// The trailing headers the body actually sent, lowercased, with the chain's own
+    /// `x-amz-trailer-signature` left out. What a trailing `x-amz-checksum-*` claims is
+    /// not something this decoder can check — it has not kept the payload — so it is
+    /// handed to the data path, which has been running the digest.
+    trailers: Vec<(String, String)>,
     /// Wire bytes received but not yet parsed.
     buffer: Vec<u8>,
     phase: Phase,
@@ -259,13 +293,18 @@ pub struct ChunkedDecoder {
 }
 
 impl ChunkedDecoder {
-    /// A decoder for unsigned `aws-chunked` framing: strip the frames, verify nothing.
+    /// A decoder for unsigned `aws-chunked` framing: strip the frames, verify no
+    /// signature — there is none to verify.
     ///
     /// Pass `declared_length` to have the payload's length held to what the client
-    /// declared; `None` accepts whatever arrives.
-    pub fn unsigned(declared_length: Option<u64>) -> Self {
+    /// declared; `None` accepts whatever arrives. `expects_trailer` says whether the
+    /// request announced trailing headers: with it the block after the final frame is
+    /// read and reported through [`trailers`](Self::trailers) instead of being
+    /// discarded as not-payload.
+    pub fn unsigned(declared_length: Option<u64>, expects_trailer: bool) -> Self {
         Self {
             declared_length,
+            expects_trailer,
             ..Self::empty()
         }
     }
@@ -276,6 +315,8 @@ impl ChunkedDecoder {
             previous_signature: String::new(),
             declared_length: None,
             decoded: 0,
+            expects_trailer: false,
+            trailers: Vec::new(),
             buffer: Vec::new(),
             phase: Phase::ChunkHeader,
             chunk_remaining: 0,
@@ -288,13 +329,6 @@ impl ChunkedDecoder {
     /// Whether each chunk carries a signature this decoder must check.
     fn signed(&self) -> bool {
         self.chain.is_some()
-    }
-
-    /// Whether trailing headers follow the last chunk, signed with it.
-    fn expects_trailer(&self) -> bool {
-        self.chain
-            .as_ref()
-            .is_some_and(|chain| chain.expects_trailer)
     }
 
     /// Feed wire bytes; get back the decoded payload bytes they contained (possibly
@@ -317,8 +351,8 @@ impl ChunkedDecoder {
                 Step::Done => {
                     // A signed body's chain accounts for everything, trailer included,
                     // so anything left over is unaccounted-for bytes. Unsigned framing
-                    // has no such promise and clients do append trailers to it, so
-                    // whatever follows the final frame is simply not payload.
+                    // has no such promise: an announced trailer has already been read by
+                    // the time this is reached, and anything else is not payload.
                     if self.signed() && !self.buffer.is_empty() {
                         return Err(GatewayError::InvalidRequest(
                             "trailing bytes after the final chunk of an aws-chunked body".into(),
@@ -348,14 +382,25 @@ impl ChunkedDecoder {
                 .is_none_or(|declared| self.decoded == declared)
     }
 
+    /// The trailing headers the body sent, available once the framing is complete.
+    ///
+    /// Lowercased, in the order they arrived, without `x-amz-trailer-signature`. Empty
+    /// for a body that sent no trailer, or one whose trailer was never read.
+    pub fn trailers(&self) -> &[(String, String)] {
+        &self.trailers
+    }
+
     /// The body has ended: the chain must have ended with it.
     pub fn finish(&mut self) -> Result<(), GatewayError> {
         // The final chunk's own CRLF is the last thing on the wire, and SDKs disagree on
         // whether they send it at all — so a body that simply stops after the final
-        // chunk has ended properly.
+        // chunk has ended properly. An *unsigned* body that announced a trailer and then
+        // sent none ends here too: nothing signed the announcement, so there is no
+        // missing link, only a claim the caller did not make after all. A signed chain
+        // has to account for its trailer and falls through to the error below.
         if self.phase == Phase::ChunkEnd
             && self.chunk_is_last
-            && !self.expects_trailer()
+            && !(self.expects_trailer && self.signed())
             && self.buffer.len() < 2
         {
             self.verify_chunk()?;
@@ -369,7 +414,13 @@ impl ChunkedDecoder {
             let block = String::from_utf8(std::mem::take(&mut self.buffer)).map_err(|_| {
                 GatewayError::InvalidRequest("trailing headers are not valid UTF-8".into())
             })?;
-            self.verify_trailer(&block)?;
+            self.read_trailer_block(&block)?;
+            self.phase = Phase::Done;
+        }
+
+        // Likewise a body that reached the trailing-header block and ended with nothing
+        // in it.
+        if self.phase == Phase::Trailer && !self.signed() {
             self.phase = Phase::Done;
         }
 
@@ -461,9 +512,10 @@ impl ChunkedDecoder {
         // The final frame is allowed to be followed by something other than its own
         // CRLF: the AWS wire examples put a trailing-header block straight after
         // `0;chunk-signature=…\r\n` while the SDK encoders terminate the empty frame
-        // first, and unsigned framing may carry a trailer this decoder treats as
-        // not-payload. Anywhere else, a frame that does not end in CRLF is broken.
-        let may_be_followed = self.chunk_is_last && (self.expects_trailer() || !self.signed());
+        // first, and unsigned framing may carry whatever it likes past its final frame —
+        // a trailer it announced, which is read, or bytes that are simply not payload.
+        // Anywhere else, a frame that does not end in CRLF is broken.
+        let may_be_followed = self.chunk_is_last && (self.expects_trailer || !self.signed());
 
         if terminated {
             self.consume(2);
@@ -475,7 +527,7 @@ impl ChunkedDecoder {
 
         self.verify_chunk()?;
 
-        self.phase = match (self.chunk_is_last, self.expects_trailer()) {
+        self.phase = match (self.chunk_is_last, self.expects_trailer) {
             (true, true) => Phase::Trailer,
             (true, false) => Phase::Done,
             (false, _) => Phase::ChunkHeader,
@@ -534,19 +586,20 @@ impl ChunkedDecoder {
         })?;
         self.consume(end + 2);
 
-        self.verify_trailer(&block)?;
+        self.read_trailer_block(&block)?;
         self.phase = Phase::Done;
         Ok(Step::Progressed)
     }
 
-    /// Check a trailing-header block against the chain's last link.
+    /// Read a trailing-header block, and check it against the chain's last link when
+    /// there is a chain.
     ///
-    /// Only a signed body ever reaches this: unsigned framing goes straight from its
-    /// final frame to `Done`, and whatever follows is not payload.
-    fn verify_trailer(&mut self, block: &str) -> Result<(), GatewayError> {
-        let Some(chain) = self.chain.as_ref() else {
-            return Ok(());
-        };
+    /// Both framings reach this now. A signed block carries `x-amz-trailer-signature`
+    /// and its absence breaks the chain; an unsigned one has nothing to sign with, so
+    /// what the block says is recorded and nothing is verified *here* — holding a
+    /// trailing `x-amz-checksum-*` to the payload needs a digest of bytes this decoder
+    /// no longer has, and belongs to whoever streamed them past.
+    fn read_trailer_block(&mut self, block: &str) -> Result<(), GatewayError> {
         let mut canonical = String::new();
         let mut signature = None;
         for line in block.split("\r\n").filter(|line| !line.is_empty()) {
@@ -559,9 +612,13 @@ impl ChunkedDecoder {
                 signature = Some(value.to_string());
             } else {
                 canonical.push_str(&format!("{}:{}\n", name, value));
+                self.trailers.push((name, value.to_string()));
             }
         }
 
+        let Some(chain) = self.chain.as_ref() else {
+            return Ok(());
+        };
         let signature = signature.ok_or_else(|| {
             GatewayError::InvalidRequest(
                 "the trailing headers of a signed aws-chunked body carry no signature".into(),
@@ -767,15 +824,30 @@ mod tests {
             PayloadFraming::Signed { trailer: false }
         );
 
-        // Framing the backend — or the encrypted path — decodes for itself.
+        // Framing with nothing signed over it, which both data paths decode. The
+        // `-TRAILER` literal is a trailing block on its own say-so…
         assert_eq!(
             sha256("STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
-            PayloadFraming::Unsigned
+            PayloadFraming::Unsigned { trailer: true }
+        );
+        assert_eq!(
+            sha256("STREAMING-UNSIGNED-PAYLOAD"),
+            PayloadFraming::Unsigned { trailer: false }
+        );
+        // …and so is `x-amz-trailer`, which names the headers that will follow. Either
+        // signal alone is enough, so a trailer is read rather than discarded whichever
+        // way the client announced it.
+        assert_eq!(
+            framing(&[
+                ("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD"),
+                ("x-amz-trailer", "x-amz-checksum-crc32"),
+            ]),
+            PayloadFraming::Unsigned { trailer: true }
         );
         // Some clients declare the framing only in `content-encoding`.
         assert_eq!(
             framing(&[("content-encoding", "aws-chunked")]),
-            PayloadFraming::Unsigned
+            PayloadFraming::Unsigned { trailer: false }
         );
 
         // And bodies that are simply their own payload.
@@ -787,17 +859,18 @@ mod tests {
         );
 
         assert!(!PayloadFraming::Plain.is_chunked());
-        assert!(PayloadFraming::Unsigned.is_chunked());
+        assert!(PayloadFraming::Unsigned { trailer: true }.is_chunked());
         assert!(PayloadFraming::Signed { trailer: false }.is_chunked());
     }
 
-    /// The unsigned form, which the encrypted path decodes to reach the plaintext it
-    /// has to seal. Same parser, no chain.
+    /// The unsigned form, which both data paths decode — the encrypted one to reach the
+    /// plaintext it has to seal, the re-sign one because Garage will not read the
+    /// framing itself (SUP-999). Same parser, no chain.
     mod unsigned {
         use super::*;
 
         fn decode(wire: &[u8], frame: usize) -> Result<Vec<u8>, GatewayError> {
-            let mut decoder = ChunkedDecoder::unsigned(None);
+            let mut decoder = ChunkedDecoder::unsigned(None, false);
             let mut out = Vec::new();
             for piece in wire.chunks(frame.max(1)) {
                 out.extend_from_slice(&decoder.decode(piece)?);
@@ -835,6 +908,41 @@ mod tests {
         }
 
         #[test]
+        fn an_announced_trailer_is_read_rather_than_discarded() {
+            // The decoder cannot check what the checksum claims — it has not kept the
+            // payload — so reporting the block is the whole of its job here. Before
+            // SUP-999 nothing read it at all, on either data path, and a client was told
+            // its bytes arrived intact by a gateway that had not looked.
+            for frame in [1usize, 5, 1024] {
+                let mut decoder = ChunkedDecoder::unsigned(Some(4), true);
+                let wire = b"4\r\ndata\r\n0\r\nx-amz-checksum-crc32:rfPzYw==\r\n\r\n";
+                let mut out = Vec::new();
+                for piece in wire.chunks(frame) {
+                    out.extend_from_slice(&decoder.decode(piece).unwrap());
+                }
+                decoder.finish().unwrap();
+                assert_eq!(out, b"data", "{frame}");
+                assert_eq!(
+                    decoder.trailers(),
+                    [("x-amz-checksum-crc32".to_string(), "rfPzYw==".to_string())],
+                    "{frame}"
+                );
+            }
+        }
+
+        #[test]
+        fn an_announced_trailer_that_never_arrives_is_not_a_broken_body() {
+            // Nothing signed the announcement, so there is no missing link — only a
+            // claim the caller did not make after all. A signed chain is held to its
+            // trailer; this one has nothing to be held to.
+            let mut decoder = ChunkedDecoder::unsigned(Some(4), true);
+            decoder.decode(b"4\r\ndata\r\n0\r\n").unwrap();
+            decoder.finish().unwrap();
+            assert!(decoder.trailers().is_empty());
+            assert!(decoder.is_complete());
+        }
+
+        #[test]
         fn an_empty_payload_is_a_single_zero_frame() {
             assert_eq!(decode(b"0\r\n\r\n", 2).unwrap(), b"");
         }
@@ -859,7 +967,7 @@ mod tests {
 
         #[test]
         fn a_declared_length_is_held_to_when_the_caller_knows_it() {
-            let mut decoder = ChunkedDecoder::unsigned(Some(11));
+            let mut decoder = ChunkedDecoder::unsigned(Some(11), false);
             assert_eq!(
                 decoder
                     .decode(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
@@ -869,7 +977,7 @@ mod tests {
             assert!(decoder.is_complete());
             decoder.finish().unwrap();
 
-            let mut short = ChunkedDecoder::unsigned(Some(99));
+            let mut short = ChunkedDecoder::unsigned(Some(99), false);
             short.decode(b"5\r\nhello\r\n0\r\n\r\n").unwrap();
             assert!(!short.is_complete());
             assert!(short.finish().is_err());

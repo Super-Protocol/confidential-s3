@@ -1,14 +1,18 @@
 /**
- * The *client* side of a signed `aws-chunked` upload — `x-amz-content-sha256:
- * STREAMING-AWS4-HMAC-SHA256-PAYLOAD`.
+ * The *client* side of an `aws-chunked` upload, signed
+ * (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`) or unsigned
+ * (`STREAMING-UNSIGNED-PAYLOAD[-TRAILER]`).
  *
- * No JavaScript SDK produces this mode — the JS SDK only ever sends a full payload hash
- * or the *unsigned* streaming variant — so it is written out here from the AWS
- * specification. That is the point: what gets pinned is the wire format a Java client
- * puts on the wire, not what one SDK and this gateway happen to agree on.
+ * No JavaScript SDK produces the signed mode — the JS SDK only ever sends a full payload
+ * hash or the unsigned streaming variant — so both are written out here from the AWS
+ * specification. That is the point: what gets pinned is the wire format a real client puts
+ * on the wire, not what one SDK and this gateway happen to agree on. The unsigned form is
+ * what the **AWS CLI v2 sends by default**, which is what made SUP-999 a first-contact
+ * bug; `cli.e2e.ts` drives the real CLI, and this builder is how the cases no CLI will
+ * produce — a trailing checksum that does not match — get driven at all.
  *
  * Shared, because both data paths have to read this framing and neither may drift from
- * the other: `signed-chunked.e2e.ts` drives it at a bucket the gateway re-signs for, and
+ * the other: `aws-chunked.e2e.ts` drives it at a bucket the gateway re-signs for, and
  * `encrypted.e2e.ts` at one where the gateway seals the plaintext itself.
  */
 
@@ -36,8 +40,13 @@ export type UploadRequest = {
   payload: Buffer;
   /** How much payload goes in each frame. Defaults to one frame for the whole object. */
   chunkSize?: number;
-  /** A trailing checksum, sent after the last chunk and signed with it. */
+  /** A trailing checksum, sent after the last chunk — signed with it unless `unsigned`. */
   trailer?: { name: string; value: string };
+  /**
+   * Frames with no `;chunk-signature=` extension and a trailer with no signature of its
+   * own: `STREAMING-UNSIGNED-PAYLOAD[-TRAILER]`, the AWS CLI v2's default.
+   */
+  unsigned?: boolean;
   /** Query parameters, for the one operation that has them: `UploadPart`. */
   query?: Record<string, string>;
   /** The service account to sign as. Defaults to the one granted everything. */
@@ -48,14 +57,29 @@ export type UploadRequest = {
  * Build a signed aws-chunked `PutObject`: the headers a Java SDK would send, and the
  * framed body whose chunk signatures chain from their signature.
  */
-export function chunkedUpload({ bucket, key, payload, chunkSize, trailer, query, account }: UploadRequest): Upload {
+export function chunkedUpload({
+  bucket,
+  key,
+  payload,
+  chunkSize,
+  trailer,
+  unsigned,
+  query,
+  account,
+}: UploadRequest): Upload {
   const { accessKeyId, secretAccessKey } = credentialsFor(account ?? ACCOUNTS.full);
   const endpoint = new URL(gatewayEndpoint());
   const timestamp = amzDate();
   const date = timestamp.slice(0, 8);
   const scope = `${date}/${REGION}/s3/aws4_request`;
   const path = `/${bucket}/${key}`;
-  const contentSha256 = trailer ? 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER' : 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD';
+  const contentSha256 = unsigned
+    ? trailer
+      ? 'STREAMING-UNSIGNED-PAYLOAD-TRAILER'
+      : 'STREAMING-UNSIGNED-PAYLOAD'
+    : trailer
+      ? 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER'
+      : 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD';
 
   // The headers the seed signature covers. `content-length` is deliberately not among
   // them: it describes the framed body, whose length the client only knows afterwards,
@@ -84,6 +108,11 @@ export function chunkedUpload({ bucket, key, payload, chunkSize, trailer, query,
   // chunk's own data.
   let previous = seed;
   const chunk = (data: Buffer): Buffer => {
+    // Unsigned framing is the same shape without the extension: nothing signs a frame,
+    // so there is no chain to advance either.
+    if (unsigned) {
+      return Buffer.concat([Buffer.from(`${data.length.toString(16)}\r\n`), data, Buffer.from('\r\n')]);
+    }
     const signature = hmac(
       key4,
       ['AWS4-HMAC-SHA256-PAYLOAD', timestamp, scope, previous, sha256(''), sha256(data)].join('\n'),
@@ -103,7 +132,10 @@ export function chunkedUpload({ bucket, key, payload, chunkSize, trailer, query,
   }
   frames.push(chunk(Buffer.alloc(0)));
 
-  if (trailer) {
+  if (trailer && unsigned) {
+    // No chain to sign the block with: the header alone, as the AWS CLI sends it.
+    frames.push(Buffer.from(`${trailer.name}:${trailer.value}\r\n\r\n`));
+  } else if (trailer) {
     const canonical = `${trailer.name}:${trailer.value}\n`;
     const signature = hmac(
       key4,
