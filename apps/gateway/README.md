@@ -217,6 +217,11 @@ means a bare one with no validators — the same answer a client talking to that
 directly would get, and enough for the cache that sent the `If-None-Match` and still holds
 the ETag it sent.
 
+The same screen decides the one condition the gateway states on its own behalf: a
+version-qualified read's `If-Match`, where a backend that ignored the header would otherwise
+serve an overwrite under the id it replaced — see **The single-version presentation**
+below.
+
 `x-amz-version-id` is reported on a `304` as it is on a `200`, because ADR-002 §5 is about
 every response that names one object. The `x-amz-object-lock-*` headers are **not**: those
 describe the representation, and a `304` carries none.
@@ -313,7 +318,7 @@ conditional on it:
 
 | Mode | Operation | What holds it to the version |
 | --- | --- | --- |
-| `internal`, `external` | `GetObject`, `HeadObject` | `If-Match` with the verified ETag; a backend `412` becomes `404 NoSuchVersion` — on a backend that honours `If-Match`, which Garage does not (see the race below) |
+| `internal`, `external` | `GetObject`, `HeadObject` | `If-Match` with the verified ETag, **and** the response's own ETag compared with it — stating the condition only works on a backend that honours it, and Garage does not. Either way a mismatch is `404 NoSuchVersion` |
 | `internal`, `external` | `DeleteObject` | nothing — see the race below |
 | `external_encrypted` | `GetObject`, `HeadObject` | the `backend_key`, compared where the index row is read |
 | `external_encrypted` | `DeleteObject` | the `backend_key`, compared **inside** the per-key advisory-lock transaction that deletes |
@@ -377,15 +382,17 @@ so the two are one decision. What is done about it on the plaintext modes:
 
 - the check is the last thing before the request is forwarded, so the window is that one hop
   and no more;
-- `GetObject` and `HeadObject` *are* conditional, through `If-Match`, so on a backend that
-  honours it the window is the delete alone. **Garage does not honour `If-Match`** (see
-  **Conditional reads**), so on the internal engine a version-qualified read has the same
-  one-hop window as the delete: the id is checked a hop before the read rather than carried
-  into it. The check is still the thing that retires a replaced id, so an overwrite that
-  landed *before* the read answers `404 NoSuchVersion` as §1.1 requires; only one that lands
-  inside that hop is served. Closing it needs the gateway to compare the response's own ETag
-  with the verified one, the way the conditional screen already compares the client's —
-  recorded here rather than implied, and not done in SUP-1001;
+- `GetObject` and `HeadObject` *are* conditional, through `If-Match`, so a version-qualified
+  **read** never serves the wrong bytes on any mode. The window is the delete alone. That
+  holds even though **Garage ignores `If-Match`** (see **Conditional reads**): stating the
+  condition is one half, and `screen_version_guard` in `crates/gateway/src/server.rs` is the
+  other — it compares the ETag of the response that did arrive with the one the version id
+  was verified against, the way the conditional screen compares the client's, and answers
+  `404 NoSuchVersion` on a mismatch. No extra round trip, because the validator is already
+  in the response. A guarded response carrying **no** `ETag` is not served as that version
+  either: there is nothing to clear it with, and that is a `502` rather than a
+  `NoSuchVersion`, because what is missing is the backend's answer and not the object
+  (SUP-1006);
 - it is written here rather than implied, because the caller that walks into it is an
   ordinary one: a backup tool pruning by stored version id while something rewrites the same
   key is its normal behaviour, not an exotic race.

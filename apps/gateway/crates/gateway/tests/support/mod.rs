@@ -37,6 +37,21 @@ struct Contents {
     /// `upload id` → part number → bytes.
     uploads: BTreeMap<String, BTreeMap<u32, Vec<u8>>>,
     next_upload: u64,
+    /// What happens in the hop after the next `HEAD` is answered — see
+    /// [`FakeObjectStore::overwrite_in_the_hop_after_the_next_head`].
+    window: Window,
+    /// Set by a window that armed it: every read from here on reports no `ETag`.
+    etagless: bool,
+}
+
+/// What a test has armed to happen inside the one hop a version-qualified read has between
+/// the gateway's check and the read it guards.
+#[derive(Default)]
+struct Window {
+    /// The overwrite that lands there: `key` → its new bytes.
+    overwrite: Option<(String, Vec<u8>)>,
+    /// Or the backend going quiet about its validators from there on.
+    strip_etag: bool,
 }
 
 /// A backend that stores objects, with a record of every request that reached it.
@@ -90,6 +105,21 @@ impl FakeObjectStore {
     /// body, not just what it received.
     pub fn requests(&self) -> Vec<(String, HeaderMap)> {
         self.sent.lock().unwrap().clone()
+    }
+
+    /// Arm `key` to be rewritten the instant the next `HEAD` is answered.
+    ///
+    /// A version-qualified read's check *is* a `HEAD`, and the operation it guards is the
+    /// next request, so "after the next `HEAD`" is exactly the one-hop window of ADR-002
+    /// §1.1 — hit deterministically, rather than by two tasks racing and hoping.
+    pub fn overwrite_in_the_hop_after_the_next_head(&self, key: &str, bytes: &[u8]) {
+        self.contents.lock().unwrap().window.overwrite = Some((key.to_string(), bytes.to_vec()));
+    }
+
+    /// The same window, with the backend going quiet about its `ETag` instead of the object
+    /// changing: a read the gateway has no validator to judge its own condition against.
+    pub fn stop_reporting_etags_after_the_next_head(&self) {
+        self.contents.lock().unwrap().window.strip_etag = true;
     }
 }
 
@@ -214,7 +244,10 @@ async fn handle(
         // on every object, and the gateway's `?versionId=` check and its conditional-read
         // screen both read a plaintext bucket's validators from one.
         (&axum::http::Method::HEAD, _, None) => {
-            read(&contents, &key, range.as_deref(), if_none_match.as_deref())
+            let answer = read(&contents, &key, range.as_deref(), if_none_match.as_deref());
+            // And whatever the test armed for the hop that starts now.
+            close_window(&contents);
+            answer
         }
         (&axum::http::Method::DELETE, _, None) => {
             contents.lock().unwrap().objects.remove(&key);
@@ -283,6 +316,17 @@ fn finish_upload(
 /// headers with nothing to compare (SUP-1001).
 pub const STORED_AT: &str = "Fri, 11 Sep 2026 12:00:00 GMT";
 
+/// Let whatever a test armed for the hop after a `HEAD` happen now.
+fn close_window(contents: &Arc<Mutex<Contents>>) {
+    let mut contents = contents.lock().unwrap();
+    if let Some((key, bytes)) = contents.window.overwrite.take() {
+        contents.objects.insert(key, bytes);
+    }
+    if std::mem::take(&mut contents.window.strip_etag) {
+        contents.etagless = true;
+    }
+}
+
 fn read(
     contents: &Arc<Mutex<Contents>>,
     key: &str,
@@ -293,22 +337,26 @@ fn read(
     let Some(stored) = contents.objects.get(key) else {
         return reply(404, None, b"<Error><Code>NoSuchKey</Code></Error>".to_vec());
     };
+    let validator = |body: &[u8]| (!contents.etagless).then(|| etag(body)).flatten();
 
-    if let (Some(sent), Some(held)) = (if_none_match, etag(stored)) {
+    if let (Some(sent), Some(held)) = (if_none_match, validator(stored)) {
         if sent.trim() == "*" || sent.split(',').any(|candidate| candidate.trim() == held) {
             return reply(304, None, Vec::new());
         }
     }
 
     let mut response = match range.and_then(|header| header.strip_prefix("bytes=")) {
-        None => reply(200, etag(stored), stored.clone()),
+        None => reply(200, validator(stored), stored.clone()),
         Some(spec) => {
             let (first, last) = spec.split_once('-').unwrap();
             let first: usize = first.parse().unwrap();
             let last: usize = last.parse().unwrap_or(stored.len() - 1);
             reply(
                 206,
-                None,
+                // The whole object's, as S3 reports on a partial read: the ETag names the
+                // representation, not the slice of it this response carries. The gateway's
+                // version guard judges a ranged read against it like any other (SUP-1006).
+                validator(stored),
                 stored[first..=last.min(stored.len() - 1)].to_vec(),
             )
         }
