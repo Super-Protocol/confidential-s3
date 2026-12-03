@@ -33,6 +33,7 @@
 
 use base64::Engine as _;
 
+use gateway_auth::sigv4::signature::sha256_hex;
 use gateway_core::GatewayError;
 
 /// Verify every digest header the request carries against `body`.
@@ -59,6 +60,33 @@ pub fn verify_body_digests(headers: &http::HeaderMap, body: &[u8]) -> Result<(),
                 return Err(GatewayError::BadDigest);
             }
         }
+    }
+    Ok(())
+}
+
+/// Hold a body to the `x-amz-content-sha256` the caller signed for it.
+///
+/// SigV4 signs the *declared* value — `gateway_auth::sigv4::signature` puts it into the
+/// string to sign and never compares it with the bytes. For a body the gateway forwards,
+/// the backend makes that comparison, because it is given the caller's own hash. So this
+/// is for the requests where the gateway is the only party that will ever see the body:
+/// without it the hash the caller signed for is checked by nobody (SUP-999).
+///
+/// Only a 64-character hex digest is a claim about these bytes. `UNSIGNED-PAYLOAD` — what
+/// the AWS CLI sends on a completion — and every `STREAMING-…` literal state the opposite
+/// and are held to nothing here; a chunked body's integrity is the decoder's business
+/// (`gateway_auth::sigv4::chunked`), not this function's.
+pub fn verify_content_sha256(headers: &http::HeaderMap, body: &[u8]) -> Result<(), GatewayError> {
+    let Some(declared) = text(headers, "x-amz-content-sha256") else {
+        return Ok(());
+    };
+    if declared.len() != 64 || !declared.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(());
+    }
+    // Hex case is the client's choice, not a mismatch. `sha256_hex` is the same function
+    // the signer uses, so this cannot disagree with the hash the caller signed over.
+    if !declared.eq_ignore_ascii_case(&sha256_hex(body)) {
+        return Err(GatewayError::ContentSha256Mismatch);
     }
     Ok(())
 }

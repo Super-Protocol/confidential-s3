@@ -582,20 +582,12 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
         // backend is. See `gateway_proxy::multipart`.
         let outbound = if operation == Operation::CompleteMultipartUpload {
             let completion =
-                gateway_proxy::multipart::without_part_checksums(Body::new(body)).await?;
-            // Both headers describe the document the backend is about to receive rather
-            // than the one that arrived: the length changed, and so did the hash the
-            // re-signature will cover.
-            parts.headers.insert(
-                axum::http::header::CONTENT_LENGTH,
-                axum::http::HeaderValue::from(completion.document.len()),
-            );
-            parts.headers.insert(
-                "x-amz-content-sha256",
-                axum::http::HeaderValue::from_str(&completion.payload_hash).map_err(|e| {
-                    GatewayError::Proxy(format!("invalid payload hash for a completion: {e}"))
-                })?,
-            );
+                gateway_proxy::multipart::without_part_checksums(&parts.headers, Body::new(body))
+                    .await?;
+            // The headers now describe the document the backend is about to receive
+            // rather than the one that arrived — length, payload hash, and the digests
+            // the client stated about its own copy.
+            completion.describe(&mut parts.headers)?;
             Body::from(completion.document)
         } else {
             Body::new(body)

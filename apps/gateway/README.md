@@ -546,6 +546,31 @@ consequence: a completion document the gateway cannot read is `MalformedXML` fro
 gateway rather than from the backend, which is the answer S3 gives and the answer an
 encrypted bucket already gave.
 
+**Rewriting it makes the gateway the only party that sees the client's document**, so the
+checks the backend used to make on that body happen here instead — and they have to, because
+nothing downstream can check a body it is never given:
+
+- The `x-amz-content-sha256` the caller signed for is compared with the bytes, when it
+  states a hex digest. SigV4 signs the *declared* value and never compares it with the
+  body; a forwarded body was held to it by the backend. A mismatch is
+  `400 XAmzContentSHA256Mismatch`. `UNSIGNED-PAYLOAD` — what the AWS CLI sends here —
+  states no hash and is held to none.
+- `Content-MD5` and any `x-amz-checksum-*` the caller volunteered are verified against the
+  incoming document and then **dropped**, because they describe the document that arrived
+  rather than the one going out. A forwarded `Content-MD5` would earn a `BadDigest` for a
+  request the gateway itself rewrote, and a full-object `x-amz-checksum-*` sent with
+  `x-amz-checksum-type: FULL_OBJECT` would ask the backend to confirm a whole-object
+  checksum for an upload it was never told the algorithm of.
+
+The full-object value is the one claim the gateway cannot recompute — it would need the
+whole object, which it never holds — so that one is dropped deliberately rather than
+checked. What stands behind the object instead is per part: every part was held to its own
+checksum against its own bytes as it streamed past, which is the check that covers the data.
+
+An `external_encrypted` bucket runs the same two checks on its completion. It has always
+been the only party that sees that document — it builds its own for the backend — so those
+checks had never happened there at all.
+
 Verification is streaming: a chunk's bytes leave before that chunk's signature has been
 checked. What keeps that safe is the **held-back byte** — until the chain has verified to
 its end, the gateway keeps one decoded byte to itself, so what leaves stays one byte short

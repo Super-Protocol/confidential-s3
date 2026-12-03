@@ -52,6 +52,7 @@ use gateway_crypto::{
 
 use crate::backend::ResolvedBackend;
 use crate::bulk_delete::MAX_DELETE_KEYS;
+use crate::checksum::{verify_body_digests, verify_content_sha256};
 use crate::chunked_body::verified_empty_stream;
 
 use aws_chunked::{plaintext_of, Plaintext};
@@ -622,6 +623,13 @@ impl EncryptedGateway {
         let params = Query::of(ctx.parts);
         let upload = self.require_upload(ctx, &params).await?;
         let body = collect(body, MAX_REQUEST_DOCUMENT).await?;
+        // This mode has always been the only party that sees the client's completion
+        // document — it builds its own for the backend — so the checks a forwarded body
+        // got from the backend never happened here at all. Same rule, same place as the
+        // re-sign path's rewrite (`crate::multipart`): the hash the caller signed for,
+        // and any digest it volunteered (SUP-999).
+        verify_content_sha256(&ctx.parts.headers, &body)?;
+        verify_body_digests(&ctx.parts.headers, &body)?;
         let requested = xml::parse_complete_request(&body)?;
 
         let uploaded = self.index.list_parts(&upload.id).await?;
