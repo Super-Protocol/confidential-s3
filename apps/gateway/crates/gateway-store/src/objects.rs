@@ -167,7 +167,9 @@ impl ObjectIndex for PostgresControlPlane {
     /// This runs the protection test and the delete under one advisory lock, so a
     /// retention landing between them cannot be stepped over — the gateway owns the commit
     /// point here, so unlike the plaintext modes there is no reason to accept that window.
-    /// It clears the key's retention row too, which by then can only be an expired one.
+    /// It clears the key's retention row too — expired, or a `GOVERNANCE` one `bypass`
+    /// allowed — in the same transaction as the delete, so a row can never outlive the
+    /// object it protected and a refused delete can never lose one.
     async fn delete_object_if_unlocked(
         &self,
         bucket_id: &str,

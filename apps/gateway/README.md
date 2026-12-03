@@ -257,14 +257,33 @@ deletes the rest, which is what an SDK removing a prefix expects. A forwarded ba
 carry that answer, so on a lock-enabled **plaintext** bucket the shape depends on what the
 locks say:
 
-- **nothing refused** — the batch is forwarded exactly as it arrived, one request, and the
-  backend's own `DeleteResult` is the answer. This is the ordinary case and it costs
-  nothing extra;
-- **something refused** — the surviving keys are deleted one signed `DELETE` at a time and
-  the document is composed by the gateway. Only a client that tried to delete locked bytes
-  reaches this. Rewriting the request body instead would mean re-deriving its payload hash
-  and `Content-MD5` and then splicing refusals into whatever the backend answered, which
-  is more machinery than an error path earns.
+- **nothing refused, and no lock in force on any key** — the batch is forwarded exactly as
+  it arrived, one request, and the backend's own `DeleteResult` is the answer. This is the
+  ordinary case and it costs nothing extra;
+- **anything refused, or any key relying on the bypass** — the surviving keys are deleted
+  one signed `DELETE` at a time and the document is composed by the gateway. Only a client
+  that tried to delete locked bytes reaches this. Rewriting the request body instead would
+  mean re-deriving its payload hash and `Content-MD5` and then splicing refusals into
+  whatever the backend answered, which is more machinery than an error path earns.
+
+**A lock row is cleared only for a key the backend confirmed it deleted**, and that is why
+the forwarded path is narrower than "nothing refused" rather than being the default for
+every batch that refuses nothing. Without the bypass a surviving row can only be an
+expired one, which protects nobody, so losing it because the backend failed that key costs
+nothing. *With* the bypass it can be a `GOVERNANCE` retention still in force — and
+clearing that for a key the backend did not delete would leave the object standing with
+its lock gone. A forwarded batch cannot say which keys the backend took without parsing its
+`DeleteResult`, so a batch carrying such a row takes the per-key path, where each outcome
+is known. The encrypted mode has nothing to arrange here: its delete and its row clear are
+one index transaction per key.
+
+**The bypass grant is evaluated at bucket level for a batch**, because a bulk delete names
+no key of its own — the same place `delete` itself is evaluated for it. A `lock_bypass`
+grant scoped to a prefix therefore does not authorize the header on a `DeleteObjects`, and
+the batch is refused `403 AccessDenied` as a whole, while the same caller can bypass each
+of those keys through a single `DeleteObject`. That is the safe direction and it is
+deliberate; per-key evaluation of the bypass would mean a second policy decision per key
+in the batch.
 
 One consequence of reading the batch at all: a `Delete` document sent as signed
 `aws-chunked` is refused with `501 NotImplemented` on a lock-enabled bucket, because the

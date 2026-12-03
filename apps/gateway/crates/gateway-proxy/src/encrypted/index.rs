@@ -188,7 +188,9 @@ pub trait ObjectIndex: Send + Sync {
     /// `delete_object` checks nothing and is what a bucket without locking uses. This runs
     /// the protection test and the delete under the same per-key advisory lock, so a
     /// retention landing between them cannot be stepped over. It also clears the key's
-    /// retention row, which by then can only be an expired one.
+    /// retention row — expired, or a `GOVERNANCE` one `bypass` allowed — in that same
+    /// transaction, so the row cannot outlive the object and a delete that did not happen
+    /// cannot lose it.
     async fn delete_object_if_unlocked(
         &self,
         bucket_id: &str,

@@ -584,19 +584,30 @@ async fn refuse_protected_write(
 /// Which shape the request takes depends on what the locks say, and the split is for the
 /// sake of the ordinary case:
 ///
-/// - **nothing refused** — the batch is forwarded exactly as it arrived, one request, and
-///   the backend's own `DeleteResult` is the answer. The bytes are unchanged, so the
-///   payload hash the re-sign path computes over them is the one it always computed.
-/// - **something refused** — the surviving keys are deleted one signed request at a time
-///   and the document is composed here. A round trip per key, on a path only a client
-///   that tried to delete locked bytes can reach; rewriting the request body instead would
-///   mean re-deriving its payload hash and `Content-MD5` and then splicing refusals into
-///   whatever the backend answered, which is more machinery than an error path deserves.
+/// - **nothing refused and no lock in force** — the batch is forwarded exactly as it
+///   arrived, one request, and the backend's own `DeleteResult` is the answer. The bytes
+///   are unchanged, so the payload hash the re-sign path computes over them is the one it
+///   always computed.
+/// - **anything refused, or any key relying on the bypass** — the surviving keys are
+///   deleted one signed request at a time and the document is composed here. A round trip
+///   per key, on a path only a client that tried to delete locked bytes can reach;
+///   rewriting the request body instead would mean re-deriving its payload hash and
+///   `Content-MD5` and then splicing refusals into whatever the backend answered, which is
+///   more machinery than an error path deserves.
 ///
-/// The lock rows of the keys that *were* deleted are cleared afterwards, for the same
-/// reason a single `DeleteObject` clears its own: a row can only be an expired one by
-/// then, and one that outlived its object would make the next object written at that key
-/// report a retention it was never written under.
+/// A deleted key's lock row is cleared afterwards, for the same reason a single
+/// `DeleteObject` clears its own: a row that outlived its object would make the next
+/// object written at that key report a retention it was never written under.
+///
+/// **A row is cleared only for a key the backend confirmed it deleted**, and that is the
+/// whole reason the forwarded path is narrower than "nothing refused". Without the bypass
+/// a surviving row can only be an expired one, which protects nobody, so losing it when
+/// the backend failed that key costs nothing. *With* the bypass it can be a `GOVERNANCE`
+/// retention still in force — and clearing that for a key the backend did not delete
+/// would leave the object standing with its lock gone, which is the one outcome this
+/// whole feature exists to prevent. A forwarded batch cannot tell which keys the backend
+/// took without parsing its `DeleteResult`, so a batch carrying such a row takes the
+/// per-key path instead, where each outcome is known.
 #[allow(clippy::too_many_arguments)]
 async fn bulk_delete_under_lock(
     state: &AppState,
@@ -617,16 +628,21 @@ async fn bulk_delete_under_lock(
         .map(String::as_str)
         .collect();
 
-    // Every row the batch is about to orphan: the keys it may delete that carry a lock
-    // record, which by here can only be one that protects nothing.
-    let clear: Vec<String> = locks
-        .keys()
-        .filter(|key| !refused.contains(key.as_str()))
-        .cloned()
-        .collect();
+    // A key the batch may delete only because this caller may bypass its retention. Such
+    // a row is still in force, so it must not be cleared for a key the backend did not
+    // actually take — and a forwarded batch cannot say which keys it took. One of these
+    // in the batch is therefore enough to send the whole batch down the per-key path.
+    let bypassed = locks
+        .iter()
+        .any(|(key, lock)| !refused.contains(key.as_str()) && lock.is_protected(now));
 
-    let response = if refused.is_empty() {
-        proxy_to_backend(
+    // Keys that were deleted and had a lock row, filled in as the deletes are confirmed.
+    // A row outliving its object would make the next object written at that key report a
+    // retention it was never written under.
+    let mut clear: Vec<&str> = Vec::new();
+
+    let response = if refused.is_empty() && !bypassed {
+        let response = proxy_to_backend(
             parts.clone(),
             Body::from(batch.bytes),
             backend,
@@ -634,7 +650,16 @@ async fn bulk_delete_under_lock(
             "",
             None,
         )
-        .await?
+        .await?;
+        // Every row here is an expired one — `bypassed` is what kept the live ones off
+        // this path — so the backend's own per-key outcomes do not have to be read back.
+        // An expired row protects nobody, and ADR-002 already accepts such a row
+        // disappearing; losing one for a key the backend happened to fail costs nothing
+        // that a later `GET ?retention` was promised.
+        if response.status().is_success() {
+            clear.extend(locks.keys().map(String::as_str));
+        }
+        response
     } else {
         let mut outcomes = Vec::with_capacity(batch.keys.len());
         for key in &batch.keys {
@@ -649,9 +674,18 @@ async fn bulk_delete_under_lock(
                 continue;
             }
             match bulk_delete::delete_one(backend, key).await {
-                Ok(()) => outcomes.push(DeleteOutcome::Deleted(key.clone())),
+                Ok(()) => {
+                    // Confirmed gone — the only state in which this key's lock may go
+                    // too. A bypassed `GOVERNANCE` retention cleared for an object the
+                    // backend kept would be the object standing with its lock removed.
+                    if locks.contains_key(key) {
+                        clear.push(key.as_str());
+                    }
+                    outcomes.push(DeleteOutcome::Deleted(key.clone()))
+                }
                 // One key the backend could not delete does not fail the batch, for the
-                // same reason a locked one does not.
+                // same reason a locked one does not — and its lock stays exactly where it
+                // was, because the object did.
                 Err(error) => {
                     tracing::warn!(%error, bucket = %bucket.id, %key, "a bulk delete key failed");
                     outcomes.push(DeleteOutcome::Failed {
@@ -665,21 +699,11 @@ async fn bulk_delete_under_lock(
         bulk_delete::result_document(&outcomes, batch.quiet)
     };
 
-    // Only on a response that says the backend did the work. A `503` deleted nothing, and
-    // clearing rows for it would unlock objects that are still there.
-    if response.status().is_success() {
-        for key in clear {
-            state
-                .locks
-                .set_object_lock_if_unprotected(
-                    &bucket.id,
-                    &key,
-                    ObjectLock::default(),
-                    bypass,
-                    now,
-                )
-                .await?;
-        }
+    for key in clear {
+        state
+            .locks
+            .set_object_lock_if_unprotected(&bucket.id, key, ObjectLock::default(), bypass, now)
+            .await?;
     }
     Ok(response)
 }
@@ -871,10 +895,12 @@ async fn record_requested_lock(
             Ok(response)
         }
 
-        // A delete leaves no object, so it must leave no lock row either. By here the row
-        // can only be an expired one — the check before the forward refused anything else
-        // — and an expired row outliving its object would make the *next* object at that
-        // key report a retention it was never written under. The encrypted path clears it
+        // A delete leaves no object, so it must leave no lock row either: a row outliving
+        // its object would make the *next* object at that key report a retention it was
+        // never written under. By here the row is either an expired one — the check before
+        // the forward refused anything else — or a `GOVERNANCE` retention this caller was
+        // allowed to bypass, which is why `bypass` is passed on. Reached only after a 2xx
+        // on *this* key, so the object really is gone. The encrypted path clears the row
         // inside the delete's own transaction.
         Operation::DeleteObject if bucket.mode != BucketMode::ExternalEncrypted => {
             state
@@ -1281,12 +1307,22 @@ mod tests {
                         ),
                     );
                 }
-                // The two shapes a lock test needs from a backend it cannot otherwise
+                // The three shapes a lock test needs from a backend it cannot otherwise
                 // steer. A key under `refuse-abort/` answers `404 NoSuchUpload` to an
                 // abort, as a backend does for an upload that is not there; a key under
                 // `complete-error/` answers S3's `200` with an `<Error>` body, which is
                 // how `CompleteMultipartUpload` reports a failure it discovered after the
-                // status line had already gone out.
+                // status line had already gone out; a key under `refuse-delete/` fails its
+                // delete outright, which is the case where a lock row has to survive a
+                // batch that answered `200`.
+                if req.uri().path().contains("/refuse-delete/")
+                    && req.method() == http::Method::DELETE
+                {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "<?xml version=\"1.0\"?><Error><Code>SlowDown</Code></Error>".to_string(),
+                    );
+                }
                 if req.uri().path().contains("/refuse-abort/")
                     && req.method() == http::Method::DELETE
                 {
@@ -2524,6 +2560,184 @@ mod tests {
             !seen.iter().any(|request| request.starts_with("DELETE ")),
             "the batch was taken apart with nothing to refuse: {seen:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_bypassed_key_the_backend_kept_keeps_its_retention() {
+        // The defect CTO review caught on PR #21. Clearing a lock row for a key the
+        // backend did not actually delete leaves the object standing with its retention
+        // gone — the one outcome this whole feature exists to prevent. Without the bypass
+        // it could not happen, because a row that survives a refusal is an expired one;
+        // with the bypass the row can be a `GOVERNANCE` retention still in force.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let kept = "refuse-delete/kept.bin";
+        let taken = "bulk/taken.bin";
+        let held = "bulk/held.bin";
+        locked(
+            &locks,
+            kept,
+            lock_of(gateway_core::RetentionMode::Governance, 86_400),
+        )
+        .await;
+        locked(
+            &locks,
+            taken,
+            lock_of(gateway_core::RetentionMode::Governance, 86_400),
+        )
+        .await;
+        // A legal hold in the same batch, so the run also takes the per-key path for a
+        // reason other than the bypass and the two cannot be confused.
+        locked(
+            &locks,
+            held,
+            gateway_core::ObjectLock {
+                legal_hold: true,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let (status, body) = send(
+            state_with_locks(&engine, vault_rules(&["lock_bypass"]), locks.clone()),
+            signed_with(
+                "POST",
+                "/vault",
+                "delete=",
+                "sa-1",
+                &[("x-amz-bypass-governance-retention", "true")],
+                &delete_document(&[kept, taken, held]),
+            ),
+        )
+        .await;
+
+        // The batch succeeds, as ADR-002 §6 wants, and reports each key for itself.
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.contains(&format!(
+                "<Error><Key>{kept}</Key><Code>InternalError</Code>"
+            )),
+            "the backend's failure is not reported: {body}"
+        );
+        assert!(
+            body.contains(&format!("<Deleted><Key>{taken}</Key></Deleted>")),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!(
+                "<Error><Key>{held}</Key><Code>AccessDenied</Code>"
+            )),
+            "{body}"
+        );
+
+        // The point of the test: the object the backend kept kept its retention, and the
+        // one it deleted did not keep a row to hand to the next object at that key.
+        assert_eq!(
+            locks
+                .object_lock("bkt-5", kept)
+                .await
+                .unwrap()
+                .and_then(|lock| lock.retention())
+                .map(|(mode, _)| mode),
+            Some(gateway_core::RetentionMode::Governance),
+            "a bypassed key the backend refused lost its retention"
+        );
+        assert!(locks.object_lock("bkt-5", taken).await.unwrap().is_none());
+        assert!(locks.object_lock("bkt-5", held).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_batch_relying_on_the_bypass_is_never_forwarded_whole() {
+        // The forwarded path cannot say which keys the backend took, so it may only ever
+        // drop rows that protect nobody. A single key relying on the bypass is enough to
+        // send the whole batch down the per-key path — which is what keeps the case above
+        // out of the forwarded path rather than merely rare there.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let bypassed = "refuse-delete/live.bin";
+        locked(
+            &locks,
+            bypassed,
+            lock_of(gateway_core::RetentionMode::Governance, 86_400),
+        )
+        .await;
+        // An expired row beside it: expired rows are exactly what the forwarded path is
+        // still allowed to carry, and they must not drag the live one onto it.
+        locked(
+            &locks,
+            "bulk/expired.bin",
+            lock_of(gateway_core::RetentionMode::Governance, -1),
+        )
+        .await;
+
+        let (status, _) = send(
+            state_with_locks(&engine, vault_rules(&["lock_bypass"]), locks.clone()),
+            signed_with(
+                "POST",
+                "/vault",
+                "delete=",
+                "sa-1",
+                &[("x-amz-bypass-governance-retention", "true")],
+                &delete_document(&[bypassed, "bulk/expired.bin"]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let seen = engine.seen.lock().unwrap().clone();
+        assert!(
+            !seen.contains(&"POST /bkt-5?delete=".to_string()),
+            "a batch relying on the bypass was forwarded whole: {seen:?}"
+        );
+        assert!(
+            seen.contains(&format!("DELETE /bkt-5/{bypassed}")),
+            "{seen:?}"
+        );
+        assert!(
+            locks
+                .object_lock("bkt-5", bypassed)
+                .await
+                .unwrap()
+                .is_some(),
+            "the live retention was cleared for a key the backend refused"
+        );
+
+        // A batch whose only rows are expired still goes down the forwarded path, which
+        // is the whole reason that path survives: it is the ordinary case, and an expired
+        // row protects nobody whether or not the backend took its key.
+        let plain = Arc::new(InMemoryLockStore::new());
+        locked(
+            &plain,
+            "bulk/stale.bin",
+            lock_of(gateway_core::RetentionMode::Compliance, -1),
+        )
+        .await;
+        let (status, _) = send(
+            state_with_locks(&engine, vault_rules(&["lock_bypass"]), plain.clone()),
+            signed_with(
+                "POST",
+                "/vault",
+                "delete=",
+                "sa-1",
+                &[("x-amz-bypass-governance-retention", "true")],
+                &delete_document(&["bulk/stale.bin"]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            engine
+                .seen
+                .lock()
+                .unwrap()
+                .contains(&"POST /bkt-5?delete=".to_string()),
+            "an all-expired batch was not forwarded as one request"
+        );
+        assert!(plain
+            .object_lock("bkt-5", "bulk/stale.bin")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
