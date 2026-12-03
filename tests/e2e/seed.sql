@@ -97,19 +97,11 @@ INSERT INTO gateway_policy_rules (subject, object, action, effect)
 SELECT '22222222-2222-4222-8222-222222222222', '/s3/a0000000-0000-4000-8000-000000000004/**', action, 'allow'
 FROM unnest(ARRAY['read', 'write', 'list']) AS action;
 
--- The three lock buckets, one per bucket mode: `vault` (internal, above),
--- `outsourced-vault` (external) and `sealed-vault` (external-encrypted). ADR-002 §9
--- offers Object Lock on all three and the enforcement suite runs against all three, so
--- both accounts are granted on each — the full one with `lock_bypass`, the vault writer
--- with everything but.
-INSERT INTO gateway_policy_rules (subject, object, action, effect)
-SELECT '11111111-1111-4111-8111-111111111111', object, action, 'allow'
-FROM unnest(ARRAY[
-        '/s3/c0000000-0000-4000-8000-000000000004/**',
-        '/s3/c0000000-0000-4000-8000-000000000005/**'
-     ]) AS object,
-     unnest(ARRAY['read', 'write', 'delete', 'list', 'lock_read', 'lock_write', 'lock_bypass']) AS action;
-
+-- The vault writer, on all three lock buckets — `vault` (internal), `vault-external` and
+-- `vault-sealed`. Everything the full account has except `lock_bypass`, which is what
+-- makes it the control for every bypass case: it may write, delete and set locks, and a
+-- GOVERNANCE retention still refuses it (ADR-002 §4). The full account's own grants on
+-- the two external lock buckets are below, beside the rest of its external grants.
 INSERT INTO gateway_policy_rules (subject, object, action, effect)
 SELECT '12121212-1212-4212-8212-121212121212', object, action, 'allow'
 FROM unnest(ARRAY[

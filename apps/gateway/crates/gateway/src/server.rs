@@ -217,6 +217,10 @@ pub async fn build_resolved(config: &ResolvedConfig) -> Result<Router, GatewayEr
         config.evidence.max_entries,
     ));
 
+    // One minter for the whole process: a version id is a MAC under an HKDF subkey of the
+    // app master key, so two of them would be two namespaces for the same object.
+    let version_ids = Arc::new(VersionIds::derive(&config.master_key));
+
     let state = AppState::new(AppStateParts {
         authenticator: Arc::new(SigV4Authenticator::new(
             control_plane.clone(),
@@ -237,10 +241,11 @@ pub async fn build_resolved(config: &ResolvedConfig) -> Result<Router, GatewayEr
             control_plane.clone(),
             control_plane.clone(),
             config.encryption.chunk_size,
+            version_ids.clone(),
         )),
         locks: control_plane.clone(),
         index: control_plane.clone(),
-        version_ids: Arc::new(VersionIds::derive(&config.master_key)),
+        version_ids,
         readiness: control_plane,
     })?;
 
@@ -855,16 +860,23 @@ async fn refuse_protected_write(
 /// Which shape the request takes depends on what the locks say, and the split is for the
 /// sake of the ordinary case:
 ///
-/// - **nothing refused and no lock in force** — the batch is forwarded exactly as it
-///   arrived, one request, and the backend's own `DeleteResult` is the answer. The bytes
-///   are unchanged, so the payload hash the re-sign path computes over them is the one it
-///   always computed.
-/// - **anything refused, or any key relying on the bypass** — the surviving keys are
-///   deleted one signed request at a time and the document is composed here. A round trip
-///   per key, on a path only a client that tried to delete locked bytes can reach;
-///   rewriting the request body instead would mean re-deriving its payload hash and
-///   `Content-MD5` and then splicing refusals into whatever the backend answered, which is
-///   more machinery than an error path deserves.
+/// - **nothing refused, no lock in force and no entry naming a version** — the batch is
+///   forwarded exactly as it arrived, one request, and the backend's own `DeleteResult` is
+///   the answer. The bytes are unchanged, so the payload hash the re-sign path computes
+///   over them is the one it always computed.
+/// - **anything refused, any key relying on the bypass, or any entry naming a version** —
+///   the surviving keys are deleted one signed request at a time and the document is
+///   composed here. A round trip per key, on a path only a client that tried to delete
+///   locked bytes or named a version can reach; rewriting the request body instead would
+///   mean re-deriving its payload hash and `Content-MD5` and then splicing refusals into
+///   whatever the backend answered, which is more machinery than an error path deserves.
+///
+/// An entry's `<VersionId>` is validated against the key's current version and **never
+/// forwarded** (ADR-002 §2): the id is this deployment's, minted over what identifies the
+/// stored bytes, and handing it to a backend means a refusal where versioning is off and a
+/// version of somebody else's history on an `external` bucket over a real versioned S3.
+/// That is why naming one is enough to take the per-key path, where the gateway composes
+/// each request itself.
 ///
 /// A deleted key's lock row is cleared afterwards, for the same reason a single
 /// `DeleteObject` clears its own: a row that outlived its object would make the next
@@ -890,10 +902,14 @@ async fn bulk_delete_under_lock(
     now: i64,
 ) -> Result<Response, GatewayError> {
     let batch = bulk_delete::read_batch(body, &parts.headers).await?;
-    let locks = state.locks.object_locks(&bucket.id, &batch.keys).await?;
+    let keys: Vec<String> = batch
+        .objects
+        .iter()
+        .map(|object| object.key.clone())
+        .collect();
+    let locks = state.locks.object_locks(&bucket.id, &keys).await?;
 
-    let refused: std::collections::BTreeSet<&str> = batch
-        .keys
+    let refused: std::collections::BTreeSet<&str> = keys
         .iter()
         .filter(|key| locks.get(*key).is_some_and(|lock| lock.blocks(now, bypass)))
         .map(String::as_str)
@@ -912,7 +928,7 @@ async fn bulk_delete_under_lock(
     // retention it was never written under.
     let mut clear: Vec<&str> = Vec::new();
 
-    let response = if refused.is_empty() && !bypassed {
+    let response = if refused.is_empty() && !bypassed && !batch.names_a_version {
         let response = proxy_to_backend(
             parts.clone(),
             Body::from(batch.bytes),
@@ -932,13 +948,62 @@ async fn bulk_delete_under_lock(
         }
         response
     } else {
-        let mut outcomes = Vec::with_capacity(batch.keys.len());
-        for key in &batch.keys {
-            if refused.contains(key.as_str()) {
+        let mut outcomes = Vec::with_capacity(batch.objects.len());
+        for target in &batch.objects {
+            let key = target.key.as_str();
+            // ADR-002 §2: an entry may name a version, and it has to name the current one.
+            // Checked here and never forwarded — see `gateway_proxy::bulk_delete`. The
+            // window between this check and the delete is the one §1 already accepts for a
+            // version-qualified `DeleteObject` on a plaintext bucket, for the same reason:
+            // S3 has no conditional delete to hold the object still with.
+            //
+            // **Before the lock**, because that is the order the single-key verbs take: on
+            // every mode `DELETE /{key}?versionId=<stale>` answers `NoSuchVersion` whether
+            // or not the key is locked — on an encrypted bucket because the comparison is
+            // the first thing in the delete's transaction, on a plaintext one because the
+            // check runs before the write gate. An entry of a batch has to answer what the
+            // verb it stands for answers, and it costs nothing: a lock bucket reports
+            // `x-amz-version-id` on every response that names an object, so a caller
+            // holding `delete` can read the current id from a `HEAD` regardless.
+            if let Some(requested) = &target.version_id {
+                match state
+                    .versions
+                    .require_current_version(
+                        bucket,
+                        Some(backend),
+                        key,
+                        &bulk_delete::encode_key_path(key),
+                        requested,
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(GatewayError::NoSuchVersion) => {
+                        outcomes.push(DeleteOutcome::Failed {
+                            key: target.key.clone(),
+                            code: "NoSuchVersion",
+                            message: "The specified version does not exist.".into(),
+                        });
+                        continue;
+                    }
+                    // A backend that could not answer is not a stale version: it is this
+                    // key failing, which the batch reports as that key's own error.
+                    Err(error) => {
+                        tracing::warn!(%error, bucket = %bucket.id, %key, "a bulk delete entry's version could not be checked");
+                        outcomes.push(DeleteOutcome::Failed {
+                            key: target.key.clone(),
+                            code: "InternalError",
+                            message: "The object could not be deleted.".into(),
+                        });
+                        continue;
+                    }
+                }
+            }
+            if refused.contains(key) {
                 // The same opaque `Access Denied` a refused single delete carries: a batch
                 // must not become a probe for which keys are locked and which are absent.
                 outcomes.push(DeleteOutcome::Failed {
-                    key: key.clone(),
+                    key: target.key.clone(),
                     code: "AccessDenied",
                     message: "Access Denied".into(),
                 });
@@ -950,9 +1015,9 @@ async fn bulk_delete_under_lock(
                     // too. A bypassed `GOVERNANCE` retention cleared for an object the
                     // backend kept would be the object standing with its lock removed.
                     if locks.contains_key(key) {
-                        clear.push(key.as_str());
+                        clear.push(key);
                     }
-                    outcomes.push(DeleteOutcome::Deleted(key.clone()))
+                    outcomes.push(DeleteOutcome::Deleted(target.key.clone()))
                 }
                 // One key the backend could not delete does not fail the batch, for the
                 // same reason a locked one does not — and its lock stays exactly where it
@@ -960,7 +1025,7 @@ async fn bulk_delete_under_lock(
                 Err(error) => {
                     tracing::warn!(%error, bucket = %bucket.id, %key, "a bulk delete key failed");
                     outcomes.push(DeleteOutcome::Failed {
-                        key: key.clone(),
+                        key: target.key.clone(),
                         code: "InternalError",
                         message: "The object could not be deleted.".into(),
                     })
@@ -1946,6 +2011,7 @@ mod tests {
                 Arc::new(gateway_proxy::InMemoryObjectIndex::new()),
                 Arc::new(gateway_proxy::InMemoryBucketKeys::new()),
                 gateway_crypto::DEFAULT_CHUNK_SIZE,
+                test_version_ids(),
             )),
             locks: Arc::new(InMemoryLockStore::new()),
             index: Arc::new(gateway_proxy::InMemoryObjectIndex::new()),
@@ -2017,6 +2083,7 @@ mod tests {
             index.clone(),
             Arc::new(gateway_proxy::InMemoryBucketKeys::new()),
             gateway_crypto::DEFAULT_CHUNK_SIZE,
+            test_version_ids(),
         ));
         state.versions = Arc::new(VersioningGateway::new(index.clone(), test_version_ids()));
         state.object_lock = Arc::new(gateway_proxy::ObjectLockGateway::new(
@@ -3323,9 +3390,19 @@ mod tests {
 
     /// A `Delete` document naming `keys`.
     fn delete_document(keys: &[&str]) -> String {
-        let objects: String = keys
+        delete_document_with(&keys.iter().map(|key| (*key, None)).collect::<Vec<_>>())
+    }
+
+    /// The same, with a `<VersionId>` on the entries that name one.
+    fn delete_document_with(entries: &[(&str, Option<&str>)]) -> String {
+        let objects: String = entries
             .iter()
-            .map(|key| format!("<Object><Key>{key}</Key></Object>"))
+            .map(|(key, version)| match version {
+                Some(version) => {
+                    format!("<Object><Key>{key}</Key><VersionId>{version}</VersionId></Object>")
+                }
+                None => format!("<Object><Key>{key}</Key></Object>"),
+            })
             .collect();
         format!("<Delete>{objects}</Delete>")
     }
@@ -3555,6 +3632,158 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn a_bulk_delete_entry_may_name_a_version_and_it_has_to_be_the_current_one() {
+        // ADR-002 §2 accepts a version id on a batch's entries as it does on
+        // `DeleteObject`, and `s3_resign` strips only the one in a query — a body's ids
+        // belong to whoever owns the batch, which is this. A stale one deletes nothing.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let state = || state_with_locks(&engine, vault_rules(&[]), locks.clone());
+
+        // The id a read reports is the id a delete accepts.
+        let (status, headers, _) = send_response(state(), signed("GET", VAULT, "", "sa-1")).await;
+        assert_eq!(status, StatusCode::OK);
+        let current = version_id_of(&headers).expect("a lock bucket reports its version");
+
+        let (status, body) = send(
+            state(),
+            signed_with(
+                "POST",
+                "/vault",
+                "delete=",
+                "sa-1",
+                &[],
+                &delete_document_with(&[
+                    ("a.jpg", Some(&current)),
+                    // A well-shaped id from another deployment, and the literal reserved
+                    // for the unversioned presentation: neither names a current version.
+                    ("stale.bin", Some("r9Qh2v1pL0sYc8KmTbN4wXeZ")),
+                    ("nulled.bin", Some("null")),
+                    ("plain.bin", None),
+                ]),
+            ),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for refused in ["stale.bin", "nulled.bin"] {
+            assert!(
+                body.contains(&format!(
+                    "<Error><Key>{refused}</Key><Code>NoSuchVersion</Code>"
+                )),
+                "{refused} was not refused as a stale version: {body}"
+            );
+        }
+        for deleted in ["a.jpg", "plain.bin"] {
+            assert!(
+                body.contains(&format!("<Deleted><Key>{deleted}</Key></Deleted>")),
+                "{deleted} was not deleted: {body}"
+            );
+        }
+
+        let seen = engine.seen.lock().unwrap().clone();
+        // Naming a version is enough to take the batch apart, because the id must not be
+        // forwarded — a backend with versioning off refuses it outright, and on an
+        // `external` bucket over a real versioned S3 it would address a version of that
+        // bucket's own history.
+        assert!(
+            !seen.contains(&"POST /bkt-5?delete=".to_string()),
+            "a batch naming a version was forwarded whole: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|request| request.contains("versionId")),
+            "a gateway-minted version id reached the backend: {seen:?}"
+        );
+        for refused in ["stale.bin", "nulled.bin"] {
+            // The `HEAD` that read the key's current version is expected; a `DELETE` is
+            // the thing a stale id must not reach.
+            assert!(
+                !seen.contains(&format!("DELETE /bkt-5/{refused}")),
+                "{refused} was deleted despite a stale version: {seen:?}"
+            );
+        }
+        assert!(
+            seen.contains(&"DELETE /bkt-5/a.jpg".to_string()),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_locked_key_answers_a_batch_entry_exactly_as_it_answers_a_single_delete() {
+        // An entry of a batch stands for the verb it names, so it has to answer what that
+        // verb answers — including the order the two refusals come in. On every mode a
+        // stale `?versionId=` beats the lock, because the comparison is the first thing in
+        // the encrypted delete's transaction and runs before the write gate on a plaintext
+        // one. A batch that answered `AccessDenied` where the single verb answers
+        // `NoSuchVersion` would be a third behaviour to keep in agreement with two.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let state = || state_with_locks(&engine, vault_rules(&[]), locks.clone());
+
+        let (status, headers, _) = send_response(state(), signed("GET", VAULT, "", "sa-1")).await;
+        assert_eq!(status, StatusCode::OK);
+        let current = version_id_of(&headers).expect("a lock bucket reports its version");
+
+        locked(
+            &locks,
+            "a.jpg",
+            lock_of(gateway_core::RetentionMode::Compliance, 86_400),
+        )
+        .await;
+
+        // The single verb, for both ids, is the reference the batch is held to.
+        for (id, code) in [
+            (current.as_str(), "AccessDenied"),
+            ("r9Qh2v1pL0sYc8KmTbN4wXeZ", "NoSuchVersion"),
+        ] {
+            let (_, single) = send(
+                state(),
+                signed_with("DELETE", VAULT, &format!("versionId={id}"), "sa-1", &[], ""),
+            )
+            .await;
+            assert_eq!(error_code(&single), code, "DELETE ?versionId={id}");
+
+            let (status, batch) = send(
+                state(),
+                signed_with(
+                    "POST",
+                    "/vault",
+                    "delete=",
+                    "sa-1",
+                    &[],
+                    &delete_document_with(&[("a.jpg", Some(id))]),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{batch}");
+            assert!(
+                batch.contains(&format!("<Error><Key>a.jpg</Key><Code>{code}</Code>")),
+                "the batch and the single delete disagree for ?versionId={id}: {batch}"
+            );
+        }
+
+        // An entry naming no version answers the lock, as the unqualified verb does.
+        let (status, batch) = send(
+            state(),
+            signed_with(
+                "POST",
+                "/vault",
+                "delete=",
+                "sa-1",
+                &[],
+                &delete_document(&["a.jpg"]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            batch.contains("<Error><Key>a.jpg</Key><Code>AccessDenied</Code>"),
+            "{batch}"
+        );
+        assert!(locks.object_lock("bkt-5", "a.jpg").await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -5006,6 +5235,7 @@ mod tests {
                 Arc::new(gateway_proxy::InMemoryObjectIndex::new()),
                 Arc::new(gateway_proxy::InMemoryBucketKeys::new()),
                 gateway_crypto::DEFAULT_CHUNK_SIZE,
+                test_version_ids(),
             )),
             locks: Arc::new(InMemoryLockStore::new()),
             index: Arc::new(gateway_proxy::InMemoryObjectIndex::new()),

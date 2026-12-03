@@ -129,6 +129,9 @@ fn sealed_gateway(
     // store, which is what makes the protection test and the index commit one event on
     // this mode.
     let index: Arc<InMemoryObjectIndex> = Arc::new(InMemoryObjectIndex::with_locks(locks.clone()));
+    // One minter, shared by the data path and the versioning surface: two would be two
+    // namespaces for the same object.
+    let version_ids = Arc::new(VersionIds::derive(&MasterKey::from_bytes([3u8; 32])));
     let state = AppState::new(AppStateParts {
         authenticator: Arc::new(SigV4Authenticator::new(iam.clone(), None, vec![])),
         buckets: iam,
@@ -164,13 +167,14 @@ fn sealed_gateway(
                 InMemoryBucketKeys::new().with_bucket(BUCKET_ID, BucketKek::from_bytes([5u8; 32])),
             ),
             CHUNK,
+            version_ids.clone(),
         )),
         locks: locks.clone(),
         // One index, shared: the encrypted data path writes it and the versioning and lock
         // surfaces read it, and a second instance would be a bucket whose contents depend
         // on which surface is asking.
         index,
-        version_ids: Arc::new(VersionIds::derive(&MasterKey::from_bytes([3u8; 32]))),
+        version_ids,
         readiness: Arc::new(AlwaysReady),
     })
     .unwrap();
@@ -749,6 +753,60 @@ async fn a_bulk_delete_on_a_sealed_vault_refuses_each_locked_key_and_takes_the_r
     assert_eq!(get(&app, "held.bin", &[]).await.status, 200);
     assert_eq!(get(&app, "free.bin", &[]).await.status, 404);
     assert_eq!(backend.keys().len(), 2);
+}
+
+#[tokio::test]
+async fn a_bulk_delete_entry_on_a_sealed_vault_has_to_name_the_current_version() {
+    // ADR-002 §2 on the mode where the check can be atomic: the id is resolved to the
+    // `backend_key` it was minted over and the delete compares it inside its own
+    // transaction, so an overwrite cannot land between the two.
+    let backend = fake_object_store().await;
+    let (app, _) = locked_gateway(&backend, &["lock_read"]);
+    for key in ["named.bin", "stale.bin", "plain.bin"] {
+        assert_eq!(put(&app, key, b"bytes", &[]).await.status, 200);
+    }
+
+    // The id a read reports is the id a delete accepts.
+    let current = get(&app, "named.bin", &[])
+        .await
+        .header("x-amz-version-id")
+        .expect("a lock bucket reports its version");
+
+    let body = format!(
+        "<Delete><Object><Key>named.bin</Key><VersionId>{current}</VersionId></Object>\
+         <Object><Key>stale.bin</Key><VersionId>r9Qh2v1pL0sYc8KmTbN4wXeZ</VersionId></Object>\
+         <Object><Key>plain.bin</Key></Object></Delete>"
+    );
+    let answer = call(
+        &app,
+        signed(
+            "POST",
+            &format!("/{BUCKET}"),
+            "delete",
+            body.as_bytes(),
+            &[],
+        ),
+    )
+    .await;
+
+    assert_eq!(answer.status, 200, "{}", answer.text());
+    let text = answer.text();
+    assert!(
+        text.contains("<Error><Key>stale.bin</Key><Code>NoSuchVersion</Code>"),
+        "{text}"
+    );
+    for deleted in ["named.bin", "plain.bin"] {
+        assert!(
+            text.contains(&format!("<Deleted><Key>{deleted}</Key></Deleted>")),
+            "{deleted} was not deleted: {text}"
+        );
+    }
+
+    // And the objects agree with the document: the one whose id was stale is still there.
+    assert_eq!(get(&app, "named.bin", &[]).await.status, 404);
+    assert_eq!(get(&app, "plain.bin", &[]).await.status, 404);
+    assert_eq!(get(&app, "stale.bin", &[]).await.status, 200);
+    assert_eq!(backend.keys().len(), 1);
 }
 
 #[tokio::test]

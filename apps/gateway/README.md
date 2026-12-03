@@ -392,6 +392,26 @@ of those keys through a single `DeleteObject`. That is the safe direction and it
 deliberate; per-key evaluation of the bypass would mean a second policy decision per key
 in the batch.
 
+**An entry's `<VersionId>` is validated and never forwarded** (ADR-002 §2). A batch may
+name a version per entry as `DeleteObject` may in its query, and `s3_resign` strips only
+the query form — a body's ids belong to whoever owns the batch. The id is this
+deployment's, minted over what identifies the stored bytes, so handing it to a backend
+means a refusal where versioning is off and a version of somebody else's history on an
+`external` bucket over a real versioned S3. An entry naming a version is therefore enough
+to take the per-key path, where the gateway composes each request itself; an id that does
+not name the key's current version is that key's own
+`<Error><Code>NoSuchVersion</Code></Error>` — **before** the lock is consulted, because
+that is the order the single-key verb takes on every mode, and an entry of a batch has to
+answer what the verb it stands for answers. (It reveals nothing a `HEAD` does not: a lock
+bucket reports `x-amz-version-id` on every response that names an object.) An entry naming
+the key's *current* version, or naming none, answers the lock — `AccessDenied`, opaque.
+On `external_encrypted` the comparison happens
+inside the delete's own transaction; on the plaintext modes it is the window §1 already
+accepts for a version-qualified `DeleteObject`, for the same reason — there is no
+conditional delete to hold the object still with. A bucket **without** locking has no ids
+of this deployment's to name and never reports one, so its batch is forwarded untouched as
+it always was.
+
 One consequence of reading the batch at all: a `Delete` document sent as signed
 `aws-chunked` is refused with `501 NotImplemented` on a lock-enabled bucket, because the
 bytes are chunk framing rather than XML and decoding them here would mean re-running the

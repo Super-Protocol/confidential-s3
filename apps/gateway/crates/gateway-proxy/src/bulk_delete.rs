@@ -24,6 +24,18 @@
 //! delete from the index, so its batch is a loop over
 //! [`crate::encrypted::index::ObjectIndex::delete_object_if_unlocked`] and nothing is
 //! forwarded at all.
+//!
+//! ## The per-entry `<VersionId>`
+//!
+//! ADR-002 §2 accepts a version id on a batch's entries as it does on `DeleteObject`, and
+//! `s3_resign` strips only the one in a *query* — a body's ids belong to whoever owns the
+//! batch, which is this. They are validated per entry against the key's current version
+//! and never forwarded: the id is minted by this deployment over what identifies the
+//! stored bytes, so a backend with versioning off refuses it outright, and an `external`
+//! bucket over a real versioned S3 would have it address a version of *that* bucket's
+//! history — one this deployment neither records nor reports. A batch that names any
+//! version therefore takes the per-key path, where the gateway composes each request
+//! itself and no id reaches anybody.
 
 use axum::body::Body;
 use axum::response::Response;
@@ -35,7 +47,7 @@ use gateway_core::GatewayError;
 
 use crate::backend::ResolvedBackend;
 use crate::encrypted::origin::{send, OriginRequest};
-use crate::encrypted::xml::{self, DeleteOutcome};
+use crate::encrypted::xml::{self, DeleteOutcome, DeleteTarget};
 
 /// The largest `DeleteObjects` request S3 accepts.
 pub const MAX_DELETE_KEYS: usize = 1000;
@@ -46,9 +58,12 @@ const MAX_DELETE_DOCUMENT: usize = 2 * 1024 * 1024;
 /// be forwarded as it arrived.
 #[derive(Debug)]
 pub struct ParsedBulkDelete {
-    pub keys: Vec<String>,
+    pub objects: Vec<DeleteTarget>,
     pub quiet: bool,
     pub bytes: Bytes,
+    /// Whether any entry names a version — which is what makes the batch unforwardable,
+    /// because the id is this deployment's and a backend has never heard of it.
+    pub names_a_version: bool,
 }
 
 /// Read and parse a `Delete` document.
@@ -69,14 +84,15 @@ pub async fn read_batch(body: Body, headers: &HeaderMap) -> Result<ParsedBulkDel
 
     let bytes = crate::encrypted::origin::collect(body, MAX_DELETE_DOCUMENT).await?;
     let parsed = xml::parse_delete_request(&bytes)?;
-    if parsed.keys.len() > MAX_DELETE_KEYS {
+    if parsed.objects.len() > MAX_DELETE_KEYS {
         return Err(GatewayError::MalformedXml(format!(
             "a DeleteObjects request may name at most {} objects",
             MAX_DELETE_KEYS
         )));
     }
     Ok(ParsedBulkDelete {
-        keys: parsed.keys,
+        names_a_version: parsed.names_a_version(),
+        objects: parsed.objects,
         quiet: parsed.quiet,
         bytes,
     })
@@ -116,11 +132,15 @@ pub fn result_document(outcomes: &[DeleteOutcome], quiet: bool) -> Response {
 
 /// An object key as a request path carries it.
 ///
+/// Public because a batch's entries arrive decoded, out of an XML body, and anything that
+/// asks a backend about one of them — a `HEAD` for its version id as much as the `DELETE`
+/// below — has to encode it the same way.
+///
 /// Segment by segment, because a `/` inside a key *is* the path separator the backend
 /// will read back out of it — encoding the whole key in one go turns `a/b.txt` into the
 /// single object `a%2Fb.txt`. The backend's signature covers exactly the string produced
 /// here, so the encoding only has to be a valid one, not any particular one.
-fn encode_key_path(key: &str) -> String {
+pub fn encode_key_path(key: &str) -> String {
     key.split('/')
         .map(|segment| urlencoding::encode(segment).into_owned())
         .collect::<Vec<_>>()
@@ -169,7 +189,15 @@ mod tests {
         let parsed = read_batch(Body::from(body), &HeaderMap::new())
             .await
             .expect("an ordinary delete document parses");
-        assert_eq!(parsed.keys, vec!["a/b.txt".to_string()]);
+        assert_eq!(
+            parsed
+                .objects
+                .iter()
+                .map(|o| o.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a/b.txt"]
+        );
+        assert!(!parsed.names_a_version);
         assert!(parsed.quiet);
         // The bytes are kept verbatim so an untouched batch can be forwarded as it
         // arrived, under the payload hash its own signature was computed over.

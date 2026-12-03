@@ -74,6 +74,8 @@ fn gateway(backend: &FakeObjectStore) -> Router {
             }),
     );
 
+    let version_ids = Arc::new(VersionIds::derive(&MasterKey::from_bytes([3u8; 32])));
+
     let state = AppState::new(AppStateParts {
         authenticator: Arc::new(SigV4Authenticator::new(iam.clone(), None, vec![])),
         buckets: iam,
@@ -97,10 +99,11 @@ fn gateway(backend: &FakeObjectStore) -> Router {
             Arc::new(InMemoryObjectIndex::new()),
             Arc::new(InMemoryBucketKeys::new()),
             4 * 1024 * 1024,
+            version_ids.clone(),
         )),
         locks: Arc::new(InMemoryLockStore::new()),
         index: Arc::new(InMemoryObjectIndex::new()),
-        version_ids: Arc::new(VersionIds::derive(&MasterKey::from_bytes([3u8; 32]))),
+        version_ids,
         readiness: Arc::new(AlwaysReady),
     })
     .unwrap();

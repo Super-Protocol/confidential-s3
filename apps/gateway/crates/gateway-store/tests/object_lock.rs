@@ -642,7 +642,7 @@ async fn the_bypass_reaches_inside_the_index_transaction_and_a_hold_still_does_n
         );
         assert_eq!(
             store
-                .delete_object_if_unlocked(&bucket, key, bypass, now())
+                .delete_object_if_unlocked(&bucket, key, None, bypass, now())
                 .await
                 .unwrap(),
             IndexedDelete::Protected,
@@ -658,7 +658,7 @@ async fn the_bypass_reaches_inside_the_index_transaction_and_a_hold_still_does_n
         .unwrap());
     assert!(matches!(
         store
-            .delete_object_if_unlocked(&bucket, "governance.bin", bypass, now())
+            .delete_object_if_unlocked(&bucket, "governance.bin", None, bypass, now())
             .await
             .unwrap(),
         IndexedDelete::Deleted(_)
@@ -690,7 +690,7 @@ async fn the_bypass_reaches_inside_the_index_transaction_and_a_hold_still_does_n
     ] {
         assert_eq!(
             store
-                .delete_object_if_unlocked(&bucket, "half.bin", half, now())
+                .delete_object_if_unlocked(&bucket, "half.bin", None, half, now())
                 .await
                 .unwrap(),
             IndexedDelete::Protected,
@@ -842,7 +842,13 @@ async fn a_version_qualified_delete_compares_inside_the_transaction_that_deletes
 
     assert_eq!(
         store
-            .delete_object_if_unlocked(&bucket, key, Some("__swarm_encrypted/first"), now())
+            .delete_object_if_unlocked(
+                &bucket,
+                key,
+                Some("__swarm_encrypted/first"),
+                Bypass::default(),
+                now()
+            )
             .await
             .unwrap(),
         IndexedDelete::VersionMismatch
@@ -857,7 +863,13 @@ async fn a_version_qualified_delete_compares_inside_the_transaction_that_deletes
     // nothing — unlike the unqualified delete above it, which is idempotent.
     assert_eq!(
         store
-            .delete_object_if_unlocked(&bucket, "absent.bin", Some("__swarm_encrypted/x"), now())
+            .delete_object_if_unlocked(
+                &bucket,
+                "absent.bin",
+                Some("__swarm_encrypted/x"),
+                Bypass::default(),
+                now()
+            )
             .await
             .unwrap(),
         IndexedDelete::VersionMismatch
@@ -866,7 +878,13 @@ async fn a_version_qualified_delete_compares_inside_the_transaction_that_deletes
     // And the id that does name the current version deletes it.
     assert_eq!(
         store
-            .delete_object_if_unlocked(&bucket, key, Some("__swarm_encrypted/second"), now())
+            .delete_object_if_unlocked(
+                &bucket,
+                key,
+                Some("__swarm_encrypted/second"),
+                Bypass::default(),
+                now()
+            )
             .await
             .unwrap(),
         IndexedDelete::Deleted(Some("__swarm_encrypted/second".into()))

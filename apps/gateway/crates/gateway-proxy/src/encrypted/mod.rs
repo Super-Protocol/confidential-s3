@@ -44,7 +44,7 @@ use http::StatusCode;
 use md5::{Digest as _, Md5};
 
 use gateway_core::object_lock::{Bypass, ObjectLock};
-use gateway_core::{http_date_from_iso8601, Bucket, GatewayError, Operation};
+use gateway_core::{http_date_from_iso8601, Bucket, GatewayError, Operation, VersionIds};
 use gateway_crypto::{
     decrypting_stream, encrypting_stream, opaque_backend_key, parse_range, part_cipher_len,
     DataKey, ObjectLayout, PartLayout,
@@ -76,6 +76,11 @@ pub struct EncryptedGateway {
     /// The chunk size *new* objects are sealed in. Existing objects keep the size they
     /// were written with, which is why it is recorded per object rather than read here.
     chunk_size: u32,
+    /// For the per-entry `<VersionId>` of a `DeleteObjects` document (ADR-002 §2). The
+    /// single-object paths get their discriminator from the pipeline, which checked the
+    /// id before routing; a batch's ids are inside a body only this module reads, so the
+    /// check belongs here — and here it lands inside the same transaction as the delete.
+    version_ids: Arc<VersionIds>,
 }
 
 /// One admitted request, with everything the pipeline already resolved.
@@ -152,11 +157,13 @@ impl EncryptedGateway {
         index: Arc<dyn ObjectIndex>,
         keys: Arc<dyn BucketKeyStore>,
         chunk_size: u32,
+        version_ids: Arc<VersionIds>,
     ) -> Self {
         Self {
             index,
             keys,
             chunk_size,
+            version_ids,
         }
     }
 
@@ -415,7 +422,7 @@ impl EncryptedGateway {
     ) -> Result<Response, GatewayError> {
         let body = collect(body, MAX_REQUEST_DOCUMENT).await?;
         let parsed = xml::parse_delete_request(&body)?;
-        if parsed.keys.len() > MAX_DELETE_KEYS {
+        if parsed.objects.len() > MAX_DELETE_KEYS {
             return Err(GatewayError::MalformedXml(format!(
                 "a DeleteObjects request may name at most {} objects",
                 MAX_DELETE_KEYS
@@ -423,8 +430,38 @@ impl EncryptedGateway {
         }
 
         let now = now_epoch();
-        let mut outcomes = Vec::with_capacity(parsed.keys.len());
-        for key in parsed.keys {
+        let mut outcomes = Vec::with_capacity(parsed.objects.len());
+        for target in parsed.objects {
+            let key = target.key;
+            // ADR-002 §2: an entry may name a version, and it has to name the current one.
+            // Resolved to the `backend_key` that id was minted over, which the delete then
+            // compares *inside its own transaction* — so on this mode the check and the
+            // delete are one decision and an overwrite cannot slip between them.
+            let expected = match &target.version_id {
+                None => None,
+                Some(requested) => {
+                    match self.index.get_object(&ctx.bucket.id, &key).await? {
+                        Some(object)
+                            if self
+                                .version_ids
+                                .mint(&ctx.bucket.id, &key, &object.backend_key)
+                                == *requested =>
+                        {
+                            Some(object.backend_key)
+                        }
+                        // Including the object not being there at all: an id that names no
+                        // current version names nothing.
+                        _ => {
+                            outcomes.push(DeleteOutcome::Failed {
+                                key,
+                                code: "NoSuchVersion",
+                                message: "The specified version does not exist.".into(),
+                            });
+                            continue;
+                        }
+                    }
+                }
+            };
             // Per key, through the same transaction a single `DeleteObject` takes: the
             // batch is a thousand independent deletes as far as a lock is concerned, and
             // one of them being refused is reported in its own `<Error>` rather than
@@ -436,35 +473,47 @@ impl EncryptedGateway {
             // row with it.
             let deleted = if ctx.bucket.lock.enabled {
                 self.index
-                    // No `expected_backend_key`: a batch's per-entry `<VersionId>` is
-                    // validated before this point, and ADR-002 §2 makes it name the
-                    // current version or nothing.
-                    .delete_object_if_unlocked(&ctx.bucket.id, &key, None, ctx.bypass, now)
+                    .delete_object_if_unlocked(
+                        &ctx.bucket.id,
+                        &key,
+                        expected.as_deref(),
+                        ctx.bypass,
+                        now,
+                    )
                     .await
                     .map(|outcome| match outcome {
-                        IndexedDelete::Deleted(orphan) => Some(orphan),
-                        IndexedDelete::Protected | IndexedDelete::VersionMismatch => None,
+                        IndexedDelete::Deleted(orphan) => Ok(Some(orphan)),
+                        IndexedDelete::Protected => Err("AccessDenied"),
+                        // The version moved between the resolution above and the
+                        // transaction, which is the race that comparison closes.
+                        IndexedDelete::VersionMismatch => Err("NoSuchVersion"),
                     })
             } else {
                 self.index
                     .delete_object(&ctx.bucket.id, &key)
                     .await
-                    .map(Some)
+                    .map(|orphan| Ok(Some(orphan)))
             };
 
             match deleted {
-                Ok(Some(orphan)) => {
+                Ok(Ok(Some(orphan))) => {
                     self.forget_ciphertext(ctx.backend, orphan).await;
                     outcomes.push(DeleteOutcome::Deleted(key));
                 }
+                Ok(Ok(None)) => outcomes.push(DeleteOutcome::Deleted(key)),
                 // ADR-002 §6 and §7: `200` on the batch, `AccessDenied` on the key, with
                 // the same opaque message a refused single delete carries — the batch
                 // must not become a probe for which keys are locked and which are merely
                 // absent.
-                Ok(None) => outcomes.push(DeleteOutcome::Failed {
+                Ok(Err("AccessDenied")) => outcomes.push(DeleteOutcome::Failed {
                     key,
                     code: "AccessDenied",
                     message: "Access Denied".into(),
+                }),
+                Ok(Err(_)) => outcomes.push(DeleteOutcome::Failed {
+                    key,
+                    code: "NoSuchVersion",
+                    message: "The specified version does not exist.".into(),
                 }),
                 // One key failing does not fail the batch: S3 reports per key, and a
                 // client that got a blanket 500 could not tell what was deleted.

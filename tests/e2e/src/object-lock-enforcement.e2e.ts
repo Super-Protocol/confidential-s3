@@ -4,7 +4,7 @@
  *
  * The companion of `object-lock.e2e.ts`, which covers the *vocabulary* — the verbs, the
  * documents, the grants, the ceiling. This file covers the refusals, and it runs the whole
- * set against each of `LOCK_BUCKETS` because a lock that holds on `internal` and not on
+ * set against each of `LOCKED_BUCKETS` because a lock that holds on `internal` and not on
  * `external` is the feature not working. The modes do not share an implementation of the
  * refusal: on the plaintext two it sits immediately before the request is forwarded, and
  * on `external_encrypted` it is inside the index transaction that commits the write. Only
@@ -21,12 +21,13 @@ import {
   DeleteObjectCommand,
   DeleteObjectsCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   PutObjectCommand,
   PutObjectLegalHoldCommand,
   PutObjectRetentionCommand,
   UploadPartCommand,
 } from '@aws-sdk/client-s3';
-import { ACCOUNTS, body, clientFor, failure, filler, LOCK_BUCKETS } from './harness';
+import { ACCOUNTS, body, clientFor, failure, filler, LOCKED_BUCKETS } from './harness';
 
 /** Holds all three lock actions, `lock_bypass` included. */
 const s3 = clientFor(ACCOUNTS.full);
@@ -63,7 +64,7 @@ function soon(days = 30): Date {
   return new Date(Date.now() + days * 86_400_000);
 }
 
-describe.each(LOCK_BUCKETS)('object lock enforcement on a $mode bucket', ({ bucket: BUCKET }) => {
+describe.each(LOCKED_BUCKETS)('object lock enforcement on a $mode bucket', ({ bucket: BUCKET }) => {
   /** Write an object and put a retention on it. Returns the key. */
   async function locked(key: string, mode: 'GOVERNANCE' | 'COMPLIANCE', until = soon()): Promise<string> {
     await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: key, Body: 'protected bytes' }));
@@ -253,6 +254,72 @@ describe.each(LOCK_BUCKETS)('object lock enforcement on a $mode bucket', ({ buck
     const second = await s3.send(new DeleteObjectsCommand({ Bucket: BUCKET, Delete: { Objects: [{ Key: spare }] } }));
     expect(second.Errors ?? []).toEqual([]);
     expect(second.Deleted?.map((entry) => entry.Key)).toEqual([spare]);
+  });
+
+  it('validates a bulk delete entry that names a version, as the single delete does', async () => {
+    // ADR-002 §2: a batch names versions per entry as `DeleteObject` does in its query,
+    // and the id is this deployment's — so it has to be validated here and must never
+    // reach a backend that has never heard of that namespace.
+    const named = 'bulk/named.txt';
+    await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: named, Body: 'named' }));
+    const head = await s3.send(new HeadObjectCommand({ Bucket: BUCKET, Key: named }));
+    const current = head.VersionId;
+    expect(current).toBeTruthy();
+
+    const stale = 'bulk/stale.txt';
+    await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: stale, Body: 'stale' }));
+    // Two locked keys: one entry names a stale version, the other its current one. An
+    // entry stands for the verb it names, so the order of the two refusals has to be the
+    // order `DELETE /{key}?versionId=` takes — a stale id first, the lock second.
+    const lockedStale = await locked('bulk/locked-stale.txt', 'COMPLIANCE');
+    const lockedCurrent = await locked('bulk/locked-current.txt', 'COMPLIANCE');
+    const lockedCurrentId = (await s3.send(new HeadObjectCommand({ Bucket: BUCKET, Key: lockedCurrent }))).VersionId;
+
+    const result = await s3.send(
+      new DeleteObjectsCommand({
+        Bucket: BUCKET,
+        Delete: {
+          Objects: [
+            { Key: named, VersionId: current },
+            // A well-shaped id from another deployment names no current version here.
+            { Key: stale, VersionId: 'r9Qh2v1pL0sYc8KmTbN4wXeZ' },
+            { Key: lockedStale, VersionId: 'r9Qh2v1pL0sYc8KmTbN4wXeZ' },
+            { Key: lockedCurrent, VersionId: lockedCurrentId },
+          ],
+        },
+      }),
+    );
+
+    expect(result.Deleted?.map((entry) => entry.Key)).toEqual([named]);
+    expect(result.Errors?.map((entry) => [entry.Key, entry.Code]).sort()).toEqual(
+      [
+        [lockedCurrent, 'AccessDenied'],
+        [lockedStale, 'NoSuchVersion'],
+        [stale, 'NoSuchVersion'],
+      ].sort(),
+    );
+
+    // The same two answers from the single verb, which is what the batch stands for.
+    expect(
+      (
+        await failure(
+          s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: lockedStale, VersionId: 'r9Qh2v1pL0sYc8KmTbN4wXeZ' })),
+        )
+      ).code,
+    ).toBe('NoSuchVersion');
+    expect(
+      (
+        await failure(
+          s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: lockedCurrent, VersionId: lockedCurrentId })),
+        )
+      ).code,
+    ).toBe('AccessDenied');
+
+    // The document and the bucket agree: the named version went, nothing else did.
+    expect((await failure(s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: named })))).status).toBe(404);
+    for (const survivor of [stale, lockedStale, lockedCurrent]) {
+      await expect(s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: survivor }))).resolves.toBeDefined();
+    }
   });
 
   it('refuses a multipart upload onto a locked key at create and again at complete', async () => {
