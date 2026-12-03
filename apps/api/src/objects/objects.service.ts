@@ -24,6 +24,7 @@ import type { Principal } from '../auth/principal';
 import type { BucketView } from '../buckets/bucket.view';
 import { BucketsService } from '../buckets/buckets.service';
 import type { RetentionMode } from '../db/entities';
+import { isSyncPendingCode, syncPendingFailure } from './gateway-sync';
 import { normalizePrefix, type ObjectListView, type ObjectLockView, relativeName } from './object.view';
 import {
   classifyFailure,
@@ -97,7 +98,7 @@ export class ObjectsService {
     const prefix = normalizePrefix(query.prefix);
     const { client, bucket } = await this.connect(principal, bucketId);
 
-    const response = await this.call(() =>
+    const response = await this.call(bucket, () =>
       client.send(
         new ListObjectsV2Command({
           Bucket: bucket.name,
@@ -151,6 +152,7 @@ export class ObjectsService {
     const { client, bucket } = await this.connect(principal, bucketId);
 
     await this.call(
+      bucket,
       async () => {
         const upload = new Upload({
           client,
@@ -166,14 +168,16 @@ export class ObjectsService {
       // An upload over a locked key is a delete of the protected bytes, and ADR-002 §6
       // refuses it with the delete's own code. Without this the uploader would see
       // "the storage gateway refused the request (AccessDenied)".
-      { bucket, key: object.key, intent: 'overwrite' },
+      { key: object.key, intent: 'overwrite' },
     );
   }
 
   async get(principal: Principal, bucketId: string, key: string): Promise<ObjectDownload> {
     const { client, bucket } = await this.connect(principal, bucketId);
 
-    const response = await this.call(() => client.send(new GetObjectCommand({ Bucket: bucket.name, Key: key })));
+    const response = await this.call(bucket, () =>
+      client.send(new GetObjectCommand({ Bucket: bucket.name, Key: key })),
+    );
     if (!response.Body) {
       throw new NotFoundException(`object "${key}" has no body`);
     }
@@ -213,7 +217,7 @@ export class ObjectsService {
       return { deleted: [], errors: held.map((key) => refusalFor(locks, key)) };
     }
 
-    const response = await this.call(() =>
+    const response = await this.call(bucket, () =>
       client.send(
         new DeleteObjectsCommand({
           Bucket: bucket.name,
@@ -258,10 +262,10 @@ export class ObjectsService {
     if (!bucket.objectLockEnabled) return null;
     const client = await this.gateway.clientFor(principal.workspaceId, bucket.id);
 
-    const retention = await this.optional(() =>
+    const retention = await this.optional(bucket, () =>
       client.send(new GetObjectRetentionCommand({ Bucket: bucket.name, Key: key })),
     );
-    const hold = await this.optional(() =>
+    const hold = await this.optional(bucket, () =>
       client.send(new GetObjectLegalHoldCommand({ Bucket: bucket.name, Key: key })),
     );
     if (!retention && !hold) return null;
@@ -300,6 +304,7 @@ export class ObjectsService {
     );
 
     await this.call(
+      bucket,
       () =>
         client.send(
           new PutObjectRetentionCommand({
@@ -313,7 +318,7 @@ export class ObjectsService {
             BypassGovernanceRetention: bypassGovernance || undefined,
           }),
         ),
-      { bucket, key: write.key, intent: 'retention' },
+      { key: write.key, intent: 'retention' },
     );
 
     return this.lockOf(principal, bucketId, write.key);
@@ -330,11 +335,12 @@ export class ObjectsService {
     const client = await this.gateway.clientFor(principal.workspaceId, bucket.id);
 
     await this.call(
+      bucket,
       () =>
         client.send(
           new PutObjectLegalHoldCommand({ Bucket: bucket.name, Key: hold.key, LegalHold: { Status: hold.status } }),
         ),
-      { bucket, key: hold.key, intent: 'legal-hold' },
+      { key: hold.key, intent: 'legal-hold' },
     );
 
     return this.lockOf(principal, bucketId, hold.key);
@@ -395,17 +401,35 @@ export class ObjectsService {
    * caller why; the console can, and this is where that happens.
    */
   private async call<T>(
+    bucket: BucketView,
     operation: () => Promise<T>,
-    lock?: { bucket: BucketView; key: string; intent: LockIntent },
+    lock?: { key: string; intent: LockIntent },
   ): Promise<T> {
     try {
       return await operation();
     } catch (error) {
       if (error instanceof S3ServiceException && lock) {
-        await this.rethrowLockFailure(error, lock);
+        await this.rethrowLockFailure(error, { bucket, ...lock });
       }
-      throw asHttpFailure(error);
+      throw await this.asFailure(error, bucket);
     }
+  }
+
+  /**
+   * The failure to raise, which is the generic mapping unless the data plane is simply
+   * behind.
+   *
+   * The control plane made the writes the gateway is missing, so it — and only it — can
+   * tell "not provisioned yet" from "not allowed": inside the gateway's cache TTL an
+   * `AccessDenied` or a `NoSuchBucket` on a bucket this service can see is propagation,
+   * not refusal (SUP-1010). The grant read happens here, on the failure path, so a
+   * listing that works costs nothing for it.
+   */
+  private async asFailure(error: unknown, bucket: BucketView): Promise<Error> {
+    if (error instanceof S3ServiceException && isSyncPendingCode(codeOf(error))) {
+      if (await this.gateway.syncPending(bucket)) return syncPendingFailure(bucket.name);
+    }
+    return asHttpFailure(error);
   }
 
   /**
@@ -444,14 +468,14 @@ export class ObjectsService {
    * failure — reporting it as "no lock" would show an unlocked object to a caller that
    * is simply not allowed to see the lock.
    */
-  private async optional<T>(operation: () => Promise<T>): Promise<T | null> {
+  private async optional<T>(bucket: BucketView, operation: () => Promise<T>): Promise<T | null> {
     try {
       return await operation();
     } catch (error) {
       if (error instanceof S3ServiceException && error.$metadata.httpStatusCode === 404) {
         return null;
       }
-      throw asHttpFailure(error);
+      throw await this.asFailure(error, bucket);
     }
   }
 }

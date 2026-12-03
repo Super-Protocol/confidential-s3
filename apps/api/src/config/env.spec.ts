@@ -64,4 +64,15 @@ describe('loadConfig', () => {
     expect(loadConfig(env({ DB_RUN_MIGRATIONS: '0' })).runMigrations).toBe(false);
     expect(loadConfig(env({ BOOTSTRAP_WORKSPACE_NAME: '  Acme  ' })).bootstrap.workspaceName).toBe('Acme');
   });
+
+  it('mirrors the gateway cache TTL, including the zero the e2e suites run it with', () => {
+    // The control plane's copy of the gateway's `cache_ttl_seconds`: how long a write
+    // made here can still be invisible to the data plane. Zero is a real setting and not
+    // a mistake, which is why it is not validated as a positive integer.
+    expect(loadConfig(env()).s3.cacheTtlSeconds).toBe(5);
+    expect(loadConfig(env({ GATEWAY_CACHE_TTL_SECONDS: '30' })).s3.cacheTtlSeconds).toBe(30);
+    expect(loadConfig(env({ GATEWAY_CACHE_TTL_SECONDS: '0' })).s3.cacheTtlSeconds).toBe(0);
+    expect(() => loadConfig(env({ GATEWAY_CACHE_TTL_SECONDS: '-1' }))).toThrow(/non-negative integer/);
+    expect(() => loadConfig(env({ GATEWAY_CACHE_TTL_SECONDS: 'five' }))).toThrow(/non-negative integer/);
+  });
 });

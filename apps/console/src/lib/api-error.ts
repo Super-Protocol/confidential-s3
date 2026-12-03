@@ -9,6 +9,13 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /**
+     * The control plane's machine-readable reason, where it sent one
+     * (`ApiErrorReason` in `@confidential-s3/contracts`). Present only for the few
+     * failures the console renders as their own screen rather than as a message, so
+     * that which screen appears does not depend on the wording of a sentence.
+     */
+    readonly reason?: string,
   ) {
     super(message);
     this.name = 'ApiError';

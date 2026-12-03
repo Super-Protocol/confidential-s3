@@ -46,7 +46,7 @@ export async function api<T>(path: string, request: ApiRequest = {}, session?: C
   }
 
   if (!response.ok) {
-    throw new ApiError(response.status, await messageOf(response));
+    throw await failureOf(response);
   }
 
   // A `204`, and also a `200` whose body is empty — a Nest handler that resolves to
@@ -66,7 +66,7 @@ export async function apiPublic<T>(path: string, body: unknown): Promise<T> {
   });
 
   if (!response.ok) {
-    throw new ApiError(response.status, await messageOf(response));
+    throw await failureOf(response);
   }
   return (await response.json()) as T;
 }
@@ -106,15 +106,20 @@ export async function requireSession(): Promise<ConsoleSession> {
  * Nest's exception filter answers `{ message: string | string[] }`. Validation failures
  * arrive as the array — every broken rule at once — and the console shows them all
  * rather than picking one.
+ *
+ * A handful of failures also carry a `reason` (`ApiErrorReason`), which is how a screen
+ * decides to render something other than the message — see the bucket page and
+ * `GATEWAY_SYNC_PENDING`.
  */
-async function messageOf(response: Response): Promise<string> {
+async function failureOf(response: Response): Promise<ApiError> {
   try {
     const body = await response.json();
     const message = body?.message;
-    if (Array.isArray(message)) return message.join('; ');
-    if (typeof message === 'string') return message;
+    const reason = typeof body?.reason === 'string' ? body.reason : undefined;
+    if (Array.isArray(message)) return new ApiError(response.status, message.join('; '), reason);
+    if (typeof message === 'string') return new ApiError(response.status, message, reason);
   } catch {
     // A non-JSON body means the failure came from somewhere other than the API.
   }
-  return `The request failed (${response.status}).`;
+  return new ApiError(response.status, `The request failed (${response.status}).`);
 }

@@ -1,7 +1,9 @@
 import { S3Client } from '@aws-sdk/client-s3';
 import { Inject, Injectable, ServiceUnavailableException } from '@nestjs/common';
+import type { BucketView } from '../buckets/bucket.view';
 import { APP_CONFIG, type AppConfig } from '../config/env';
 import { ConsoleCredentialsService } from './console-credentials.service';
+import { isSyncPending } from './gateway-sync';
 
 /** Which of the workspace's two console credentials a request is signed with. */
 export type ConsoleIdentity = 'browse' | 'bypass';
@@ -61,5 +63,18 @@ export class S3GatewayService {
     cached?.client.destroy();
     this.clients.set(slot, { accessKey: credentials.accessKey, client });
     return client;
+  }
+
+  /**
+   * Whether a refusal on this bucket is the data plane not having caught up yet.
+   *
+   * Answered here because this service holds both halves already: the grants the console
+   * credential was given, and the gateway's cache TTL as the deployment configured it.
+   * What the answer is for is `ObjectsService`, which has an `AccessDenied` in hand and
+   * has to decide whether it is a refusal or a propagation delay (see `gateway-sync.ts`).
+   */
+  async syncPending(bucket: BucketView): Promise<boolean> {
+    const grantedAt = await this.credentials.lastGrantedAt(bucket.workspaceId, bucket.id);
+    return isSyncPending({ bucketCreatedAt: bucket.createdAt, grantedAt }, this.config.s3.cacheTtlSeconds);
   }
 }

@@ -91,6 +91,28 @@ describe('object browsing', () => {
     ]);
   });
 
+  it('reports when the console was granted a bucket, which is how a sync delay is recognised', async () => {
+    const credentials = harness.app.get(ConsoleCredentialsService);
+    const workspaceId = await workspaceOf();
+    const bucket = await createBucket();
+
+    // Nothing has browsed it, so there is no grant and an `AccessDenied` from the data
+    // plane would be a real one rather than a propagation delay (SUP-1010).
+    expect(await credentials.lastGrantedAt(workspaceId, bucket.id)).toBeNull();
+
+    const before = Date.now();
+    await credentials.forBucket(workspaceId, bucket.id);
+    const granted = await credentials.lastGrantedAt(workspaceId, bucket.id);
+
+    expect(granted).toBeInstanceOf(Date);
+    // Allow a second of slack either way: the timestamp is Postgres's and the clock
+    // here is this process's, which is exactly why the window has slack too.
+    expect((granted as Date).getTime()).toBeGreaterThan(before - 1_000);
+
+    // Another workspace's question about the same bucket id is not this grant.
+    expect(await credentials.lastGrantedAt('00000000-0000-0000-0000-000000000000', bucket.id)).toBeNull();
+  });
+
   it('keeps the console account out of the service-account API entirely', async () => {
     const credentials = harness.app.get(ConsoleCredentialsService);
     const workspaceId = await workspaceOf();
