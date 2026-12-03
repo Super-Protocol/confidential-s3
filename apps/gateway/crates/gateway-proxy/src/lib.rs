@@ -15,6 +15,7 @@
 
 mod addressing;
 pub mod backend;
+pub mod bulk_delete;
 pub mod checksum;
 mod chunked_body;
 pub mod encrypted;

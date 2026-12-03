@@ -362,11 +362,13 @@ fn headers_to_preserve(headers: &http::HeaderMap, decoded: bool) -> Vec<(String,
 ///   `external` bucket over a real versioned S3 it would address a version of *that*
 ///   bucket's history, which this deployment neither records nor reports.
 ///
-///   **Only the query.** A `DeleteObjects` body's per-entry `<VersionId>` is forwarded
-///   verbatim with the rest of that document, so the gateway's id does reach the backend
-///   there. SUP-993 owns `DeleteObjects` — it turns the batch into a per-key decision on
-///   every mode — and validating the id per entry and stripping it before forwarding
-///   belongs with that change, not with this one.
+///   **Only the query.** A `DeleteObjects` body's per-entry `<VersionId>` lives in a
+///   document rather than a URL, and is handled where that document is read:
+///   [`crate::bulk_delete`] validates it per entry against the key's current version and
+///   never forwards it — an entry naming a version is enough to take the batch apart into
+///   one composed request per key, so nothing here ever has such a body to strip. A
+///   bucket without locking has no id of this deployment's to name, and its batch is
+///   forwarded untouched.
 fn strip_presigned_query_params(query: &str) -> String {
     if query.is_empty() {
         return String::new();

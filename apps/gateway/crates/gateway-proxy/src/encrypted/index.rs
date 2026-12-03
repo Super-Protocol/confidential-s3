@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 
-use gateway_core::object_lock::ObjectLock;
+use gateway_core::object_lock::{Bypass, ObjectLock};
 use gateway_core::GatewayError;
 use gateway_crypto::ObjectLayout;
 
@@ -194,6 +194,7 @@ pub trait ObjectIndex: Send + Sync {
         bucket_id: &str,
         object: &IndexedObject,
         lock: Option<ObjectLock>,
+        bypass: Bypass,
         now: i64,
     ) -> Result<PutOutcome, GatewayError>;
 
@@ -202,7 +203,9 @@ pub trait ObjectIndex: Send + Sync {
     /// `delete_object` checks nothing and is what a bucket without locking uses. This runs
     /// the protection test and the delete under the same per-key advisory lock, so a
     /// retention landing between them cannot be stepped over. It also clears the key's
-    /// retention row, which by then can only be an expired one.
+    /// retention row — expired, or a `GOVERNANCE` one `bypass` allowed — in that same
+    /// transaction, so the row cannot outlive the object and a delete that did not happen
+    /// cannot lose it.
     ///
     /// `expected_backend_key` is the discriminator a `?versionId=` was verified against
     /// (ADR-002 §1.1), present only for a request that named one. It is compared **inside
@@ -215,6 +218,7 @@ pub trait ObjectIndex: Send + Sync {
         bucket_id: &str,
         key: &str,
         expected_backend_key: Option<&str>,
+        bypass: Bypass,
         now: i64,
     ) -> Result<IndexedDelete, GatewayError>;
 
@@ -341,13 +345,14 @@ impl ObjectIndex for InMemoryObjectIndex {
         bucket_id: &str,
         object: &IndexedObject,
         lock: Option<ObjectLock>,
+        bypass: Bypass,
         now: i64,
     ) -> Result<PutOutcome, GatewayError> {
         if let Some(locks) = &self.locks {
             let protected = locks
                 .object_lock(bucket_id, &object.object_key)
                 .await?
-                .is_some_and(|existing| existing.is_protected(now));
+                .is_some_and(|existing| existing.blocks(now, bypass));
             if protected {
                 return Ok(PutOutcome::Protected);
             }
@@ -362,6 +367,7 @@ impl ObjectIndex for InMemoryObjectIndex {
                     bucket_id,
                     &object.object_key,
                     lock.unwrap_or_default(),
+                    bypass,
                     now,
                 )
                 .await?;
@@ -374,6 +380,7 @@ impl ObjectIndex for InMemoryObjectIndex {
         bucket_id: &str,
         key: &str,
         expected_backend_key: Option<&str>,
+        bypass: Bypass,
         now: i64,
     ) -> Result<IndexedDelete, GatewayError> {
         // Mirrors the SQL store's contract rather than its mechanism, as everything else
@@ -397,7 +404,7 @@ impl ObjectIndex for InMemoryObjectIndex {
             let protected = locks
                 .object_lock(bucket_id, key)
                 .await?
-                .is_some_and(|existing| existing.is_protected(now));
+                .is_some_and(|existing| existing.blocks(now, bypass));
             if protected {
                 return Ok(IndexedDelete::Protected);
             }
@@ -405,7 +412,7 @@ impl ObjectIndex for InMemoryObjectIndex {
         let orphan = self.delete_object(bucket_id, key).await?;
         if let Some(locks) = &self.locks {
             locks
-                .set_object_lock_if_unprotected(bucket_id, key, ObjectLock::default(), now)
+                .set_object_lock_if_unprotected(bucket_id, key, ObjectLock::default(), bypass, now)
                 .await?;
         }
         Ok(IndexedDelete::Deleted(orphan))
