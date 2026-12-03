@@ -29,9 +29,24 @@ export const SEED = {
 
 /** The external buckets, seeded by `bootstrap-external.mjs` from the shared fixture. */
 export const EXTERNAL = Object.fromEntries(EXTERNAL_BUCKETS.map((bucket) => [bucket.name, bucket])) as Record<
-  'outsourced' | 'adopted' | 'sealed',
+  'outsourced' | 'adopted' | 'sealed' | 'vault-external' | 'vault-sealed',
   (typeof EXTERNAL_BUCKETS)[number]
 >;
+
+/**
+ * One lock-enabled bucket per mode (ADR-002 §9).
+ *
+ * The lock and versioning surfaces are not where the modes are allowed to differ: the
+ * mode decides where the bytes live and what a backend-credential holder can still do to
+ * them, and nothing about what the S3 API answers. Running the suite over this list is
+ * what makes that a tested claim rather than an intention — `vault` is `internal`, so a
+ * suite that only used it would pass with the two external paths broken.
+ */
+export const LOCKED_BUCKETS = [
+  { mode: 'internal', bucket: 'vault' },
+  { mode: 'external', bucket: 'vault-external' },
+  { mode: 'external-encrypted', bucket: 'vault-sealed' },
+] as const;
 
 /**
  * The buckets the object API is exercised against, one per mode.

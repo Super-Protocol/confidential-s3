@@ -8,6 +8,10 @@
 //! re-sign proxy in [`s3_resign`]; **external-encrypted** is [`encrypted`], which cannot
 //! forward anything — on that backend the names and the bytes are both ciphertext — and
 //! so serves each operation itself over the object index.
+//!
+//! Two families are served by the gateway on *every* mode rather than routed anywhere:
+//! [`object_lock`], because the lock is this deployment's record and no backend holds it,
+//! and [`versions`], because no backend under any mode has versioning to report.
 
 mod addressing;
 pub mod backend;
@@ -19,6 +23,7 @@ pub mod forwarder;
 pub mod object_lock;
 pub mod provision;
 pub mod s3_resign;
+pub mod versions;
 
 pub use backend::{
     BackStorage, BackStorageStore, BackendResolver, ControlPlaneBackendResolver,
@@ -33,3 +38,4 @@ pub use encrypted::{EncryptedGateway, EncryptedRequest};
 pub use object_lock::{InMemoryLockStore, LockRequest, LockStore, ObjectLockGateway};
 pub use provision::BucketProvisioner;
 pub use s3_resign::proxy_to_backend;
+pub use versions::{VersionGuard, VersioningGateway, VersionsRequest};

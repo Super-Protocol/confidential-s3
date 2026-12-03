@@ -12,6 +12,7 @@ import {
   GetObjectCommand,
   GetObjectTaggingCommand,
   PutBucketTaggingCommand,
+  PutBucketVersioningCommand,
   PutObjectCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -99,10 +100,22 @@ describe('presigned URLs', () => {
 describe('operations outside the v1 subset', () => {
   // These are refused by the gateway itself, never forwarded: the engine would happily
   // configure behaviour the gateway does not model and therefore cannot enforce.
-  it('refuses bucket versioning', async () => {
-    const refused = await failure(s3.send(new GetBucketVersioningCommand({ Bucket: BUCKET })));
+  it('refuses to switch versioning on, naming where it is set instead', async () => {
+    // `GET ?versioning` left this list with ADR-002 §1 — it is a projection of what the
+    // gateway already knows, and an empty document is what AWS answers for a bucket where
+    // versioning was never enabled. What stays refused is *setting* it: versioning here
+    // follows the bucket's object-lock flag, and both are chosen when the bucket is
+    // created. `versioning.e2e.ts` owns the whole surface; this is the refusal that
+    // belongs with the rest of the out-of-subset list.
+    const served = await s3.send(new GetBucketVersioningCommand({ Bucket: BUCKET }));
+    expect(served.Status).toBeUndefined();
+
+    const refused = await failure(
+      s3.send(new PutBucketVersioningCommand({ Bucket: BUCKET, VersioningConfiguration: { Status: 'Enabled' } })),
+    );
     expect(refused.status).toBe(501);
     expect(refused.name).toBe('NotImplemented');
+    expect(refused.message).toContain('control plane');
   });
 
   it('refuses object and bucket tagging', async () => {

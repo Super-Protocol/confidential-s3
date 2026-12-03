@@ -101,6 +101,14 @@ pub enum GatewayError {
     #[error("the object has no object lock configuration")]
     NoSuchObjectLockConfiguration,
 
+    /// A `?versionId=` that does not name the object's current version (ADR-002 §1).
+    ///
+    /// There is exactly one version of a key here, so "not the current one" is the whole
+    /// of what a client can get wrong. Carries no detail: the id it sent is the id it
+    /// already has.
+    #[error("the specified version does not exist")]
+    NoSuchVersion,
+
     /// The object was written and the Object Lock it was to carry could not be recorded.
     ///
     /// A `5xx` and not a `403`, because by the time this can happen the bytes have already
@@ -110,6 +118,16 @@ pub enum GatewayError {
     /// records as accepted.
     #[error("the write landed but its object lock could not be recorded: {0}")]
     LockNotRecorded(String),
+
+    /// An `If-Match` that does not hold.
+    ///
+    /// Raised by the gateway only where it has already established the object's ETag: a
+    /// version-qualified read forwards `If-Match` with the ETag its `?versionId=` was
+    /// verified against (ADR-002 §1.1), so a client's *own* `If-Match` naming a different
+    /// ETag is a request that cannot succeed and is answered here rather than by replacing
+    /// the condition with a weaker one.
+    #[error("a precondition on the request does not hold")]
+    PreconditionFailed,
 
     /// A `Content-MD5` or `x-amz-checksum-*` that does not match the body.
     ///
@@ -256,6 +274,11 @@ impl GatewayError {
                 "ObjectLockConfigurationNotFoundError",
                 "Object Lock configuration does not exist for this bucket".into(),
             ),
+            GatewayError::NoSuchVersion => (
+                StatusCode::NOT_FOUND,
+                "NoSuchVersion",
+                crate::versioning::NO_SUCH_VERSION.to_string(),
+            ),
             GatewayError::NoSuchObjectLockConfiguration => (
                 StatusCode::NOT_FOUND,
                 "NoSuchObjectLockConfiguration",
@@ -274,6 +297,11 @@ impl GatewayError {
                 "The object was written, but the object lock for it could not be recorded. \
                  The object's existing lock, if any, is unchanged."
                     .into(),
+            ),
+            GatewayError::PreconditionFailed => (
+                StatusCode::PRECONDITION_FAILED,
+                "PreconditionFailed",
+                "At least one of the pre-conditions you specified did not hold".into(),
             ),
             GatewayError::BadDigest => (
                 StatusCode::BAD_REQUEST,

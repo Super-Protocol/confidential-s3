@@ -5,10 +5,17 @@
 # the client. Nothing here is stubbed — if this passes, an `aws s3` command works, against
 # an internal bucket and against a registered external one alike.
 #
-#   ./tests/e2e/run.sh              # bring everything up, run the suite, tear it down
-#   E2E_KEEP=1 ./tests/e2e/run.sh   # leave it running afterwards for poking at
+#   ./tests/e2e/run.sh                 # bring everything up, run the suite, tear it down
+#   E2E_KEEP=1 ./tests/e2e/run.sh      # leave it running afterwards for poking at
+#   E2E_SKIP_CLI=1 ./tests/e2e/run.sh  # skip the `aws` / `mc` specs (offline)
 #
 # Requires docker (with compose), a Rust toolchain and pnpm.
+#
+# It also drives the **real** `aws` and `mc` clients (ADR-002: the versioning surface
+# exists so that other people's tools work, and only their tools can witness that). Both
+# are fetched into `tests/e2e/.bin` and cached between runs; set `E2E_SKIP_CLI=1` to run
+# without them, which is loud on purpose — a quiet skip is how an acceptance criterion
+# stops being true without anyone noticing.
 
 set -euo pipefail
 
@@ -157,6 +164,55 @@ pnpm --dir "${REPO_ROOT}" --filter @confidential-s3/contracts build
 log 'creating the external buckets on the external s3 and seeding their routing'
 (cd "${E2E_DIR}" && node bootstrap-external.mjs) | psql_cli
 
+# The real clients the CLI spec drives. Cached, because the AWS CLI is an 80 MB download
+# and nothing about it changes between runs.
+E2E_BIN="${E2E_DIR}/.bin"
+MC_RELEASE='RELEASE.2025-08-13T08-35-41Z'
+
+# An `aws` or `mc` already on PATH is used as it is — the GitHub runners ship the AWS CLI,
+# and a developer who has either installed does not need a second copy.
+resolve_aws_cli() {
+  if command -v aws >/dev/null 2>&1; then
+    command -v aws
+    return
+  fi
+  if [[ ! -x "${E2E_BIN}/aws" ]]; then
+    log 'fetching the AWS CLI' >&2
+    local work
+    work="$(mktemp -d)"
+    curl -fsSL -o "${work}/awscli.zip" 'https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip'
+    unzip -q "${work}/awscli.zip" -d "${work}"
+    "${work}/aws/install" -i "${E2E_BIN}/aws-cli" -b "${E2E_BIN}" --update >&2
+    rm -rf "${work}"
+  fi
+  echo "${E2E_BIN}/aws"
+}
+
+resolve_mc() {
+  if command -v mc >/dev/null 2>&1; then
+    command -v mc
+    return
+  fi
+  if [[ ! -x "${E2E_BIN}/mc" ]]; then
+    log 'fetching the MinIO client' >&2
+    curl -fsSL -o "${E2E_BIN}/mc" \
+      "https://github.com/minio/mc/releases/download/${MC_RELEASE}/mc.linux-amd64.${MC_RELEASE}"
+    chmod +x "${E2E_BIN}/mc"
+  fi
+  echo "${E2E_BIN}/mc"
+}
+
+if [[ "${E2E_SKIP_CLI:-0}" == '1' ]]; then
+  log 'E2E_SKIP_CLI=1 — the aws and mc specs will be skipped'
+else
+  mkdir -p "${E2E_BIN}"
+  E2E_AWS_CLI="$(resolve_aws_cli)"
+  E2E_MC="$(resolve_mc)"
+  export E2E_AWS_CLI E2E_MC
+  "${E2E_AWS_CLI}" --version
+  "${E2E_MC}" --version | head -1
+fi
+
 log 'building the gateway'
 cargo build --manifest-path "${REPO_ROOT}/apps/gateway/Cargo.toml" -p gateway
 
@@ -180,4 +236,5 @@ E2E_GARAGE_ENDPOINT="http://127.0.0.1:${E2E_GARAGE_PORT}" \
 E2E_ENGINE_ACCESS_KEY="${ENGINE_ACCESS_KEY}" \
 E2E_ENGINE_SECRET_KEY="${ENGINE_SECRET_KEY}" \
 E2E_GATEWAY_LOG="${GATEWAY_LOG}" \
+E2E_MC_CONFIG_DIR="${E2E_DIR}/.bin/mc-config" \
   pnpm exec vitest run "$@"

@@ -9,6 +9,10 @@ next-env.d.ts
 
 # Written by tests/e2e/run.sh; printed on failure, not kept.
 tests/e2e/gateway.log
+
+# The real `aws` and `mc` clients the e2e suite drives, fetched by tests/e2e/run.sh and
+# cached between runs. Binaries, not sources.
+tests/e2e/.bin/
 .env
 .env.local
 .DS_Store
