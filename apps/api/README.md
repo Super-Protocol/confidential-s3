@@ -37,6 +37,7 @@ by hand against a built `dist`.
 | `DB_RUN_MIGRATIONS` | no | `true` | Set false when something else owns the schema |
 | `GATEWAY_S3_ENDPOINT` | no | — | The S3 data plane, as the control plane reaches it in the cluster. Without it the console's file browser answers 503 and everything else works |
 | `GATEWAY_S3_REGION` | no | `us-east-1` | The region the control plane signs with. Any value works — the gateway takes the region from the request's own credential scope |
+| `GATEWAY_CACHE_TTL_SECONDS` | no | `5` | The gateway's own `cache_ttl_seconds`, mirrored. How long a write made here can still be invisible to the data plane, and so how long an `AccessDenied` on a just-created bucket is reported as "still being provisioned" rather than as a refusal. Keep it in step with the chart's `gateway.cacheTtlSeconds` |
 
 Validation is fail-fast: a 16-byte "master key" or a missing admin address stops the
 process at startup rather than surfacing later as a request failure.

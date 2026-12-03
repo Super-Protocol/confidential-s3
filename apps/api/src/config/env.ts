@@ -13,6 +13,15 @@ const DEFAULT_BOOTSTRAP_TOKEN_TTL_HOURS = 720;
 const DEFAULT_INVITE_TOKEN_TTL_HOURS = 168;
 const DEFAULT_SESSION_TTL_HOURS = 12;
 const DEFAULT_S3_REGION = 'us-east-1';
+/**
+ * The gateway's own `cache_ttl_seconds` default, which the chart also ships as `5`.
+ *
+ * Mirrored here because the control plane needs it to tell a bucket the data plane has
+ * not synced yet from one it is genuinely refusing (see `objects/gateway-sync.ts`). A
+ * deployment that raises the gateway's TTL raises this one with it; a wrong value is not
+ * a failure, only a window described for the wrong number of seconds.
+ */
+const DEFAULT_GATEWAY_CACHE_TTL_SECONDS = 5;
 const MASTER_KEY_BYTES = 32;
 
 export type AppConfig = {
@@ -36,7 +45,12 @@ export type AppConfig = {
    * module). Optional: without it the console still manages buckets, keys and users,
    * and object browsing answers 503 rather than the control plane refusing to start.
    */
-  s3: { endpoint: string | null; region: string };
+  s3: {
+    endpoint: string | null;
+    region: string;
+    /** The gateway's `cache_ttl_seconds`. `0` means it caches nothing, as the e2e suites run it. */
+    cacheTtlSeconds: number;
+  };
 };
 
 export class ConfigError extends Error {}
@@ -56,6 +70,18 @@ function positiveInt(env: NodeJS.ProcessEnv, key: string, fallback: number): num
   const value = Number(raw);
   if (!Number.isInteger(value) || value <= 0) {
     throw new ConfigError(`${key} must be a positive integer, got ${JSON.stringify(raw)}`);
+  }
+  return value;
+}
+
+/** Like {@link positiveInt}, but `0` is a meaningful setting rather than a mistake. */
+function nonNegativeInt(env: NodeJS.ProcessEnv, key: string, fallback: number): number {
+  const raw = env[key]?.trim();
+  if (!raw) return fallback;
+
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) {
+    throw new ConfigError(`${key} must be a non-negative integer, got ${JSON.stringify(raw)}`);
   }
   return value;
 }
@@ -111,6 +137,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     s3: {
       endpoint: env.GATEWAY_S3_ENDPOINT?.trim() || null,
       region: env.GATEWAY_S3_REGION?.trim() || DEFAULT_S3_REGION,
+      cacheTtlSeconds: nonNegativeInt(env, 'GATEWAY_CACHE_TTL_SECONDS', DEFAULT_GATEWAY_CACHE_TTL_SECONDS),
     },
   };
 }

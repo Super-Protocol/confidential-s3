@@ -88,6 +88,32 @@ export class ConsoleCredentialsService {
     });
   }
 
+  /**
+   * When one of the console's own accounts was last granted this bucket, or `null` if
+   * neither ever was.
+   *
+   * Read on a failure path and nowhere else: a grant written seconds ago is a grant the
+   * gateway's policy cache has not seen yet, which is what turns its `AccessDenied` into
+   * "not provisioned yet" rather than "not allowed" (see `gateway-sync.ts`). The newest
+   * of the two accounts' grants is the answer, because the bypass account is granted the
+   * bucket the first time an admin overrides a retention on it — long after the
+   * browsing account was, and with the same window to live through.
+   */
+  async lastGrantedAt(workspaceId: string, bucketId: string): Promise<Date | null> {
+    const row = await this.grants
+      .createQueryBuilder('grant')
+      .innerJoin('grant.serviceAccount', 'account')
+      .select('MAX(grant.createdAt)', 'grantedAt')
+      .where('grant.bucketId = :bucketId', { bucketId })
+      .andWhere('account.workspaceId = :workspaceId', { workspaceId })
+      .andWhere('account.name IN (:...names)', {
+        names: [CONSOLE_SERVICE_ACCOUNT_NAME, CONSOLE_BYPASS_SERVICE_ACCOUNT_NAME],
+      })
+      .getRawOne<{ grantedAt: Date | null }>();
+
+    return row?.grantedAt ?? null;
+  }
+
   private async mint(
     workspaceId: string,
     bucketId: string,
