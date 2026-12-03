@@ -728,9 +728,30 @@ bucket names `healthz` and `readyz`, which the control plane refuses at creation
 
 ## Not here yet
 
-- **`external-encrypted` buckets** (ADR-001 §3, §5) — the re-sign path refuses them
-  rather than proxying plaintext to a backend the user asked to be blind. They arrive with
-  the object index and the chunked AES-256-GCM layer.
+`external-encrypted` buckets used to head this list. They have been served since SUP-121,
+and signed `aws-chunked` uploads into them since SUP-129 — see *External-encrypted mode*
+above for what they do. What is actually left:
+
 - **`CopyObject`** — its source bucket arrives in a header that would have to be
   re-resolved, grant-checked and rewritten. ADR-001 §6 makes it optional for v1; forwarding
   it unrewritten would copy from a backend bucket the caller never named.
+- **`ListMultipartUploads` beyond the first page, on `external_encrypted`** (SUP-1002) — the
+  verb answers from the object index, which has no cursor, so past 1000 uploads in flight on
+  one bucket the listing reports `IsTruncated: true` with no `NextKeyMarker` to resume from.
+  A client that pages until the flag clears does not terminate. `max-uploads` is accepted and
+  ignored. Reaching it takes a thousand uploads begun and neither completed nor aborted on a
+  single encrypted bucket; every other listing paginates.
+- **Sweeping abandoned upload intents** (SUP-998) — an encrypted multipart upload that is
+  neither completed nor aborted leaves its index rows behind. They cost storage and nothing
+  else: the rows are keyed by `(bucket_id, upload_id)` (SUP-992), so an abandoned upload
+  cannot collide with or shadow a later one.
+- **The write-vs-retention window on `internal` and `external`** — narrowed, not closed, and
+  closed on `external_encrypted`. It has its own section above (*A race this does not
+  close*); it is listed here so the one page that says what is missing says this too.
+
+Everything in the Object Lock family of ADR-002 §2 is served — the nine verbs in the table
+above, the upload-time headers, and `versionId` where it names the current version. What the
+subset deliberately does **not** have is delete markers and recovery of a prior state: a
+lock-enabled bucket holds exactly one version per key (ADR-002 §1.2). `PUT ?versioning` is
+classified rather than refused, and answers a no-op, a `409` or a `501` depending on the
+bucket; it is not a switch a client can throw.
