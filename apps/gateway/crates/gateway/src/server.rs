@@ -572,7 +572,10 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
         // The re-sign path has one conditional, and `If-Match` with the ETag the version
         // id was verified against is exactly the condition the id *is*. A GET or a HEAD is
         // therefore held to it by the backend; a `412` means the version went away between
-        // the check and the read, which is `NoSuchVersion`.
+        // the check and the read, which is `NoSuchVersion`. And because stating a condition
+        // is not the same as a backend honouring it — Garage ignores `If-Match` — the
+        // gateway judges the answer against the same ETag itself: see
+        // [`screen_version_guard`].
         //
         // `DeleteObject` gets no such guard: Garage has no conditional delete, so the
         // window stays open on `internal` and `external` and is recorded in
@@ -584,7 +587,7 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
         let conditions = conditional_headers(&parts.headers);
 
         let guarded = guard_with_if_match(&mut parts, operation, version_guard.as_ref())?;
-        withhold_outranked_conditions(&mut parts.headers, &conditions, guarded);
+        withhold_outranked_conditions(&mut parts.headers, &conditions, guarded.is_some());
 
         // A completion restates each part's checksum, and the algorithm that would have
         // made the backend store one was dropped before re-signing — so the document is
@@ -611,9 +614,13 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
             authed.signed_chunks.as_ref(),
         )
         .await?;
-        if guarded && response.status() == axum::http::StatusCode::PRECONDITION_FAILED {
+        if guarded.is_some() && response.status() == axum::http::StatusCode::PRECONDITION_FAILED {
             return Err(GatewayError::NoSuchVersion);
         }
+        // Before the client's own conditions, because this one decides *which object* the
+        // answer is about: a `304` over a representation the id no longer names would tell
+        // a cache its stale copy is current.
+        let response = screen_version_guard(guarded, response)?;
         screen_conditional_read(operation, &conditions, response)?
     };
 
@@ -788,23 +795,25 @@ fn screen_conditional_read(
 
 /// Make a plaintext read conditional on the ETag its `?versionId=` was verified against.
 ///
-/// Returns whether an `If-Match` was installed, which is what makes a backend `412`
-/// readable as `NoSuchVersion` rather than as the client's own precondition failing.
+/// Returns the ETag an `If-Match` was installed with, which is both what makes a backend
+/// `412` readable as `NoSuchVersion` rather than as the client's own precondition failing,
+/// and what [`screen_version_guard`] judges the answer against when the backend ignored the
+/// header instead.
 ///
 /// A client that sent its *own* `If-Match` is not quietly loosened. `If-Match` is a
 /// disjunction, so replacing a list with one entry is equivalent only when that entry is in
 /// it; when it is not, the request is one that cannot succeed and gets the `412` the backend
 /// would have given it.
-fn guard_with_if_match(
+fn guard_with_if_match<'guard>(
     parts: &mut axum::http::request::Parts,
     operation: Operation,
-    guard: Option<&VersionGuard>,
-) -> Result<bool, GatewayError> {
+    guard: Option<&'guard VersionGuard>,
+) -> Result<Option<&'guard str>, GatewayError> {
     if !matches!(operation, Operation::GetObject | Operation::HeadObject) {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(etag) = guard.and_then(|guard| guard.etag()) else {
-        return Ok(false);
+        return Ok(None);
     };
 
     let sent = parts
@@ -819,7 +828,60 @@ fn guard_with_if_match(
         GatewayError::Backend("the backend reported an ETag that is not a header value".into())
     })?;
     parts.headers.insert(axum::http::header::IF_MATCH, value);
-    Ok(true)
+    Ok(Some(etag))
+}
+
+/// Hold a version-qualified plaintext read to the version it named, over the ETag the
+/// answer itself carries.
+///
+/// [`guard_with_if_match`] *states* that condition; stating it is not the same as a backend
+/// honouring it. Garage ignores `If-Match` outright, so an overwrite landing in the one hop
+/// between the version check and this read came back `200` with the new bytes under the old
+/// id — which ADR-002 §1.1 forbids, and is the one way of breaking it a client cannot
+/// detect. An `external` bucket's backend is somebody else's S3 and may do the same.
+///
+/// So the gateway re-decides the condition it asked for, exactly as
+/// [`screen_conditional_read`] re-decides the client's, and over the validator the response
+/// that just arrived already carries: no extra round trip, and the body of a read that lost
+/// the race is dropped rather than served.
+///
+/// A guarded response carrying **no** `ETag` is not served as that version either: there is
+/// no validator to clear it with, and whether an id still names these bytes must not come
+/// down to whether a backend chose to report one. That is a backend error rather than
+/// `NoSuchVersion`, because the version may well still be there and it is the backend's
+/// answer that is missing — the same answer [`gateway_proxy::versions`] gives to an
+/// ETag-less `HEAD` on the check itself.
+///
+/// Only a successful response is screened: an error has already decided the request, and a
+/// `304` cannot arrive here, because [`withhold_outranked_conditions`] keeps the two headers
+/// that could produce one back from a guarded request.
+fn screen_version_guard(
+    guarded: Option<&str>,
+    response: Response,
+) -> Result<Response, GatewayError> {
+    let Some(verified) = guarded else {
+        return Ok(response);
+    };
+    if !response.status().is_success() {
+        return Ok(response);
+    }
+
+    let etag = response
+        .headers()
+        .get(axum::http::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .filter(|etag| !etag.is_empty())
+        .ok_or_else(|| {
+            GatewayError::Backend(
+                "the backend answered a version-qualified read without an ETag, so nothing \
+                 says it is still the version that was asked for"
+                    .into(),
+            )
+        })?;
+    if !gateway_proxy::conditional::etags_agree(etag, verified) {
+        return Err(GatewayError::NoSuchVersion);
+    }
+    Ok(response)
 }
 
 /// Whether `?versionId=` qualifies this operation (ADR-002 §2).
@@ -1954,9 +2016,14 @@ mod tests {
     /// walks into whenever it prunes by stored version id while something rewrites the key.
     ///
     /// The `HEAD` is the version check; answering it flips the object's ETag, so whatever
-    /// runs next is looking at different bytes. `If-Match` is honoured as a real backend
-    /// honours it, which is what gives the gateway a `412` to turn into `NoSuchVersion`.
-    async fn fake_engine_overwritten_after_the_check() -> FakeEngine {
+    /// runs next is looking at different bytes.
+    ///
+    /// `honours_if_match` is which kind of backend it then is, because the answer must not
+    /// depend on that: `true` is a real S3, whose `412` the gateway turns into
+    /// `NoSuchVersion`, and `false` is Garage, which ignores the header and serves the new
+    /// bytes `200` — leaving the gateway's own comparison of the response's ETag with the
+    /// verified one as the only thing that refuses them (SUP-1006).
+    async fn fake_engine_overwritten_after_the_check(honours_if_match: bool) -> FakeEngine {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let signers = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1991,7 +2058,7 @@ mod tests {
                     .get(http::header::IF_MATCH)
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_string);
-                if let Some(wanted) = if_match {
+                if let Some(wanted) = if_match.filter(|_| honours_if_match) {
                     if wanted != etag {
                         return (
                             StatusCode::PRECONDITION_FAILED,
@@ -3287,41 +3354,53 @@ mod tests {
         // ADR-002 §1.1's first property, on the plaintext modes. The check is a round trip
         // of its own, so a read that merely *follows* it serves whatever the overwrite put
         // there — under the old id, which is the property broken in the one way a client
-        // cannot detect. `If-Match` with the verified ETag is what makes the backend decide
-        // it, and its `412` is what this turns into `NoSuchVersion`.
-        let engine = fake_engine_overwritten_after_the_check().await;
-        let state = || state_with(&engine, vault_rules(&[]));
+        // cannot detect.
+        //
+        // Both halves of the mechanism, because a backend decides only one of them: the
+        // read states `If-Match` with the verified ETag, which a real S3 answers `412` and
+        // this turns into `NoSuchVersion`; and the gateway compares the ETag of whatever
+        // did come back with the same one, which is what refuses a backend — Garage — that
+        // ignored the header and served the new bytes (SUP-1006).
+        for honours_if_match in [true, false] {
+            let engine = fake_engine_overwritten_after_the_check(honours_if_match).await;
+            let state = || state_with(&engine, vault_rules(&[]));
 
-        // The id of the bytes that are there now. No HEAD in this request, so nothing has
-        // been overwritten yet.
-        let (_, headers, _) = send_response(state(), signed("GET", VAULT, "", "sa-1")).await;
-        let current = version_id_of(&headers).expect("a lock bucket reports its version");
+            // The id of the bytes that are there now. No HEAD in this request, so nothing
+            // has been overwritten yet.
+            let (_, headers, _) = send_response(state(), signed("GET", VAULT, "", "sa-1")).await;
+            let current = version_id_of(&headers).expect("a lock bucket reports its version");
 
-        for method in ["GET", "HEAD"] {
-            let (status, body) = send(
-                state(),
-                signed(method, VAULT, &format!("versionId={current}"), "sa-1"),
-            )
-            .await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{method}: {body}");
-            // A HEAD carries no body, so only the GET has a code to read.
-            if method == "GET" {
-                assert_eq!(error_code(&body), "NoSuchVersion");
+            for method in ["GET", "HEAD"] {
+                let (status, body) = send(
+                    state(),
+                    signed(method, VAULT, &format!("versionId={current}"), "sa-1"),
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    StatusCode::NOT_FOUND,
+                    "{method} on a backend that honours If-Match: {honours_if_match}: {body}"
+                );
+                // A HEAD carries no body, so only the GET has a code to read.
+                if method == "GET" {
+                    assert_eq!(error_code(&body), "NoSuchVersion");
+                }
             }
-        }
 
-        // The request the backend was asked is the conditional one — that is the whole
-        // mechanism, and a forwarded read without it would have answered `200`.
-        assert!(
-            engine
-                .seen
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|seen| seen.starts_with("GET /bkt-5/a.jpg")),
-            "{:?}",
-            engine.seen.lock().unwrap()
-        );
+            // The request the backend was asked is the conditional one — stating it is half
+            // the mechanism, and a forwarded read without it would have answered `200` on
+            // either kind of backend.
+            assert!(
+                engine
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|seen| seen.starts_with("GET /bkt-5/a.jpg")),
+                "{:?}",
+                engine.seen.lock().unwrap()
+            );
+        }
     }
 
     #[tokio::test]
