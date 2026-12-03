@@ -1304,6 +1304,106 @@ async fn complete_with_part(app: &Router, key: &str, upload_id: &str, etag: &str
     .await
 }
 
+/// The same completion, with extra headers — for the digests a client volunteers on it.
+async fn complete_with_headers(
+    app: &Router,
+    key: &str,
+    upload_id: &str,
+    etag: &str,
+    extra: &[(&str, &str)],
+) -> Answer {
+    let completion = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let mut headers = vec![("content-type", "application/xml")];
+    headers.extend_from_slice(extra);
+    call(
+        app,
+        signed(
+            "POST",
+            &format!("/{BUCKET}/{key}"),
+            &format!("uploadId={upload_id}"),
+            completion.as_bytes(),
+            &headers,
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_completion_carrying_a_full_object_checksum_is_still_accepted() {
+    // SUP-999 round 3. `x-amz-checksum-<alg>` on a completion is the checksum of the
+    // assembled *object*, not of the XML — `x-amz-checksum-type` says which kind. A
+    // round of this PR checked it against the document and so answered `BadDigest` to
+    // every correct upload, on the one mode that had always accepted them. This is the
+    // test that would have caught it: the value is a digest of something that is not
+    // this document, exactly as a real one is.
+    let backend = fake_object_store().await;
+    let app = gateway(&backend);
+    let key = "multipart/full-object-checksum.bin";
+    let upload_id = start_upload(&app, key).await;
+
+    let payload = filler(200);
+    let path = format!("/{BUCKET}/{key}");
+    let query = format!("partNumber=1&uploadId={upload_id}");
+    let uploaded = call(&app, signed("PUT", &path, &query, &payload, &[])).await;
+    assert_eq!(uploaded.status, 200, "{}", uploaded.text());
+
+    let completed = complete_with_headers(
+        &app,
+        key,
+        &upload_id,
+        &uploaded.header("etag").unwrap(),
+        &[
+            // A CRC64NVME of the payload — a claim about the object, which is not the
+            // document carrying it.
+            ("x-amz-checksum-crc64nvme", &crc64nvme(&payload)),
+            ("x-amz-checksum-type", "FULL_OBJECT"),
+        ],
+    )
+    .await;
+    assert_eq!(completed.status, 200, "{}", completed.text());
+
+    let read = get(&app, key, &[]).await;
+    assert_eq!(read.body, payload);
+}
+
+#[tokio::test]
+async fn a_completion_whose_content_md5_does_not_match_its_body_is_refused() {
+    // The other half: `Content-MD5` *is* a claim about this document, on every verb, so
+    // it is the one digest the completion path does check. This mode is the only party
+    // that ever sees the client's completion — it writes its own for the backend — so
+    // without the check nothing would hold the document to it.
+    let backend = fake_object_store().await;
+    let app = gateway(&backend);
+    let key = "multipart/bad-md5.bin";
+    let upload_id = start_upload(&app, key).await;
+
+    let payload = filler(200);
+    let path = format!("/{BUCKET}/{key}");
+    let query = format!("partNumber=1&uploadId={upload_id}");
+    let uploaded = call(&app, signed("PUT", &path, &query, &payload, &[])).await;
+    assert_eq!(uploaded.status, 200, "{}", uploaded.text());
+
+    let refused = complete_with_headers(
+        &app,
+        key,
+        &upload_id,
+        &uploaded.header("etag").unwrap(),
+        &[("content-md5", "q2dsWJ0NQeuDRPTcTTAdAg==")],
+    )
+    .await;
+    assert_eq!(refused.status, 400, "{}", refused.text());
+    assert!(refused.text().contains("BadDigest"), "{}", refused.text());
+}
+
+/// Base64 CRC64NVME, as a client computes a full-object checksum.
+fn crc64nvme(data: &[u8]) -> String {
+    use base64::Engine as _;
+    static CRC: crc::Crc<u64> = crc::Crc::<u64>::new(&crc::CRC_64_NVME);
+    base64::engine::general_purpose::STANDARD.encode(CRC.checksum(data).to_be_bytes())
+}
+
 #[tokio::test]
 async fn a_signed_chunked_upload_is_sealed_and_reads_back_byte_for_byte() {
     // The AWS Java SDK's default `PutObject` over plain HTTP. The framing cannot be

@@ -41,12 +41,14 @@ use gateway_core::GatewayError;
 /// An `x-amz-checksum-*` naming an algorithm outside AWS's set is ignored rather than
 /// refused: it is not a checksum this API defines, so there is nothing it could be wrong
 /// about. A header this *can* verify and which does not match is `400 BadDigest`.
+///
+/// **Only for a request whose `x-amz-checksum-*` really is a digest of the body** — the
+/// lock documents, where the body *is* what the client is describing. On
+/// `CompleteMultipartUpload` the same header names the checksum of the assembled
+/// **object**, so comparing it with the XML would refuse every correct upload; that path
+/// uses [`verify_content_md5`] instead. See [`crate::multipart`].
 pub fn verify_body_digests(headers: &http::HeaderMap, body: &[u8]) -> Result<(), GatewayError> {
-    if let Some(declared) = text(headers, "content-md5") {
-        if !matches(&md5_of(body), declared) {
-            return Err(GatewayError::BadDigest);
-        }
-    }
+    verify_content_md5(headers, body)?;
 
     for (name, value) in headers.iter() {
         let Some(algorithm) = name.as_str().strip_prefix("x-amz-checksum-") else {
@@ -59,6 +61,21 @@ pub fn verify_body_digests(headers: &http::HeaderMap, body: &[u8]) -> Result<(),
             if !matches(&expected, declared) {
                 return Err(GatewayError::BadDigest);
             }
+        }
+    }
+    Ok(())
+}
+
+/// Verify `Content-MD5` against `body`, and nothing else.
+///
+/// `Content-MD5` is one of S3's common request headers and always describes the message
+/// body, whatever the operation — unlike `x-amz-checksum-*`, whose subject depends on the
+/// verb. So this is the body check that is safe to make on any request, and it is what
+/// the completion path wants.
+pub fn verify_content_md5(headers: &http::HeaderMap, body: &[u8]) -> Result<(), GatewayError> {
+    if let Some(declared) = text(headers, "content-md5") {
+        if !matches(&md5_of(body), declared) {
+            return Err(GatewayError::BadDigest);
         }
     }
     Ok(())

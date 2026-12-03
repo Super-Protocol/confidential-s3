@@ -555,17 +555,20 @@ nothing downstream can check a body it is never given:
   body; a forwarded body was held to it by the backend. A mismatch is
   `400 XAmzContentSHA256Mismatch`. `UNSIGNED-PAYLOAD` — what the AWS CLI sends here —
   states no hash and is held to none.
-- `Content-MD5` and any `x-amz-checksum-*` the caller volunteered are verified against the
-  incoming document and then **dropped**, because they describe the document that arrived
-  rather than the one going out. A forwarded `Content-MD5` would earn a `BadDigest` for a
-  request the gateway itself rewrote, and a full-object `x-amz-checksum-*` sent with
-  `x-amz-checksum-type: FULL_OBJECT` would ask the backend to confirm a whole-object
-  checksum for an upload it was never told the algorithm of.
+- `Content-MD5` is verified against the incoming document and then **dropped**. It is one
+  of S3's common request headers and always describes the message body, so it is a claim
+  about this document — and forwarding it would earn a `BadDigest` for a request the
+  gateway itself rewrote.
+- `x-amz-checksum-*` is **dropped unchecked**, which is not the same thing. On a completion
+  that header is the checksum of the assembled *object* — `x-amz-checksum-type` says
+  whether it is `FULL_OBJECT` or `COMPOSITE` — and not a digest of the XML at all, so
+  comparing it with the document would refuse every correct upload. It is dropped because
+  forwarding it would ask the backend to confirm a whole-object checksum for an upload it
+  was never told the algorithm of, and it is not verified here because the gateway would
+  need the whole object to recompute it and never holds one.
 
-The full-object value is the one claim the gateway cannot recompute — it would need the
-whole object, which it never holds — so that one is dropped deliberately rather than
-checked. What stands behind the object instead is per part: every part was held to its own
-checksum against its own bytes as it streamed past, which is the check that covers the data.
+What stands behind the object instead is per part: every part was held to its own checksum
+against its own bytes as it streamed past, which is the check that covers the data.
 
 An `external_encrypted` bucket runs the same two checks on its completion. It has always
 been the only party that sees that document — it builds its own for the backend — so those

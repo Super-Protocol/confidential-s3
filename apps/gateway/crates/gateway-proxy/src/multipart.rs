@@ -48,7 +48,7 @@ use bytes::Bytes;
 use gateway_auth::sigv4::signature::sha256_hex;
 use gateway_core::GatewayError;
 
-use crate::checksum::{verify_body_digests, verify_content_sha256};
+use crate::checksum::{verify_content_md5, verify_content_sha256};
 use crate::encrypted::origin::collect;
 use crate::encrypted::xml::{complete_request, parse_complete_request};
 
@@ -68,11 +68,16 @@ const MAX_COMPLETE_REQUEST: usize = 2 * 1024 * 1024;
 /// whole-object checksum for an upload it was never told the algorithm of — the same
 /// contradiction the part list's checksums were removed to avoid.
 ///
-/// Both are *verified here first* and then dropped, under the same rule as a trailing
-/// checksum: a digest a caller volunteers is checked when present and never required
-/// (ADR-002 §7.1). The full-object value is the one claim the gateway cannot recompute —
-/// it would need the object — so it is dropped deliberately; every part was already held
-/// to its own bytes as it streamed past.
+/// The two are **not** checked the same way, because they do not describe the same thing.
+/// `Content-MD5` is one of S3's common request headers and always covers the message
+/// body, so it is verified against the incoming document before being dropped. An
+/// `x-amz-checksum-*` on a completion is the checksum of the assembled **object** — with
+/// `x-amz-checksum-type: FULL_OBJECT` or `COMPOSITE` — not of the XML, so comparing it
+/// with the document would refuse every correct upload. It is dropped unchecked, and
+/// deliberately: the gateway would need the whole object to recompute it, and never holds
+/// one. What stands behind the object instead is per part — each part was held to its own
+/// checksum against its own bytes as it streamed past, which is the check that covers the
+/// data.
 fn stale_after_rewrite(name: &str) -> bool {
     name == "content-md5" || name.starts_with("x-amz-checksum-")
 }
@@ -97,16 +102,18 @@ pub struct Completion {
 /// the ETags that name the parts, and the backend compares them against what it stored.
 ///
 /// Rewriting makes the gateway the only party that ever sees the client's document, so
-/// the checks the backend used to make on it happen here first — the hash it was signed
-/// with, and any digest it volunteered. Skipping them would not be a behaviour change but
-/// a lost integrity property: nothing downstream can check a body it is never given.
+/// the checks the backend used to make on *that body* happen here first: the hash it was
+/// signed with, and its `Content-MD5`. Skipping them would not be a behaviour change but
+/// a lost integrity property — nothing downstream can check a body it is never given. An
+/// `x-amz-checksum-*` is not among them; it describes the object, not this document (see
+/// [`stale_after_rewrite`]).
 pub async fn without_part_checksums(
     headers: &http::HeaderMap,
     body: Body,
 ) -> Result<Completion, GatewayError> {
     let bytes = collect(body, MAX_COMPLETE_REQUEST).await?;
     verify_content_sha256(headers, &bytes)?;
-    verify_body_digests(headers, &bytes)?;
+    verify_content_md5(headers, &bytes)?;
     let parts = parse_complete_request(&bytes)?;
     let document = Bytes::from(complete_request(
         parts
@@ -333,35 +340,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_full_object_checksum_on_a_completion_is_verified_then_dropped() {
-        // Some SDKs send one with `x-amz-checksum-type: FULL_OBJECT`. Forwarding it asks
-        // the backend to confirm a whole-object checksum for an upload it was never told
-        // the algorithm of — the contradiction the part list's checksums were removed to
-        // avoid. The gateway cannot recompute it without the object, so it goes.
-        let correct = {
-            use sha2::Digest as _;
-            base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(CLI_DOCUMENT))
+    async fn a_full_object_checksum_on_a_completion_is_dropped_unchecked() {
+        // The subject of this header is the *object*, not the XML — `x-amz-checksum-type`
+        // says so. Comparing it with the document would refuse every correct upload, and
+        // the test that used to live here only passed because it built its "correct"
+        // value as the SHA-256 of the XML, which no client would ever send.
+        //
+        // So the value here is a CRC64NVME of bytes that are not this document, exactly
+        // as a real full-object checksum is: the completion must be accepted anyway, and
+        // the header must not reach a backend that was never told the algorithm.
+        let full_object = {
+            static CRC64NVME: crc::Crc<u64> = crc::Crc::<u64>::new(&crc::CRC_64_NVME);
+            let digest = CRC64NVME.checksum(b"the assembled object, which is not this XML");
+            base64::engine::general_purpose::STANDARD.encode(digest.to_be_bytes())
         };
-        let wrong = headers(&[(
-            "x-amz-checksum-sha256",
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-        )]);
-        assert_eq!(
-            rewrite_with(&wrong, CLI_DOCUMENT)
-                .await
-                .expect_err("a wrong checksum must be refused")
-                .to_s3_error()
-                .code,
-            "BadDigest"
-        );
 
         let mut sent = headers(&[
-            ("x-amz-checksum-sha256", &correct),
+            ("x-amz-checksum-crc64nvme", &full_object),
             ("x-amz-checksum-type", "FULL_OBJECT"),
         ]);
         let completion = rewrite_with(&sent, CLI_DOCUMENT)
             .await
-            .expect("a correct checksum is accepted");
+            .expect("a full-object checksum is not a claim about the XML and must not refuse it");
+
+        completion.describe(&mut sent).unwrap();
+        assert!(
+            !sent
+                .keys()
+                .any(|name| name.as_str().starts_with("x-amz-checksum-")),
+            "a whole-object claim the gateway cannot recompute must not be forwarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_composite_checksum_is_left_alone_too() {
+        // `COMPOSITE` is a checksum of the part checksums rather than of the bytes, and
+        // just as much not a digest of this document.
+        let mut sent = headers(&[
+            ("x-amz-checksum-crc32", "AAAAAA=="),
+            ("x-amz-checksum-type", "COMPOSITE"),
+        ]);
+        let completion = rewrite_with(&sent, CLI_DOCUMENT)
+            .await
+            .expect("a composite checksum must not refuse the completion either");
         completion.describe(&mut sent).unwrap();
         assert!(!sent
             .keys()
