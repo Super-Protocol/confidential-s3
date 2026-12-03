@@ -96,7 +96,8 @@ readiness checks the database, liveness does not.
 | GET | `/back-storages`, `/back-storages/:id` | any | credentials are never returned |
 | POST/PATCH/DELETE | `/back-storages`, `/back-storages/:id` | admin | |
 | GET/POST | `/buckets` | any | mode is fixed at creation |
-| GET/DELETE | `/buckets/:id` | any | |
+| GET/DELETE | `/buckets/:id` | any | DELETE is refused while any object is locked |
+| PATCH | `/buckets/:id/object-lock` | any | the default retention rule, and a *raise* of the retention ceiling |
 | GET/POST | `/service-accounts` | any | POST returns the credentials, once |
 | GET/PATCH/DELETE | `/service-accounts/:id` | any | |
 | POST | `/service-accounts/:id/keys` | any | rotate; the old secret stops working at once |
@@ -107,7 +108,10 @@ readiness checks the database, liveness does not.
 | GET | `/buckets/:id/objects?prefix=` | any | folder listing, served through the gateway |
 | PUT | `/buckets/:id/objects?key=` | any | body is the object's bytes, streamed; multipart above a part |
 | GET | `/buckets/:id/objects/download?key=` | any | streamed back, always as an attachment |
-| POST | `/buckets/:id/objects/delete` | any | `{ keys }`; per-key outcomes come back in the body |
+| POST | `/buckets/:id/objects/delete` | any | `{ keys, bypassGovernance? }`; per-key outcomes come back in the body |
+| GET | `/buckets/:id/objects/lock?key=` | any | `{ lock }`, read back through the data plane; `null` when nothing holds the object |
+| PUT | `/buckets/:id/objects/retention` | any | `{ key, mode?, retainUntil?, bypassGovernance? }`; neither mode nor date removes it |
+| PUT | `/buckets/:id/objects/legal-hold` | any | `{ key, status }` — `ON` or `OFF` |
 
 ### Objects, and the console's own credential
 
@@ -122,6 +126,38 @@ and unreachable by id, so a user cannot rotate or delete the credential their fi
 browser depends on. It is granted a bucket the first time that bucket is browsed. That is
 not an escalation — every member can already create a service account and grant it every
 bucket — and the routes above check the session's workspace before they sign anything.
+
+### Object Lock (ADR-002)
+
+Three things decide where a lock operation is handled:
+
+- **The flag and the ceiling are this service's** (ADR-002 §10, §6.1). `object_lock_enabled`
+  is settable only at creation; `max_retention_days` can be raised and never lowered, which
+  `PATCH :id/object-lock` enforces under a row lock rather than by comparing in memory.
+- **Every retention and legal-hold *write* goes to the gateway.** `PUT ?retention` and
+  `PUT ?legal-hold` are where ADR-002's rules live — the ceiling, `COMPLIANCE`
+  immutability, the bypass grant — and a second writer here would be a second,
+  subtly different implementation of the one thing the feature is. The routes above are
+  signed S3 calls, and each one re-reads the lock afterwards so the console reports what
+  the data plane holds rather than what was asked for (ADR-002 §6's "set the lock, then
+  verify").
+- **The file listing reads `object_retention` directly.** One query per page instead of two
+  signed round trips per key, which is the difference between drawing a 500-row folder and
+  not. It is read-only, and not a wider view than S3 would give the same caller: the
+  console's credential holds `lock_read` on every bucket it browses.
+
+A refusal caused by a lock is an opaque `403 AccessDenied` from the gateway, by design —
+an S3 caller must not be able to use the error as a map of which objects are under
+retention and until when. This service authenticates a human, so it composes the reason
+from its own state instead (`object-lock.refusal.ts`): what holds the object, until when,
+and whether anything can be done about it.
+
+A governance bypass is signed with a **second** system credential, `console-bypass`, minted
+the first time an admin asks for one. The browsing credential deliberately holds no
+`lock_bypass`, so the key every listing, download and upload uses cannot delete an object a
+retention is protecting; and the bypass grant exists only in a workspace where it has
+actually been used. The role check is in `ObjectsService`, not on the route, so the gate
+travels with the capability.
 
 Two secrets are shown exactly once and cannot be retrieved again, because they are not
 stored: a service account's `secretKey` (only its salt is kept — ADR-001 §2) and a

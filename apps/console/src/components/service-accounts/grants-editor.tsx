@@ -12,25 +12,43 @@ import { FormMessage } from '../form-message';
 import { SubmitButton } from '../submit-button';
 import { setGrantAction } from './actions';
 
-/**
- * In the order the gateway normalizes a request into (`contracts/src/policy.ts`).
- *
- * The three Object Lock actions of ADR-002 §8 are deliberately absent: offering them
- * before the console can show a retention would be a checkbox with nothing behind it
- * (SUP-995). A grant that already holds one is shown as a read-only badge and preserved
- * across a save — but "remove access" still revokes it, because an admin who clears every
- * box and is told the grant was saved has to be right about what the key can still do.
- */
-const ACTIONS: { id: PolicyAction; label: string; hint: string }[] = [
+type ActionOption = { id: PolicyAction; label: string; hint: string };
+
+/** In the order the gateway normalizes a request into (`contracts/src/policy.ts`). */
+const ACTIONS: ActionOption[] = [
   { id: 'list', label: 'List', hint: 'ListObjectsV2, HeadBucket' },
   { id: 'read', label: 'Read', hint: 'GetObject, HeadObject' },
   { id: 'write', label: 'Write', hint: 'PutObject, multipart' },
   { id: 'delete', label: 'Delete', hint: 'DeleteObject(s)' },
 ];
 
-/** The actions a grant holds that this editor has no checkbox for. */
-function unrendered(actions: PolicyAction[]): PolicyAction[] {
-  return actions.filter((action) => !ACTIONS.some((rendered) => rendered.id === action));
+/**
+ * The Object Lock actions of ADR-002 §8, offered only on a bucket that has locking.
+ *
+ * They are independent of the four above in both directions — `write` does not imply
+ * `lock_write`, and `lock_write` does not imply `write` — which is why they are a second
+ * row rather than three more boxes in the first. On a bucket created without Object Lock
+ * every verb they grant answers `400` or `404`, so a checkbox there would be a grant with
+ * nothing behind it.
+ */
+const LOCK_ACTIONS: ActionOption[] = [
+  { id: 'lock_read', label: 'Read locks', hint: 'GET ?object-lock, ?retention, ?legal-hold' },
+  { id: 'lock_write', label: 'Set locks', hint: 'PUT ?object-lock, ?retention, ?legal-hold' },
+  { id: 'lock_bypass', label: 'Bypass governance', hint: 'x-amz-bypass-governance-retention' },
+];
+
+function optionsFor(bucket: Bucket): ActionOption[] {
+  return bucket.objectLockEnabled ? [...ACTIONS, ...LOCK_ACTIONS] : ACTIONS;
+}
+
+/**
+ * The actions a grant holds that this editor has no checkbox for, for this bucket.
+ *
+ * Still reachable: a lock grant set through the API on a bucket without locking, which
+ * nothing here can render and a save must not silently drop.
+ */
+function unrendered(actions: PolicyAction[], options: ActionOption[]): PolicyAction[] {
+  return actions.filter((action) => !options.some((rendered) => rendered.id === action));
 }
 
 export interface GrantsEditorProps {
@@ -69,7 +87,8 @@ export function GrantsEditor({ accountId, buckets, grants }: GrantsEditorProps) 
 
 function GrantRow({ accountId, bucket, actions }: { accountId: string; bucket: Bucket; actions: PolicyAction[] }) {
   const [state, submit] = React.useActionState(setGrantAction, IDLE);
-  const preserved = unrendered(actions);
+  const options = optionsFor(bucket);
+  const preserved = unrendered(actions, options);
 
   React.useEffect(() => {
     if (state.status === 'ok') toast.success(`Grants for ${bucket.name} saved.`);
@@ -82,7 +101,12 @@ function GrantRow({ accountId, bucket, actions }: { accountId: string; bucket: B
           {bucket.name}
           {actions.length === 0 ? <Badge variant="outline">no access</Badge> : null}
         </CardTitle>
-        <CardDescription>Everything not ticked is denied — the policy model has no deny rules.</CardDescription>
+        <CardDescription>
+          Everything not ticked is denied — the policy model has no deny rules.
+          {bucket.objectLockEnabled
+            ? ' Object Lock on this bucket adds three grants of its own: reading a retention is not reading the object, and setting one is not writing it.'
+            : ''}
+        </CardDescription>
       </CardHeader>
       <CardContent>
         <form action={submit} className="flex flex-col gap-3">
@@ -91,15 +115,14 @@ function GrantRow({ accountId, bucket, actions }: { accountId: string; bucket: B
           {/*
             A save sends the whole action set, so an action this editor cannot show would
             be revoked by someone ticking an unrelated box. Carrying it as a hidden field
-            keeps a lock grant set through the API intact until SUP-995 gives it a
-            checkbox — and the badges below say it is there, so "nothing ticked" never
-            means "nothing granted" without saying so.
+            keeps such a grant intact — and the badges below say it is there, so "nothing
+            ticked" never means "nothing granted" without saying so.
           */}
-          {unrendered(actions).map((action) => (
+          {preserved.map((action) => (
             <input key={action} type="hidden" name="actions" value={action} />
           ))}
           <div className="flex flex-wrap gap-2">
-            {ACTIONS.map((action) => (
+            {options.map((action) => (
               // As on the bucket-mode picker: the label is the action's name, and the
               // S3 calls it covers are the checkbox's description rather than part of
               // what it is called.

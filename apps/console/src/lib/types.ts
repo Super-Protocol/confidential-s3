@@ -13,9 +13,9 @@ export type BucketMode = 'internal' | 'external' | 'external_encrypted';
 /**
  * Mirrors `POLICY_ACTIONS` in `contracts/src/policy.ts`.
  *
- * The three `lock_*` actions are ADR-002 §8. The grants editor does not offer them yet —
- * that is SUP-995 — but the API can return them, so the type says so rather than lying
- * about what a grant may hold.
+ * The three `lock_*` actions are ADR-002 §8: reading a retention is not reading the
+ * object, setting one is not writing it, and bypassing a governance retention is a third
+ * thing that has to be grantable on its own.
  */
 export type PolicyAction = 'read' | 'write' | 'delete' | 'list' | 'lock_read' | 'lock_write' | 'lock_bypass';
 
@@ -95,12 +95,29 @@ export type ServiceAccount = {
 /** Returned once, when an account is created and when its key is rotated. */
 export type Credentials = { serviceAccount: ServiceAccount; accessKey: string; secretKey: string };
 
+/**
+ * An object's Object Lock state (ADR-002 §6).
+ *
+ * `mode` and `retainUntil` come together or not at all. `legalHold` is independent of
+ * both and never expires. `protected` is the question the browser actually asks: a
+ * retention whose date has passed leaves its record behind, so "has a lock" and "cannot
+ * be deleted" are different things.
+ */
+export type ObjectLock = {
+  mode: RetentionMode | null;
+  retainUntil: string | null;
+  legalHold: boolean;
+  protected: boolean;
+};
+
 export type StorageObject = {
   key: string;
   name: string;
   size: number;
   lastModified: string | null;
   etag: string | null;
+  /** Null on a bucket without locking, and on an unlocked object in one that has it. */
+  lock: ObjectLock | null;
 };
 
 export type Folder = { prefix: string; name: string };

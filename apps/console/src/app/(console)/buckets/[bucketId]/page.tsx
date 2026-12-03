@@ -1,10 +1,12 @@
+import { Badge } from '@confidential-router/ui/components/badge';
 import { ErrorState } from '@confidential-router/ui/components/error-state';
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { BucketModeBadge } from '../../../../components/buckets/bucket-modes';
+import { ObjectLockCard } from '../../../../components/buckets/object-lock-card';
 import { ObjectBrowser } from '../../../../components/objects/object-browser';
 import { PageHeader } from '../../../../components/page-header';
-import { ApiError, api } from '../../../../lib/api';
+import { ApiError, api, requireSession } from '../../../../lib/api';
 import { normalizePrefix } from '../../../../lib/object-paths';
 import type { Bucket, ObjectListing } from '../../../../lib/types';
 
@@ -26,6 +28,7 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
 export default async function BucketPage({ params, searchParams }: PageProps) {
   const { bucketId } = await params;
   const { prefix, token } = await searchParams;
+  const session = await requireSession();
 
   let bucket: Bucket;
   try {
@@ -56,6 +59,7 @@ export default async function BucketPage({ params, searchParams }: PageProps) {
         description={
           <span className="flex flex-wrap items-center gap-2">
             <BucketModeBadge mode={bucket.mode} />
+            {bucket.objectLockEnabled ? <Badge variant="success">Object Lock</Badge> : null}
             {bucket.mode === 'internal' ? (
               <span>Served by the built-in engine, inside the confidential environment.</span>
             ) : (
@@ -67,8 +71,12 @@ export default async function BucketPage({ params, searchParams }: PageProps) {
         }
       />
 
+      {/* Only where there is something to say: a bucket without locking gets one
+          sentence about why it cannot have it, and only on its own page. */}
+      {bucket.objectLockEnabled ? <ObjectLockCard bucket={bucket} /> : null}
+
       {listing ? (
-        <ObjectBrowser bucket={bucket} listing={listing} />
+        <ObjectBrowser bucket={bucket} listing={listing} role={session.user.role} />
       ) : (
         <ErrorState title="The objects could not be listed" description={listingError} />
       )}

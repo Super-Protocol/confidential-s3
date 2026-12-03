@@ -16,8 +16,15 @@ import type { Request, Response } from 'express';
 import { CurrentUser } from '../auth/current-user.decorator';
 import type { Principal } from '../auth/principal';
 import { contentDisposition } from './content-disposition';
-import { BucketObjectsParams, DeleteObjectsDto, ListObjectsQuery } from './dto/objects.dto';
-import type { ObjectListView } from './object.view';
+import {
+  BucketObjectsParams,
+  DeleteObjectsDto,
+  ListObjectsQuery,
+  ObjectLockQuery,
+  PutLegalHoldDto,
+  PutRetentionDto,
+} from './dto/objects.dto';
+import type { ObjectListView, ObjectLockResponse } from './object.view';
 import { ObjectsService } from './objects.service';
 
 /** S3 caps a key at 1024 bytes; anything longer is a client bug, not a long name. */
@@ -92,7 +99,65 @@ export class ObjectsController {
     @Param() params: BucketObjectsParams,
     @Body() dto: DeleteObjectsDto,
   ): Promise<{ deleted: string[]; errors: { key: string; message: string }[] }> {
-    return this.objects.remove(principal, params.bucketId, dto.keys);
+    return this.objects.remove(principal, params.bucketId, {
+      keys: dto.keys,
+      bypassGovernance: dto.bypassGovernance === true,
+    });
+  }
+
+  /**
+   * One object's Object Lock, read back through the data plane (ADR-002 §2).
+   *
+   * Null means the object carries no lock record, which is also what a bucket without
+   * Object Lock answers. The listing already carries the same state for a whole page;
+   * this route is the single-object confirmation — "set the lock, then verify" — so the
+   * answer is the gateway's rather than a row the control plane read.
+   */
+  @Get('lock')
+  async lock(
+    @CurrentUser() principal: Principal,
+    @Param() params: BucketObjectsParams,
+    @Query() query: ObjectLockQuery,
+  ): Promise<ObjectLockResponse> {
+    return { lock: await this.objects.lockOf(principal, params.bucketId, query.key) };
+  }
+
+  /**
+   * Set, extend or remove a retention. Omitting both `mode` and `retainUntil` is the
+   * removal; one without the other is not a retention and is refused here rather than
+   * being turned into a request the data plane has to reject.
+   */
+  @Put('retention')
+  async retention(
+    @CurrentUser() principal: Principal,
+    @Param() params: BucketObjectsParams,
+    @Body() dto: PutRetentionDto,
+  ): Promise<ObjectLockResponse> {
+    if ((dto.mode === undefined) !== (dto.retainUntil === undefined)) {
+      throw new BadRequestException('mode and retainUntil must be set together, or both omitted to remove a retention');
+    }
+
+    const retention =
+      dto.mode !== undefined && dto.retainUntil !== undefined
+        ? { mode: dto.mode, retainUntil: new Date(dto.retainUntil) }
+        : null;
+
+    return {
+      lock: await this.objects.setRetention(principal, params.bucketId, {
+        key: dto.key,
+        bypassGovernance: dto.bypassGovernance,
+        retention,
+      }),
+    };
+  }
+
+  @Put('legal-hold')
+  async legalHold(
+    @CurrentUser() principal: Principal,
+    @Param() params: BucketObjectsParams,
+    @Body() dto: PutLegalHoldDto,
+  ): Promise<ObjectLockResponse> {
+    return { lock: await this.objects.setLegalHold(principal, params.bucketId, { key: dto.key, status: dto.status }) };
   }
 }
 

@@ -1,3 +1,4 @@
+import { Badge } from '@confidential-router/ui/components/badge';
 import { Button } from '@confidential-router/ui/components/button';
 import { EmptyState } from '@confidential-router/ui/components/empty-state';
 import {
@@ -57,7 +58,12 @@ export function BucketTable({ buckets, storages }: BucketTableProps) {
               </Link>
             </TableCell>
             <TableCell>
-              <BucketModeBadge mode={bucket.mode} />
+              <span className="flex flex-wrap items-center gap-1.5">
+                <BucketModeBadge mode={bucket.mode} />
+                {/* Whether a bucket can hold a retention at all is fixed at creation, so
+                    it belongs in the list beside the mode rather than one click in. */}
+                {bucket.objectLockEnabled ? <Badge variant="success">Lock</Badge> : null}
+              </span>
             </TableCell>
             <TableCell className="text-muted-foreground text-sm">
               {bucket.mode === 'internal' ? (
@@ -78,7 +84,9 @@ export function BucketTable({ buckets, storages }: BucketTableProps) {
                 description={
                   bucket.mode === 'external_encrypted'
                     ? 'Deleting an encrypted bucket destroys its key. The ciphertext survives on the backend and nothing will ever open it again — so this is refused while the index still lists objects.'
-                    : 'The bucket is removed from this deployment. Objects already written to it are not deleted by this action.'
+                    : bucket.objectLockEnabled
+                      ? 'The bucket is removed from this deployment. It is refused while any object in it is still under a retention or a legal hold — a lock one bucket deletion away from gone is not a lock.'
+                      : 'The bucket is removed from this deployment. Objects already written to it are not deleted by this action.'
                 }
                 confirmLabel="Delete bucket"
                 pendingLabel="Deleting…"
