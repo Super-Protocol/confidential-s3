@@ -178,7 +178,13 @@ impl EncryptedGateway {
             | Operation::GetObjectRetention
             | Operation::PutObjectRetention
             | Operation::GetObjectLegalHold
-            | Operation::PutObjectLegalHold => Err(GatewayError::Server(format!(
+            | Operation::PutObjectLegalHold
+            // And the versioning family for the mirror reason (ADR-002 §1): the answer is
+            // a projection of what the gateway already knows about the bucket, and this
+            // backend has no versions of its own to report.
+            | Operation::GetBucketVersioning
+            | Operation::PutBucketVersioning
+            | Operation::ListObjectVersions => Err(GatewayError::Server(format!(
                 "{} is not routed to a bucket mode",
                 operation.name()
             ))),

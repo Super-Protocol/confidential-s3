@@ -114,6 +114,26 @@ INSERT INTO gateway_policy_rules (subject, object, action, effect)
 SELECT '22222222-2222-4222-8222-222222222222', '/s3/c0000000-0000-4000-8000-000000000001/**', action, 'allow'
 FROM unnest(ARRAY['read', 'list']) AS action;
 
+-- The two lock-enabled external buckets (`vault-external`, `vault-sealed`), granted the
+-- same way `vault` is: the lock surface has to answer identically whichever mode a
+-- customer picked, and granting them differently would hide a mode-specific refusal
+-- behind a mode-specific grant.
+INSERT INTO gateway_policy_rules (subject, object, action, effect)
+SELECT '11111111-1111-4111-8111-111111111111', object, action, 'allow'
+FROM unnest(ARRAY[
+        '/s3/c0000000-0000-4000-8000-000000000004/**',
+        '/s3/c0000000-0000-4000-8000-000000000005/**'
+     ]) AS object,
+     unnest(ARRAY['read', 'write', 'delete', 'list', 'lock_read', 'lock_write', 'lock_bypass']) AS action;
+
+INSERT INTO gateway_policy_rules (subject, object, action, effect)
+SELECT '22222222-2222-4222-8222-222222222222', object, action, 'allow'
+FROM unnest(ARRAY[
+        '/s3/c0000000-0000-4000-8000-000000000004/**',
+        '/s3/c0000000-0000-4000-8000-000000000005/**'
+     ]) AS object,
+     unnest(ARRAY['read', 'write', 'list']) AS action;
+
 
 -- ---------------------------------------------------------------------------
 -- Caller confinement (ADR-001 §8). Grants are the same rows as any other; what makes

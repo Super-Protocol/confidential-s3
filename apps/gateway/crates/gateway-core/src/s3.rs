@@ -19,9 +19,16 @@
 //! The Object Lock family (ADR-002) is the first thing to leave those refusal lists, and
 //! it leaves them *because* the enforcement lands with it: the gateway models a retention
 //! and a legal hold, and is the only thing that creates one. The versioning family
-//! (`versioning`, `versions`, `versionId`) is still refused, but with the message ADR-002
-//! §1 chose, so a client discovers the shape of the subset from the error rather than
-//! from a document it does not have.
+//! (`versioning`, `versions`, `versionId`) follows it for the same reason — a lock-enabled
+//! bucket is a single-version store (ADR-002 §1), and a single-version store can describe
+//! itself in S3's versioned vocabulary without claiming anything it does not hold. The
+//! reads are served on every bucket, because `null` and an empty configuration are what
+//! AWS answers for a never-versioned bucket and are more accurate than a `501`.
+//!
+//! `PUT ?versioning` is the one member of the family that is not served as AWS serves it:
+//! versioning here follows the bucket's object-lock flag, so there is nothing for a client
+//! to switch on. It is classified rather than refused here, because what it answers
+//! depends on the bucket — which this module never resolves.
 
 use http::{HeaderMap, Method};
 
@@ -61,21 +68,6 @@ const UNSUPPORTED_OBJECT_SUBRESOURCES: &[&str] = &[
     "torrent",
 ];
 
-/// The versioning family, refused until the compatibility surface of ADR-002 §1 lands
-/// (SUP-994) — with the wording that ADR chose, rather than the generic refusal the rest
-/// of the out-of-subset list gets.
-///
-/// Separate from the two lists above because the reason differs and a client can act on
-/// the difference: `acl` is not coming, while these three are the next stage of a feature
-/// whose bucket-level half is already being served.
-const VERSIONING_SUBRESOURCES: &[&str] = &["versioning", "versions", "versionId"];
-
-/// What a versioning request is told. ADR-002 §1: versioning here follows the bucket's
-/// object-lock flag and both are set when the bucket is created, so there is nothing for
-/// an S3 client to switch on.
-const VERSIONING_REFUSAL: &str = "versioning follows object lock on this deployment and \
-     both are set when the bucket is created, by the Confidential S3 control plane";
-
 /// An S3 operation inside the subset (ADR-001 §6, extended by ADR-002 §2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
@@ -100,6 +92,9 @@ pub enum Operation {
     PutObjectRetention,
     GetObjectLegalHold,
     PutObjectLegalHold,
+    GetBucketVersioning,
+    PutBucketVersioning,
+    ListObjectVersions,
 }
 
 impl Operation {
@@ -119,6 +114,20 @@ impl Operation {
                 | Operation::PutObjectLegalHold
         )
     }
+
+    /// Whether this is one of the three versioning verbs of ADR-002 §1.
+    ///
+    /// Like the lock verbs they never reach a backend — but for a different reason: the
+    /// answer is a projection of what the gateway already knows about the bucket, and no
+    /// backend under any of the three modes has versioning to report.
+    pub fn is_versioning(&self) -> bool {
+        matches!(
+            self,
+            Operation::GetBucketVersioning
+                | Operation::PutBucketVersioning
+                | Operation::ListObjectVersions
+        )
+    }
 }
 
 impl Operation {
@@ -130,13 +139,22 @@ impl Operation {
     /// `lock_read` and `lock_write` rather than `read` and `write` (ADR-002 §8): a
     /// retention is not the object's bytes, and a caller granted one has not been granted
     /// the other in either direction.
+    ///
+    /// The versioning verbs are the exception that proves the rule. `GetBucketVersioning`
+    /// and `ListObjectVersions` take `list`, because they report on the bucket's contents
+    /// and a caller holding `list` already learns every key; `PutBucketVersioning` takes
+    /// plain `write` rather than `lock_write` because on this deployment it can never
+    /// mutate anything — every outcome is a no-op, a `409` or a `501` — and gating it
+    /// behind the lock grant would only break the backup tools §1 accepts it for.
     pub fn action(&self) -> PolicyAction {
         match self {
             Operation::ListBuckets
             | Operation::HeadBucket
             | Operation::GetBucketLocation
             | Operation::ListObjects
-            | Operation::ListMultipartUploads => PolicyAction::List,
+            | Operation::ListMultipartUploads
+            | Operation::GetBucketVersioning
+            | Operation::ListObjectVersions => PolicyAction::List,
             Operation::GetObject | Operation::HeadObject | Operation::ListParts => {
                 PolicyAction::Read
             }
@@ -144,7 +162,8 @@ impl Operation {
             | Operation::CreateMultipartUpload
             | Operation::UploadPart
             | Operation::CompleteMultipartUpload
-            | Operation::AbortMultipartUpload => PolicyAction::Write,
+            | Operation::AbortMultipartUpload
+            | Operation::PutBucketVersioning => PolicyAction::Write,
             Operation::DeleteObject | Operation::DeleteObjects => PolicyAction::Delete,
             Operation::GetBucketObjectLockConfiguration
             | Operation::GetObjectRetention
@@ -178,6 +197,9 @@ impl Operation {
             Operation::PutObjectRetention => "PutObjectRetention",
             Operation::GetObjectLegalHold => "GetObjectLegalHold",
             Operation::PutObjectLegalHold => "PutObjectLegalHold",
+            Operation::GetBucketVersioning => "GetBucketVersioning",
+            Operation::PutBucketVersioning => "PutBucketVersioning",
+            Operation::ListObjectVersions => "ListObjectVersions",
         }
     }
 }
@@ -215,11 +237,13 @@ fn classify_bucket(method: &Method, query: &str) -> Result<Operation, GatewayErr
         )));
     }
 
-    if first_present(query, VERSIONING_SUBRESOURCES).is_some() {
-        return Err(unsupported(VERSIONING_REFUSAL.to_string()));
-    }
-
     match *method {
+        // Before the generic `GET` arm: `?versioning` and `?versions` are their own verbs
+        // and a `ListObjects` would consume the same `list` grant while answering the
+        // wrong document.
+        Method::GET if has_param(query, "versioning") => Ok(Operation::GetBucketVersioning),
+        Method::PUT if has_param(query, "versioning") => Ok(Operation::PutBucketVersioning),
+        Method::GET if has_param(query, "versions") => Ok(Operation::ListObjectVersions),
         Method::GET if has_param(query, "object-lock") => {
             Ok(Operation::GetBucketObjectLockConfiguration)
         }
@@ -254,9 +278,10 @@ fn classify_object(
         )));
     }
 
-    if first_present(query, VERSIONING_SUBRESOURCES).is_some() {
-        return Err(unsupported(VERSIONING_REFUSAL.to_string()));
-    }
+    // `?versionId` is not a subresource of its own: it *qualifies* a verb, so the request
+    // classifies exactly as it would without it and the pipeline validates the id against
+    // the object's current version afterwards (ADR-002 §1). Nothing to do here but let it
+    // through, which is what taking it off the refusal list means.
 
     // Checked before the method arms below, and before `uploadId`: `?retention` and
     // `?legal-hold` are their own verbs, not a GetObject or a PutObject carrying an odd
@@ -660,27 +685,94 @@ mod tests {
     }
 
     #[test]
-    fn the_versioning_family_is_still_refused_and_says_why() {
-        // ADR-002 §1 and SUP-994: the compatibility surface is the next stage. Until it
-        // lands the subset has to be legible from the error, because a client that reads
-        // "not supported" and a client that reads this message take different actions.
-        for (key, query) in [
-            ("", "versioning="),
-            ("", "versions="),
-            ("k", "versionId=abc"),
+    fn the_versioning_family_classifies_to_the_grants_that_report_on_a_bucket() {
+        // ADR-002 §1 and §2. The two reads take `list` rather than a lock action: they
+        // report on the bucket's contents, which is what a `list` grant is for, and a
+        // caller holding it already learns every key. `PUT ?versioning` takes plain
+        // `write`, because gating a verb that can never mutate anything behind
+        // `lock_write` would only break the backup tools §1 accepts it for.
+        for (method, query, expected, action) in [
+            (
+                "GET",
+                "versioning=",
+                Operation::GetBucketVersioning,
+                PolicyAction::List,
+            ),
+            (
+                "PUT",
+                "versioning=",
+                Operation::PutBucketVersioning,
+                PolicyAction::Write,
+            ),
+            (
+                "GET",
+                "versions=",
+                Operation::ListObjectVersions,
+                PolicyAction::List,
+            ),
         ] {
-            for method in ["GET", "PUT"] {
-                let err = rejected(method, "b", key, query);
-                assert!(
-                    matches!(err, GatewayError::NotImplemented(_)),
-                    "{method} ?{query}: {err:?}"
-                );
-                assert!(
-                    err.to_string().contains("control plane"),
-                    "{method} ?{query} should name where versioning is set: {err}"
-                );
-            }
+            let classified = op(method, "b", "", query);
+            assert_eq!(classified, expected, "{method} ?{query}");
+            assert_eq!(classified.action(), action, "{expected:?}");
+            assert!(classified.is_versioning(), "{expected:?}");
+            // The two families are routed by different flags and must not overlap: a
+            // versioning verb reaching the lock handler would answer the wrong document.
+            assert!(!classified.is_object_lock(), "{expected:?}");
         }
+
+        // And nothing outside the family claims to be in it.
+        assert!(!op("GET", "b", "", "").is_versioning());
+        assert!(!op("GET", "b", "k", "").is_versioning());
+        assert!(!op("GET", "b", "", "object-lock=").is_versioning());
+    }
+
+    #[test]
+    fn a_versioning_subresource_is_its_own_verb_and_not_a_listing() {
+        // `GET /b?versioning` must not fall through to ListObjects — same grant, wrong
+        // document — and a method the subresource has no verb for is refused rather than
+        // classified as something that happens to share the method.
+        assert_eq!(
+            op("GET", "b", "", "versioning"),
+            Operation::GetBucketVersioning
+        );
+        assert_eq!(
+            op("GET", "b", "", "versions&prefix=2026%2F&max-keys=10"),
+            Operation::ListObjectVersions
+        );
+        for (method, query) in [("DELETE", "versioning="), ("PUT", "versions=")] {
+            assert!(
+                matches!(
+                    rejected(method, "b", "", query),
+                    GatewayError::NotImplemented(_)
+                ),
+                "{method} ?{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_version_id_qualifies_a_verb_rather_than_replacing_it() {
+        // ADR-002 §2: `?versionId` is accepted on these, and the operation — and so the
+        // grant it consumes — is the one the request would have had without it. Whether
+        // the id names the current version is decided where the object is, not here.
+        assert_eq!(op("GET", "b", "k", "versionId=abc"), Operation::GetObject);
+        assert_eq!(op("HEAD", "b", "k", "versionId=abc"), Operation::HeadObject);
+        assert_eq!(
+            op("DELETE", "b", "k", "versionId=abc"),
+            Operation::DeleteObject
+        );
+        assert_eq!(
+            op("DELETE", "b", "k", "versionId=abc").action(),
+            PolicyAction::Delete
+        );
+        assert_eq!(
+            op("GET", "b", "k", "retention=&versionId=abc"),
+            Operation::GetObjectRetention
+        );
+        assert_eq!(
+            op("PUT", "b", "k", "legal-hold=&versionId=abc"),
+            Operation::PutObjectLegalHold
+        );
     }
 
     #[test]

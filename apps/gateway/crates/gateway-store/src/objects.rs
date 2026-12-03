@@ -252,6 +252,7 @@ impl ObjectIndex for PostgresControlPlane {
                             size: row.get::<i64, _>("size") as u64,
                             etag: row.get("etag"),
                             last_modified: row.get("last_modified"),
+                            backend_key: row.get("backend_key"),
                             key: key.clone(),
                         });
                         resume = Some(ListCursor {
@@ -440,7 +441,10 @@ impl PostgresControlPlane {
         };
 
         sqlx::query(&format!(
-            "SELECT object_key, size, etag, \
+            // `backend_key` rides along because `ListObjectVersions` mints a version id
+            // per key from it (ADR-002 §1.1), and a listing that fetched it per key would
+            // be one query per object instead of one per page.
+            "SELECT object_key, size, etag, backend_key, \
                     to_char(updated_at AT TIME ZONE 'UTC', '{ISO8601}') AS last_modified \
              FROM encrypted_objects \
              WHERE bucket_id = $1::uuid \

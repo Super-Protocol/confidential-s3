@@ -456,6 +456,7 @@ mod tests {
             size: 7,
             etag: "\"abc\"".into(),
             last_modified: "2026-09-12T10:00:00.000Z".into(),
+            backend_key: "__swarm_encrypted/0000".into(),
         }
     }
 

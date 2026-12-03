@@ -47,6 +47,13 @@ pub struct ObjectSummary {
     pub size: u64,
     pub etag: String,
     pub last_modified: String,
+    /// The opaque key its ciphertext lives at on the backend — the discriminator this
+    /// mode's version id is minted over (ADR-002 §1.1).
+    ///
+    /// Carried by the listing on purpose: `ListObjectVersions` has to name a version for
+    /// every key it reports, and fetching the backend key per key would turn one query
+    /// into one query per object. The scan already reads the row.
+    pub backend_key: String,
 }
 
 /// A `ListObjectsV2` request, already parsed out of the query string.
@@ -455,6 +462,7 @@ impl ObjectIndex for InMemoryObjectIndex {
                         size: object.size,
                         etag: object.etag.clone(),
                         last_modified: object.last_modified.clone(),
+                        backend_key: object.backend_key.clone(),
                     });
                     page.next = Some(ListCursor {
                         key: object.object_key.clone(),

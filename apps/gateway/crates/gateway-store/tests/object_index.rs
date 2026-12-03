@@ -277,6 +277,36 @@ async fn a_listing_is_in_s3_key_order_whatever_the_databases_collation() {
 }
 
 #[tokio::test]
+async fn a_listing_carries_the_backend_key_a_version_id_is_minted_over() {
+    let pool = with_pool!(pool);
+    let store = store(&pool);
+    let bucket = encrypted_bucket(&pool).await;
+
+    store
+        .put_object(&bucket, &object("a.jpg", 7))
+        .await
+        .unwrap();
+    let listed = store.list_objects(&bucket, &flat("", 100)).await.unwrap();
+
+    // ADR-002 §1.1: an encrypted bucket's version id is minted over the `backend_key`,
+    // and `ListObjectVersions` has to name a version for every key it reports — so the
+    // listing carries it rather than fetching it per key.
+    let summary = listed.objects.first().expect("one object");
+    assert_eq!(summary.backend_key, object("a.jpg", 7).backend_key);
+    assert!(summary.backend_key.starts_with("__swarm_encrypted/"));
+
+    // And it is replaced on every write, which is what retires the old version id.
+    let mut rewritten = object("a.jpg", 9);
+    rewritten.backend_key = "__swarm_encrypted/second".into();
+    store.put_object(&bucket, &rewritten).await.unwrap();
+    let relisted = store.list_objects(&bucket, &flat("", 100)).await.unwrap();
+    assert_eq!(
+        relisted.objects.first().unwrap().backend_key,
+        "__swarm_encrypted/second"
+    );
+}
+
+#[tokio::test]
 async fn a_prefix_narrows_a_listing_without_matching_a_pattern() {
     let pool = with_pool!(pool);
     let store = store(&pool);

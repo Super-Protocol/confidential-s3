@@ -157,6 +157,16 @@ a guessed `(bucket, key, ETag)` offline; derived from the app master key (ADR-00
 is stable across restarts and across replicas of one deployment, and differs between two
 deployments over the same backend.
 
+**What stage 3 implemented, and the one way it differs** (SUP-994): the id is
+`'v' ‖ base64url(HMAC-SHA256(k, …)[0..23])` — 23 bytes of MAC rather than 24, with a
+constant leading `v` making up the 32 characters. The reason is not cryptographic. base64url
+starts about one id in sixty-four with `-`, and every command-line client reads a leading
+`-` as the start of a flag: `aws s3api head-object --version-id -Gyo08HE…` answers
+`expected one argument`. A version id a customer's tooling cannot pass on a command line is
+the "looks broken rather than reduced" failure this whole surface exists to avoid, so the
+first character is always alphanumeric. 184 bits still address exactly the bytes they were
+minted for, and the `v` is a constant rather than a parseable field.
+
 Two properties are the contract, and the formula is an implementation detail stage 2 may
 change as long as they hold:
 

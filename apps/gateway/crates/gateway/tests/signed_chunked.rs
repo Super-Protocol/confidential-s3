@@ -25,7 +25,8 @@ use tower::ServiceExt as _;
 
 use gateway_auth::iam::InMemoryIam;
 use gateway_auth::SigV4Authenticator;
-use gateway_core::{Bucket, BucketMode, GatewayError};
+use gateway_core::sealed::MasterKey;
+use gateway_core::{Bucket, BucketMode, GatewayError, VersionIds};
 use gateway_policy::{InMemoryPolicyStore, PolicyRule};
 use gateway_proxy::{
     BucketProvisioner, ControlPlaneBackendResolver, EncryptedGateway, InMemoryBackStorages,
@@ -99,6 +100,7 @@ fn gateway(backend: &FakeObjectStore) -> Router {
         )),
         locks: Arc::new(InMemoryLockStore::new()),
         index: Arc::new(InMemoryObjectIndex::new()),
+        version_ids: Arc::new(VersionIds::derive(&MasterKey::from_bytes([3u8; 32]))),
         readiness: Arc::new(AlwaysReady),
     })
     .unwrap();

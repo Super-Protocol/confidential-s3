@@ -43,6 +43,20 @@
 //!
 //! Every lock action is decided by the same engine, against the same rules, as every other
 //! action. A caller's grants are never consulted anywhere else.
+//!
+//! ## The single-version presentation (ADR-002 §1)
+//!
+//! A lock-enabled bucket answers as a bucket holding exactly one version per key, because
+//! AWS requires versioning for Object Lock and tools check versioning first. Three more
+//! places, all of them after step 4 for the same reason:
+//!
+//! - `?versioning` and `?versions` are served from the gateway on **every** bucket, like
+//!   the lock verbs and because no backend under any mode has versioning to report;
+//! - a `?versionId=` is checked against the object's current version before anything is
+//!   read or changed, and never forwarded to a backend;
+//! - `x-amz-version-id` comes back on every response that names one object of a
+//!   lock-enabled bucket — on a delete, the id of the version that was removed, which is
+//!   why it is minted before the delete rather than after.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -61,15 +75,17 @@ use gateway_core::object_lock::{
     check_retention_ceiling, parse_lock_headers, require_signed_lock_headers, ObjectLock,
     RequestedLock, HEADER_LEGAL_HOLD, HEADER_MODE, HEADER_RETAIN_UNTIL, NO_BUCKET_CONFIGURATION,
 };
+use gateway_core::versioning::HEADER_VERSION_ID;
 use gateway_core::xml::{list_all_my_buckets, BucketEntry};
 use gateway_core::{
     classify, Bucket, BucketMode, Decision, GatewayError, NormalizedRequest, Operation,
 };
-use gateway_core::{iso8601_from_epoch_seconds, PolicyAction};
+use gateway_core::{iso8601_from_epoch_seconds, PolicyAction, VersionIds};
 use gateway_policy::{PolicyEngine, PolicyStore, SubjectPolicy};
 use gateway_proxy::{
     proxy_to_backend, BackendResolver, BucketProvisioner, ControlPlaneBackendResolver,
     EncryptedGateway, EncryptedRequest, LockRequest, LockStore, ObjectIndex, ObjectLockGateway,
+    VersioningGateway, VersionsRequest,
 };
 use gateway_store::{PostgresControlPlane, StoreConfig};
 
@@ -80,6 +96,14 @@ use crate::config::ResolvedConfig;
 /// Enforced by the control-plane schema too; repeated here so the data plane never
 /// depends on that having been applied.
 pub const RESERVED_BUCKET_NAMES: &[&str] = &["healthz", "readyz"];
+
+/// The most of a `CompleteMultipartUpload` response the gateway will read.
+///
+/// The one place the data path buffers a response body, and it is bounded by the document
+/// S3 defines: a `CompleteMultipartUploadResult` is a handful of elements. Two things need
+/// it — whether the completion actually completed (a `200` can carry an `<Error>`) and the
+/// ETag the version id of ADR-002 §5 is minted over.
+const MAX_COMPLETE_RESPONSE: usize = 64 * 1024;
 
 /// Something the readiness probe can ask whether it is usable.
 #[async_trait]
@@ -105,6 +129,7 @@ pub struct AppState {
     encrypted: Arc<EncryptedGateway>,
     locks: Arc<dyn LockStore>,
     object_lock: Arc<ObjectLockGateway>,
+    versions: Arc<VersioningGateway>,
     readiness: Arc<dyn Readiness>,
 }
 
@@ -123,6 +148,9 @@ pub struct AppStateParts {
     /// encrypted bucket. The same index [`Self::encrypted`] serves from — one authority on
     /// what a bucket contains, not two.
     pub index: Arc<dyn ObjectIndex>,
+    /// The key object version ids are minted under (ADR-002 §1.1), derived from the app
+    /// master key so it is stable across restarts and across replicas of one deployment.
+    pub version_ids: Arc<VersionIds>,
     pub readiness: Arc<dyn Readiness>,
 }
 
@@ -139,6 +167,10 @@ impl AppState {
             object_lock: Arc::new(ObjectLockGateway::new(
                 parts.locks.clone(),
                 parts.index.clone(),
+            )),
+            versions: Arc::new(VersioningGateway::new(
+                parts.index.clone(),
+                parts.version_ids,
             )),
             locks: parts.locks,
             readiness: parts.readiness,
@@ -199,6 +231,7 @@ pub async fn build_resolved(config: &ResolvedConfig) -> Result<Router, GatewayEr
         )),
         locks: control_plane.clone(),
         index: control_plane.clone(),
+        version_ids: Arc::new(VersionIds::derive(&config.master_key)),
         readiness: control_plane,
     })?;
 
@@ -332,7 +365,39 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
         "serving"
     );
 
-    // 6a. The six Object Lock verbs (ADR-002 §2) are answered from the retention store on
+    // 6a. `?versionId=` (ADR-002 §1). Before anything is read, changed or deleted: a
+    //     request naming a version that is not the current one must not touch the one that
+    //     is. An empty value is treated as absent — it names nothing, and refusing it
+    //     would be a 404 for a query parameter a client sent by accident.
+    let requested_version =
+        gateway_core::s3::param(&query, "versionId").filter(|id| !id.is_empty());
+    if let Some(requested) = &requested_version {
+        if version_qualified(operation) {
+            state
+                .versions
+                .require_current_version(&bucket, Some(&backend), &decoded_key, &key, requested)
+                .await?;
+        }
+    }
+
+    // 6b. The three versioning verbs (ADR-002 §1), answered from what the gateway already
+    //     knows about the bucket — on *every* bucket, not only a lock-enabled one, because
+    //     an empty `<VersioningConfiguration/>` and a `VersionId` of `null` are what AWS
+    //     answers for a never-versioned bucket and are more accurate than a `501`.
+    if operation.is_versioning() {
+        return state
+            .versions
+            .serve(VersionsRequest {
+                parts: &parts,
+                body: Body::new(body),
+                bucket: &bucket,
+                backend: Some(&backend),
+                operation,
+            })
+            .await;
+    }
+
+    // 6c. The six Object Lock verbs (ADR-002 §2) are answered from the retention store on
     //     every bucket mode: the lock is this deployment's record, no backend holds it,
     //     and on an encrypted bucket the backend does not even know the object's name.
     if operation.is_object_lock() {
@@ -360,7 +425,7 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
             .await;
     }
 
-    // 6b. The lock this write will carry: from its own headers, from the bucket's default
+    // 6d. The lock this write will carry: from its own headers, from the bucket's default
     //     rule, or — for a completion — from the intent its `CreateMultipartUpload` left.
     //     Resolved before anything is written, so a request whose lock cannot be honoured
     //     never stores its bytes.
@@ -378,7 +443,7 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
     )
     .await?;
 
-    // 6c. The retention check for the paths whose commit point the gateway does not own.
+    // 6e. The retention check for the paths whose commit point the gateway does not own.
     //
     //     The one honest answer for `internal` and `external`: the backend write *is* the
     //     commit and we do not own it, so the window between this check and the write
@@ -391,6 +456,18 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
     //     a check here would be a second authority over the same decision, with a race of
     //     its own.
     refuse_protected_write(&state, &bucket, &decoded_key, operation, now).await?;
+
+    // 6f. The id of the version a delete is about to remove (ADR-002 §5). Minted now:
+    //     after the refusal, so a delete that is going to be denied does not pay for it,
+    //     and before the delete, because afterwards there is nothing left to mint it from.
+    let deleted_version = if bucket.lock.enabled && operation == Operation::DeleteObject {
+        state
+            .versions
+            .current_version_id(&bucket, Some(&backend), &decoded_key, &key)
+            .await?
+    } else {
+        None
+    };
 
     // An encrypted bucket has nothing on the backend to forward a request to: the names
     // there are opaque and the bytes are ciphertext. The gateway answers it instead.
@@ -448,7 +525,124 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
     )
     .await?;
 
-    Ok(response)
+    // 8. The version this response is about (ADR-002 §5). Not gated on `lock_read` the
+    //    way the lock headers are: a version id says nothing about a retention schedule,
+    //    and a caller that may read the object may name the bytes it just read.
+    report_version_id(
+        &state,
+        &bucket,
+        &decoded_key,
+        operation,
+        deleted_version,
+        response,
+    )
+    .await
+}
+
+/// Whether `?versionId=` qualifies this operation (ADR-002 §2).
+///
+/// On anything else it is a query parameter with no meaning here, and is left alone rather
+/// than refused — the same thing AWS does with it.
+///
+/// `DeleteObjects` is deliberately absent. Its per-entry `<VersionId>` is accepted and not
+/// checked: validating one would need the object's ETag per key on a plaintext bucket, and
+/// the batch is still forwarded whole rather than served per key. SUP-993 is what makes
+/// `DeleteObjects` a per-key decision on every mode, and the check belongs with it;
+/// `apps/gateway/README.md` records the gap meanwhile.
+fn version_qualified(operation: Operation) -> bool {
+    matches!(
+        operation,
+        Operation::GetObject
+            | Operation::HeadObject
+            | Operation::DeleteObject
+            | Operation::GetObjectRetention
+            | Operation::PutObjectRetention
+            | Operation::GetObjectLegalHold
+            | Operation::PutObjectLegalHold
+    )
+}
+
+/// ADR-002 §5: `x-amz-version-id` on every response of a lock-enabled bucket that names a
+/// specific object, and on no response of any other bucket — which is what AWS does for an
+/// unversioned bucket.
+///
+/// `removed` is the id minted before a delete, since afterwards the object it named is
+/// gone. Everything else is minted from what the response already carries: the ETag on the
+/// two plaintext modes, which costs nothing, and one index read on an encrypted bucket,
+/// whose discriminator is the `backend_key` only the index holds.
+///
+/// `x-amz-delete-marker` is never sent, because this product has no delete markers to
+/// report (ADR-002 §1.2).
+async fn report_version_id(
+    state: &AppState,
+    bucket: &Bucket,
+    key: &str,
+    operation: Operation,
+    removed: Option<String>,
+    response: Response,
+) -> Result<Response, GatewayError> {
+    if !bucket.lock.enabled || !response.status().is_success() {
+        return Ok(response);
+    }
+
+    match operation {
+        // A delete reports the version it removed, which was read before it was removed.
+        Operation::DeleteObject => Ok(with_version_id(response, removed)),
+
+        Operation::GetObject | Operation::HeadObject | Operation::PutObject => {
+            let etag = response
+                .headers()
+                .get(axum::http::header::ETAG)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let id = state
+                .versions
+                .response_version_id(bucket, key, etag.as_deref())
+                .await?;
+            Ok(with_version_id(response, id))
+        }
+
+        Operation::CompleteMultipartUpload => {
+            // The completion's ETag is in the body rather than a header: S3 streams that
+            // document after the status line has already gone out. On a lock-enabled
+            // plaintext bucket the body is already buffered by this point — the lock path
+            // reads it to find the `<Error>` a `200` can carry — and it is bounded by the
+            // document S3 defines, so reading it is the same trick `read_upload_id` uses.
+            let (parts, body) = response.into_parts();
+            let bytes =
+                gateway_proxy::encrypted::origin::collect(body, MAX_COMPLETE_RESPONSE).await?;
+            let etag = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|text| first_element(text, "ETag"));
+            let id = state
+                .versions
+                .response_version_id(bucket, key, etag.as_deref())
+                .await?;
+            Ok(with_version_id(
+                Response::from_parts(parts, Body::from(bytes)),
+                id,
+            ))
+        }
+
+        _ => Ok(response),
+    }
+}
+
+fn with_version_id(mut response: Response, id: Option<String>) -> Response {
+    if let Some(value) = id.and_then(|id| axum::http::HeaderValue::from_str(&id).ok()) {
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_static(HEADER_VERSION_ID),
+            value,
+        );
+    }
+    response
+}
+
+/// The text of the first `<name>` element of a small S3 document.
+fn first_element(text: &str, name: &str) -> Option<String> {
+    let open = text.find(&format!("<{}>", name))? + name.len() + 2;
+    let close = text[open..].find(&format!("</{}>", name))? + open;
+    Some(text[open..close].trim().to_string()).filter(|value: &String| !value.is_empty())
 }
 
 /// Refuse a write or a delete of an object under a retention or a legal hold.
@@ -801,8 +995,6 @@ async fn record_requested_lock(
 /// instead. A client that ignores it gets a success for an object that was never created;
 /// a *gateway* that ignores it records a lock against whatever object is at that key.
 async fn read_completion_outcome(response: Response) -> Result<(bool, Response), GatewayError> {
-    const MAX_COMPLETE_RESPONSE: usize = 64 * 1024;
-
     let (parts, body) = response.into_parts();
     let bytes = gateway_proxy::encrypted::origin::collect(body, MAX_COMPLETE_RESPONSE).await?;
     let completed = !std::str::from_utf8(&bytes).is_ok_and(|text| text.contains("<Error"));
@@ -1097,7 +1289,8 @@ mod tests {
                              <UploadId>{BACKEND_UPLOAD_ID}</UploadId>\
                              </InitiateMultipartUploadResult>"
                         ),
-                    );
+                    )
+                        .into_response();
                 }
                 // The two shapes a lock test needs from a backend it cannot otherwise
                 // steer. A key under `refuse-abort/` answers `404 NoSuchUpload` to an
@@ -1112,7 +1305,8 @@ mod tests {
                         StatusCode::NOT_FOUND,
                         "<?xml version=\"1.0\"?><Error><Code>NoSuchUpload</Code></Error>"
                             .to_string(),
-                    );
+                    )
+                        .into_response();
                 }
                 if req.uri().path().contains("/complete-error/") && query.starts_with("?uploadId") {
                     return (
@@ -1121,9 +1315,94 @@ mod tests {
                          <Message>We encountered an internal error. Please try again.</Message>\
                          </Error>"
                             .to_string(),
-                    );
+                    )
+                        .into_response();
                 }
-                (StatusCode::OK, "engine-ok".to_string())
+                // A completion answers the document S3 answers, ETag included: on a
+                // plaintext bucket that element is the only place the completed object's
+                // ETag appears, and ADR-002 §1.1 mints the version id over it.
+                if req.method() == http::Method::POST && query.starts_with("?uploadId") {
+                    return (
+                        StatusCode::OK,
+                        format!(
+                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                             <CompleteMultipartUploadResult><Bucket>b</Bucket><Key>k</Key>\
+                             <ETag>{COMPLETED_ETAG}</ETag></CompleteMultipartUploadResult>"
+                        ),
+                    )
+                        .into_response();
+                }
+                // Every other success carries an ETag, as a real backend does — the
+                // discriminator a plaintext bucket's version id is minted over.
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::ETAG, BACKEND_ETAG)],
+                    "engine-ok".to_string(),
+                )
+                    .into_response()
+            }
+        }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        FakeEngine {
+            endpoint: format!("http://{}", addr),
+            seen,
+            signers,
+            calls,
+        }
+    }
+
+    /// The same fake backend, answering a `ListObjectsV2` with the keys it is given.
+    ///
+    /// `ListObjectVersions` on a plaintext bucket is a re-rendering of that listing
+    /// (ADR-002, *Consequences*), so a fake that answers `engine-ok` to everything cannot
+    /// witness the projection — only a real `ListBucketResult` can.
+    async fn fake_engine_listing(objects: &[(&str, &str)]) -> FakeEngine {
+        let mut contents = String::new();
+        for (key, etag) in objects {
+            contents.push_str(&format!(
+                "<Contents><Key>{}</Key>\
+                 <LastModified>2026-12-01T10:17:32.000Z</LastModified>\
+                 <ETag>{}</ETag><Size>7</Size></Contents>",
+                urlencoding::encode(key),
+                etag.replace('"', "&quot;")
+            ));
+        }
+        let listing = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <Name>bkt</Name><IsTruncated>false</IsTruncated>\
+             <EncodingType>url</EncodingType>{}</ListBucketResult>",
+            contents
+        );
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let signers = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (s, k, c) = (seen.clone(), signers.clone(), calls.clone());
+
+        let app = Router::new().fallback(any(move |req: Request| {
+            let (s, k, c, listing) = (s.clone(), k.clone(), c.clone(), listing.clone());
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                let query = req
+                    .uri()
+                    .query()
+                    .map(|q| format!("?{q}"))
+                    .unwrap_or_default();
+                s.lock()
+                    .unwrap()
+                    .push(format!("{} {}{}", req.method(), req.uri().path(), query));
+                k.lock().unwrap().push(signer_of(req.headers()));
+                if query.contains("list-type=2") {
+                    return (StatusCode::OK, listing).into_response();
+                }
+                (StatusCode::OK, "engine-ok".to_string()).into_response()
             }
         }));
 
@@ -1244,6 +1523,12 @@ mod tests {
     /// backend's and appears nowhere else.
     const BACKEND_UPLOAD_ID: &str = "backend-upload-7f3c";
 
+    /// The ETag the fake backend reports for an object, and the one it reports for a
+    /// completed multipart upload. A plaintext bucket's version id is minted over it
+    /// (ADR-002 §1.1), so a test can tell "a different object" from "the same one".
+    const BACKEND_ETAG: &str = "\"d41d8cd98f00b204e9800998ecf8427e\"";
+    const COMPLETED_ETAG: &str = "\"3858f62230ac3c915f300c664312c11f-2\"";
+
     /// The gateway with its internal engine and the external bucket's back storage on
     /// two different servers, so a request landing on the wrong one is visible.
     fn state_with_external(
@@ -1278,9 +1563,18 @@ mod tests {
             )),
             locks: Arc::new(InMemoryLockStore::new()),
             index: Arc::new(gateway_proxy::InMemoryObjectIndex::new()),
+            version_ids: test_version_ids(),
             readiness: Arc::new(AlwaysReady),
         })
         .unwrap()
+    }
+
+    /// A fixed version-id key, so a test can assert that two responses agree about an
+    /// object's version rather than only that each carried *some* id.
+    fn test_version_ids() -> Arc<VersionIds> {
+        Arc::new(VersionIds::derive(&gateway_core::MasterKey::from_bytes(
+            [3u8; 32],
+        )))
     }
 
     fn state_with(engine: &FakeEngine, rules: Vec<PolicyRule>) -> AppState {
@@ -1964,32 +2258,342 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn the_versioning_family_still_answers_501_with_the_wording_the_adr_chose() {
-        // SUP-994's surface, until SUP-994. The message is the contract here: a client
-        // that reads "not supported" and one that reads where versioning is set take
-        // different actions.
-        let engine = fake_engine().await;
-        let locks = Arc::new(InMemoryLockStore::new());
+    // ------------------------------------- the single-version surface (ADR-002 §1)
 
-        for (path, query) in [
-            ("/vault", "versioning="),
-            ("/vault", "versions="),
-            (VAULT, "versionId=abc"),
-        ] {
-            let (status, body) = send(
-                state_with_locks(
-                    &engine,
-                    vault_rules(&["lock_read", "lock_write"]),
-                    locks.clone(),
-                ),
-                signed("GET", path, query, "sa-1"),
+    /// The response in full, for the two assertions a body cannot carry: a header, and a
+    /// status on a response with no body at all.
+    async fn send_response(
+        state: AppState,
+        request: Request,
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        let response = router(state).oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    fn version_id_of(headers: &axum::http::HeaderMap) -> Option<String> {
+        headers
+            .get("x-amz-version-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    }
+
+    #[tokio::test]
+    async fn a_lock_bucket_reports_versioning_enabled_and_every_other_bucket_answers_empty() {
+        // The whole reason this exists (ADR-002 §1): AWS requires versioning for Object
+        // Lock, so `object-lock: Enabled` beside `versioning: not enabled` is a
+        // combination no real S3 emits and a backup tool reads as "unprotected". Both
+        // columns are served, because `null` and an empty configuration are what AWS
+        // answers for a never-versioned bucket and are more accurate than the `501` that
+        // preceded them.
+        let engine = fake_engine().await;
+        let state = || state_with(&engine, vault_rules(&[]));
+
+        let (status, body) = send(state(), signed("GET", "/vault", "versioning=", "sa-1")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<Status>Enabled</Status>"), "{body}");
+
+        let (status, body) = send(state(), signed("GET", "/photos", "versioning=", "sa-1")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<VersioningConfiguration"), "{body}");
+        assert!(!body.contains("<Status>"), "{body}");
+
+        // Answered by the gateway: no backend under any of the three modes has versioning
+        // to report, so a request that reached one would be answered by something that
+        // cannot know.
+        assert!(
+            !engine
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|seen| seen.contains("versioning")),
+            "{:?}",
+            engine.seen.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn versioning_is_a_consequence_of_the_lock_flag_and_not_a_client_setting() {
+        let engine = fake_engine().await;
+        let state = || state_with(&engine, vault_rules(&[]));
+        const ENABLED: &str =
+            "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+        const SUSPENDED: &str =
+            "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>";
+
+        // The idempotent `Enabled` is accepted, which is why this verb is served at all:
+        // backup and compliance tools call it to *ensure* versioning before they configure
+        // locking, and refusing the state the bucket is already in would fail them.
+        let (status, _) = send(
+            state(),
+            signed_with("PUT", "/vault", "versioning=", "sa-1", &[], ENABLED),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = send(
+            state(),
+            signed_with("PUT", "/vault", "versioning=", "sa-1", &[], SUSPENDED),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error_code(&body), "InvalidBucketState");
+
+        // On a bucket without locking there is no state to ask for, so the answer names
+        // where versioning *is* set rather than saying "not supported": a client that
+        // reads the two takes different actions.
+        for body in [ENABLED, SUSPENDED] {
+            let (status, answer) = send(
+                state(),
+                signed_with("PUT", "/photos", "versioning=", "sa-1", &[], body),
             )
             .await;
-            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{path}?{query}");
-            assert_eq!(error_code(&body), "NotImplemented");
-            assert!(body.contains("control plane"), "{path}?{query}: {body}");
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+            assert_eq!(error_code(&answer), "NotImplemented");
+            assert!(answer.contains("control plane"), "{answer}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_versioning_verbs_are_authorized_as_the_verbs_that_report_on_a_bucket() {
+        // ADR-002 §2: `list` for the two reads, plain `write` for the `PUT`. A caller
+        // holding neither is refused, and `lock_read` buys nothing here — which is the
+        // point of them not being lock actions.
+        let engine = fake_engine().await;
+        let lock_only: Vec<PolicyRule> = ["lock_read", "lock_write", "lock_bypass"]
+            .iter()
+            .map(|action| PolicyRule::allow("sa-1", "/s3/bkt-5/**", action))
+            .collect();
+
+        for (method, query) in [
+            ("GET", "versioning="),
+            ("GET", "versions="),
+            ("PUT", "versioning="),
+        ] {
+            let (status, body) = send(
+                state_with(&engine, lock_only.clone()),
+                signed_with(method, "/vault", query, "sa-1", &[], ""),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} ?{query}");
+            assert_eq!(error_code(&body), "AccessDenied");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_of_versions_reports_one_version_per_key_from_the_backends_own_listing() {
+        // The plaintext projection: the backend answers `ListObjectsV2` and the gateway
+        // re-renders it as one `<Version>` per key. Not a second source of truth, and not
+        // a lookup per key — the ETag the listing already carries is the discriminator.
+        let engine =
+            fake_engine_listing(&[("2026/a.jpg", "\"etag-a\""), ("2026/b.jpg", "\"etag-b\"")])
+                .await;
+        let (status, body) = send(
+            state_with(&engine, vault_rules(&[])),
+            signed("GET", "/vault", "versions=", "sa-1"),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("<ListVersionsResult"), "{body}");
+        assert_eq!(body.matches("<Version>").count(), 2, "{body}");
+        assert_eq!(
+            body.matches("<IsLatest>true</IsLatest>").count(),
+            2,
+            "{body}"
+        );
+        assert!(body.contains("<Key>2026/a.jpg</Key>"), "{body}");
+        assert!(body.contains("<ETag>&quot;etag-a&quot;</ETag>"), "{body}");
+        // D1: there is one version of a key, so there is nothing a marker could hide.
+        assert!(!body.contains("DeleteMarker"), "{body}");
+        // The listing the gateway asked the backend for is a `ListObjectsV2`, not a
+        // `?versions` the backend has no answer for.
+        assert!(
+            engine
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|seen| seen.contains("list-type=2")),
+            "{:?}",
+            engine.seen.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bucket_without_locking_lists_its_objects_with_a_null_version() {
+        // AWS's answer for an object in a never-versioned bucket, and the only id such a
+        // bucket accepts back.
+        let engine = fake_engine_listing(&[("a.jpg", "\"etag-a\"")]).await;
+        let (status, body) = send(
+            state_with(&engine, vault_rules(&[])),
+            signed("GET", "/photos", "versions=", "sa-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("<VersionId>null</VersionId>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_version_id_has_to_name_the_current_version_and_never_reaches_a_backend() {
+        let engine = fake_engine().await;
+        let state = || state_with(&engine, vault_rules(&["lock_read", "lock_write"]));
+
+        // The id a read reports is the id a read accepts: cache it, re-GET by it.
+        let (status, headers, _) = send_response(state(), signed("GET", VAULT, "", "sa-1")).await;
+        assert_eq!(status, StatusCode::OK);
+        let current = version_id_of(&headers).expect("a lock bucket reports its version");
+
+        for (method, query) in [
+            ("GET", format!("versionId={current}")),
+            ("HEAD", format!("versionId={current}")),
+        ] {
+            let (status, body) = send(state(), signed(method, VAULT, &query, "sa-1")).await;
+            assert_eq!(status, StatusCode::OK, "{method} ?{query}: {body}");
+        }
+
+        // Anything else is `404 NoSuchVersion`, including `null` — which is reserved for
+        // the unversioned presentation and so names nothing on a lock-enabled bucket.
+        // A well-shaped id from another deployment, the reserved literal, and a
+        // truncation of the real one: none of them names the current version.
+        let truncated = &current[..current.len() - 1];
+        for id in ["r9Qh2v1pL0sYc8KmTbN4wXeZ", "null", truncated] {
+            let (status, body) = send(
+                state(),
+                signed("GET", VAULT, &format!("versionId={id}"), "sa-1"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "?versionId={id}");
+            assert_eq!(error_code(&body), "NoSuchVersion");
+        }
+
+        // And the id this gateway minted is never handed to a backend that has never
+        // heard of it — a backend with versioning off refuses it outright.
+        assert!(
+            !engine
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|seen| seen.contains("versionId")),
+            "{:?}",
+            engine.seen.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_version_id_on_a_bucket_without_locking_is_null_and_nothing_else() {
+        let engine = fake_engine().await;
+        let state = || state_with(&engine, vault_rules(&[]));
+
+        let (status, _) = send(
+            state(),
+            signed("GET", "/photos/a.jpg", "versionId=null", "sa-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = send(
+            state(),
+            signed("GET", "/photos/a.jpg", "versionId=abc", "sa-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error_code(&body), "NoSuchVersion");
+    }
+
+    #[tokio::test]
+    async fn a_version_id_qualifies_the_retention_verbs_too() {
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let state = || {
+            state_with_locks(
+                &engine,
+                vault_rules(&["lock_read", "lock_write"]),
+                locks.clone(),
+            )
+        };
+
+        let (_, headers, _) = send_response(state(), signed("GET", VAULT, "", "sa-1")).await;
+        let current = version_id_of(&headers).unwrap();
+
+        let (status, _) = send(
+            state(),
+            signed_with(
+                "PUT",
+                VAULT,
+                &format!("retention=&versionId={current}"),
+                "sa-1",
+                &[],
+                &retention_body("GOVERNANCE", &soon()),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = send(
+            state(),
+            signed("GET", VAULT, "retention=&versionId=not-the-one", "sa-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error_code(&body), "NoSuchVersion");
+    }
+
+    #[tokio::test]
+    async fn every_response_that_names_an_object_of_a_lock_bucket_reports_its_version() {
+        // ADR-002 §5, including the one that has to be read *before* the operation: a
+        // delete reports the version it removed, and afterwards there is nothing left to
+        // mint it from.
+        let engine = fake_engine().await;
+        let state = || state_with(&engine, vault_rules(&[]));
+
+        let (_, read, _) = send_response(state(), signed("GET", VAULT, "", "sa-1")).await;
+        let current = version_id_of(&read).expect("GetObject");
+
+        for method in ["HEAD", "PUT", "DELETE"] {
+            let (status, headers, _) = send_response(
+                state(),
+                signed_with(method, VAULT, "", "sa-1", &[], "bytes"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{method}");
+            assert_eq!(
+                version_id_of(&headers).as_deref(),
+                Some(current.as_str()),
+                "{method} should report the version of the bytes it was about"
+            );
+        }
+
+        // A delete marker is never reported, because this product has none (§1.2).
+        let (_, headers, _) = send_response(state(), signed("DELETE", VAULT, "", "sa-1")).await;
+        assert!(headers.get("x-amz-delete-marker").is_none());
+
+        // And a bucket without locking reports nothing, which is AWS's answer for an
+        // unversioned bucket: a client that sees no header has learnt the truth.
+        let (_, headers, _) =
+            send_response(state(), signed("GET", "/photos/a.jpg", "", "sa-1")).await;
+        assert!(version_id_of(&headers).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_completion_reports_the_version_of_the_object_it_created() {
+        // The one response whose discriminator is in the body rather than a header: S3
+        // streams the completion document after the status line, so the ETag the version
+        // id is minted over arrives there.
+        let engine = fake_engine().await;
+        let state = state_with(&engine, vault_rules(&[]));
+        let (status, headers, body) = send_response(
+            state,
+            signed_with("POST", VAULT, "uploadId=u", "sa-1", &[], ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("<CompleteMultipartUploadResult"), "{body}");
+        assert!(version_id_of(&headers).is_some(), "{headers:?}");
     }
 
     #[tokio::test]
@@ -2905,10 +3509,12 @@ mod tests {
 
     #[tokio::test]
     async fn an_operation_outside_the_v1_subset_never_reaches_the_engine() {
+        // `?lifecycle` rather than `?versioning`: since ADR-002 §1 the versioning family
+        // is *inside* the subset, so it no longer witnesses this claim.
         let engine = fake_engine().await;
         let (status, body) = send(
             granted(&engine),
-            signed("PUT", "/photos", "versioning=", "sa-1"),
+            signed("PUT", "/photos", "lifecycle=", "sa-1"),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
@@ -3105,6 +3711,7 @@ mod tests {
             )),
             locks: Arc::new(InMemoryLockStore::new()),
             index: Arc::new(gateway_proxy::InMemoryObjectIndex::new()),
+            version_ids: test_version_ids(),
             readiness: Arc::new(AlwaysReady),
         })
         .unwrap()

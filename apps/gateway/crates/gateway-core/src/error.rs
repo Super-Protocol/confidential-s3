@@ -101,6 +101,14 @@ pub enum GatewayError {
     #[error("the object has no object lock configuration")]
     NoSuchObjectLockConfiguration,
 
+    /// A `?versionId=` that does not name the object's current version (ADR-002 §1).
+    ///
+    /// There is exactly one version of a key here, so "not the current one" is the whole
+    /// of what a client can get wrong. Carries no detail: the id it sent is the id it
+    /// already has.
+    #[error("the specified version does not exist")]
+    NoSuchVersion,
+
     /// The object was written and the Object Lock it was to carry could not be recorded.
     ///
     /// A `5xx` and not a `403`, because by the time this can happen the bytes have already
@@ -255,6 +263,11 @@ impl GatewayError {
                 StatusCode::NOT_FOUND,
                 "ObjectLockConfigurationNotFoundError",
                 "Object Lock configuration does not exist for this bucket".into(),
+            ),
+            GatewayError::NoSuchVersion => (
+                StatusCode::NOT_FOUND,
+                "NoSuchVersion",
+                crate::versioning::NO_SUCH_VERSION.to_string(),
             ),
             GatewayError::NoSuchObjectLockConfiguration => (
                 StatusCode::NOT_FOUND,

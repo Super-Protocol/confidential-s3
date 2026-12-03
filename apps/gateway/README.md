@@ -182,15 +182,70 @@ kept so client expectations hold.
 | `PUT /{bucket}/{key}?retention` | `lock_write` (+ `lock_bypass` to relax) |
 | `GET /{bucket}/{key}?legal-hold` | `lock_read` |
 | `PUT /{bucket}/{key}?legal-hold` | `lock_write` |
+| `GET /{bucket}?versioning` | `list` |
+| `PUT /{bucket}?versioning` | `write` |
+| `GET /{bucket}?versions` | `list` |
 
 `x-amz-object-lock-mode`, `-retain-until-date` and `-legal-hold` are honoured on
 `PutObject` and `CreateMultipartUpload`, need `lock_write` **in addition to** `write`, and
 are **never forwarded to a backend** — forwarding them to a real AWS bucket with Object
 Lock on would create a lock in that backend's ledger which this deployment never recorded,
 cannot report and cannot lift. They come back on `GetObject`/`HeadObject` only to a caller
-holding `lock_read`. The versioning family (`?versioning`, `?versions`, `?versionId`) still
-answers `501`, with a message naming where versioning is set; the compatibility surface is
-SUP-994.
+holding `lock_read`.
+
+#### The single-version presentation
+
+A lock-enabled bucket answers as **a versioned bucket holding exactly one version per key**
+(ADR-002 §1). This is not decoration: AWS defines Object Lock on versions and requires
+versioning on the bucket, MinIO turns it on implicitly, and `mc`, backup software and
+compliance scanners all read `GetBucketVersioning` first — so `object-lock: Enabled` beside
+`versioning: not enabled` is a combination no real S3 emits, and a tool that sees it
+concludes the bucket is unprotected or refuses to configure locking at all.
+
+| Surface | A lock-enabled bucket | Any other bucket |
+| --- | --- | --- |
+| `GET /{bucket}?versioning` | `<Status>Enabled</Status>` | empty `<VersioningConfiguration/>` |
+| `GET /{bucket}?versions` | one `<Version>` per key, `IsLatest: true` | the same, `VersionId: null` |
+| `x-amz-version-id` on a response | the object's id | absent |
+| `?versionId=` on an object verb | accepted for the current version | accepted for `null` |
+| `<DeleteMarker>` / `x-amz-delete-marker` | never emitted | never emitted |
+
+**Both reads are served on every bucket**, not only on lock-enabled ones: an empty
+configuration and a `VersionId` of `null` are exactly what AWS returns for a bucket where
+versioning was never enabled, so answering them is strictly more accurate than the `501`
+that preceded them — and it is the only thing this feature changes for a deployment where
+no bucket has locking on.
+
+`PUT /{bucket}?versioning` is the one member of the family not served as AWS serves it,
+because versioning here follows the bucket's lock flag rather than a client's request:
+`Enabled` on a lock bucket is a `200` no-op (backup tools call it to *ensure* versioning
+before configuring locking, and refusing the state the bucket is already in would fail them
+for no reason), `Suspended` on a lock bucket is `409 InvalidBucketState`, and anything on a
+bucket without locking is `501` naming the control plane.
+
+A `VersionId` is an opaque 32-character keyed MAC over what identifies the stored bytes —
+the `backend_key` on an `external_encrypted` bucket, the ETag on the two plaintext modes —
+under an HKDF subkey of the app master key. Its first character is always alphanumeric,
+which is deliberate: base64url starts about one id in sixty-four with `-`, and every
+command-line client reads that as the start of a flag. Two properties are the contract and the formula
+is not: **a version id never addresses different bytes than it did when it was minted** (so
+after an overwrite the old one answers `404 NoSuchVersion`), and it is **opaque** — clients
+must not parse it, and `null` is reserved for the unversioned presentation. It is never
+forwarded to a backend, which has never heard of it.
+
+`ListObjectVersions` is a re-rendering of a listing the gateway already obtains — the
+backend's `ListObjectsV2` for `internal` and `external`, the object index for
+`external_encrypted` — so it costs no per-key lookup. Its pagination is S3's versioned kind
+rather than an opaque token: `key-marker` resumes after a key, `version-id-marker` is
+accepted and means the same position (a key has one version), and a `NextKeyMarker` that is
+a `CommonPrefix` resumes *past* that whole run.
+
+`?versionId=` costs one backend `HEAD` on a plaintext bucket, because validating it needs
+the object's ETag — paid only by a request that names a version. One exception is written
+down rather than discovered: **a `DeleteObjects` entry's `<VersionId>` is accepted and not
+validated.** Checking one would need the object's ETag per key, and the batch is still
+forwarded whole rather than decided per key; SUP-993 is what makes `DeleteObjects` a per-key
+decision on every mode, and the check belongs with it.
 
 #### A race this does not close, on `internal` and `external`
 

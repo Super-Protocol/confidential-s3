@@ -346,11 +346,20 @@ fn headers_to_preserve(headers: &http::HeaderMap, decoded: bool) -> Vec<(String,
     out
 }
 
-/// Strip S3 presigned-URL query parameters.
+/// Strip the query parameters that must not reach the backend.
 ///
-/// A proxied presigned URL still carries `X-Amz-Algorithm`, `X-Amz-Credential`,
-/// `X-Amz-Signature` and friends. We re-sign with header auth, and a backend that sees
-/// both forms answers "multiple authentication types".
+/// Two kinds, for two reasons:
+///
+/// - **Presigned-URL parameters.** A proxied presigned URL still carries
+///   `X-Amz-Algorithm`, `X-Amz-Credential`, `X-Amz-Signature` and friends. We re-sign with
+///   header auth, and a backend that sees both forms answers "multiple authentication
+///   types".
+/// - **`versionId`.** ADR-002 §1: the version id is this gateway's, minted over what
+///   identifies the stored bytes, and the pipeline has already checked that it names the
+///   object's current version. Forwarding it would hand a backend an id from a namespace
+///   it has never heard of — refused outright by a backend with versioning off, and on an
+///   `external` bucket over a real versioned S3 it would address a version of *that*
+///   bucket's history, which this deployment neither records nor reports.
 fn strip_presigned_query_params(query: &str) -> String {
     if query.is_empty() {
         return String::new();
@@ -360,7 +369,7 @@ fn strip_presigned_query_params(query: &str) -> String {
         .split('&')
         .filter(|pair| {
             let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
-            !key.starts_with("x-amz-") && key != "x-id"
+            !key.starts_with("x-amz-") && key != "x-id" && key != "versionid"
         })
         .collect::<Vec<_>>()
         .join("&")
@@ -400,6 +409,22 @@ mod tests {
         assert_eq!(
             strip_presigned_query_params("x-amz-signature=sig&list-type=2"),
             "list-type=2"
+        );
+    }
+
+    #[test]
+    fn a_version_id_is_this_gateways_and_never_reaches_a_backend() {
+        // ADR-002 §1: the id is minted over what identifies the stored bytes here, and
+        // the pipeline has already checked it names the current version. A backend with
+        // versioning off refuses it outright, and a real versioned S3 would read it as a
+        // version of its own history — one this deployment neither records nor reports.
+        assert_eq!(
+            strip_presigned_query_params("versionId=r9Qh2v1pL0sYc8KmTbN4wXeZ"),
+            ""
+        );
+        assert_eq!(
+            strip_presigned_query_params("versionId=abc&partNumber=2"),
+            "partNumber=2"
         );
     }
 
