@@ -347,4 +347,72 @@ mod tests {
             );
         }
     }
+
+    /// Feed `body` through a trailer digest in pieces of `piece` bytes, and check the
+    /// trailing headers `trailers` against it.
+    fn streamed(
+        announced: &str,
+        body: &[u8],
+        piece: usize,
+        trailers: &[(&str, &str)],
+    ) -> Result<(), GatewayError> {
+        let mut digests = TrailerDigests::announced(&headers(&[("x-amz-trailer", announced)]));
+        for slice in body.chunks(piece.max(1)) {
+            digests.update(slice);
+        }
+        digests.verify(
+            &trailers
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn a_streamed_digest_agrees_with_the_buffered_one_whatever_the_frame_sizes() {
+        // The two paths share `Running`, and this is what holds them to the same answer:
+        // a trailing checksum is only worth checking if the value it is compared against
+        // is the one the client would have computed over the whole payload.
+        for algorithm in ["crc32", "crc32c", "crc64nvme", "sha1", "sha256"] {
+            let name = format!("x-amz-checksum-{algorithm}");
+            let correct = checksum_of(algorithm, BODY).expect(algorithm);
+
+            for piece in [1usize, 7, BODY.len(), 4096] {
+                assert!(
+                    streamed(&name, BODY, piece, &[(&name, &correct)]).is_ok(),
+                    "{algorithm} in pieces of {piece}: a correct checksum was refused"
+                );
+            }
+
+            let wrong = checksum_of(algorithm, b"other bytes").expect(algorithm);
+            assert!(
+                matches!(
+                    streamed(&name, BODY, 7, &[(&name, &wrong)]),
+                    Err(GatewayError::BadDigest)
+                ),
+                "{algorithm}: a wrong checksum was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_trailer_is_required_of_nobody_and_invented_by_nobody() {
+        let name = "x-amz-checksum-crc32";
+        let correct = checksum_of("crc32", BODY).unwrap();
+
+        // Announced and never sent: nothing required the caller to send it.
+        assert!(streamed(name, BODY, 7, &[]).is_ok());
+        // Sent unannounced: no digest was prepared, so there is nothing to compare it
+        // with — and `x-amz-trailer` is signed, so the body has contradicted itself.
+        assert!(matches!(
+            streamed("", BODY, 7, &[(name, &correct)]),
+            Err(GatewayError::InvalidRequest(_))
+        ));
+        // Unannounced, and not an algorithm this API defines: ignored, as in the
+        // buffered path.
+        assert!(streamed("", BODY, 7, &[("x-amz-checksum-whirlpool", "whatever")]).is_ok());
+        // A trailing header that is not a checksum at all is none of this code's
+        // business.
+        assert!(streamed(name, BODY, 7, &[("x-amz-meta-note", "hello")]).is_ok());
+    }
 }

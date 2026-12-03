@@ -16,7 +16,8 @@
  */
 
 import { execFile } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -80,6 +81,15 @@ const PAYLOAD_TEXT = 'cli bytes';
 const payload = join(mkdtempSync(join(tmpdir(), 'cs3-cli-')), 'payload.txt');
 writeFileSync(payload, PAYLOAD_TEXT);
 
+/**
+ * A file past the AWS CLI's 8 MiB multipart threshold, so `aws s3 cp` takes the
+ * `CreateMultipartUpload` / `UploadPart` / `CompleteMultipartUpload` route rather than a
+ * single `PutObject` (SUP-999). Pseudo-random rather than zeroes, so a truncated or
+ * reordered part cannot compare equal by accident.
+ */
+const bigPayload = join(mkdtempSync(join(tmpdir(), 'cs3-cli-big-src-')), 'big.bin');
+writeFileSync(bigPayload, randomBytes(12 * 1024 * 1024));
+
 /** A throwaway config directory, so `mc` never reads or writes the user's own aliases. */
 const mcConfigDir = process.env.E2E_MC_CONFIG_DIR ?? mkdtempSync(join(tmpdir(), 'cs3-mc-'));
 const ALIAS = 'cs3';
@@ -118,12 +128,33 @@ describeCli('the AWS CLI with nothing configured', () => {
       expect(readFileSync(readBack, 'utf8')).toBe(PAYLOAD_TEXT);
     });
 
+    it('aws s3 cp round-trips a file past the multipart threshold', async () => {
+      // The CLI switches to multipart above 8 MiB, and real customer data is over that.
+      // Three more things carry the checksum intent there: `CreateMultipartUpload`
+      // announces the algorithm (`CRC64NVME`, which Garage does not know — it knows
+      // CRC32, CRC32C, SHA1 and SHA256), every `UploadPart` sends that part's checksum in
+      // a trailer, and `CompleteMultipartUpload` restates them in the part list. The
+      // gateway answers all three itself, so the backend's own set of algorithms does not
+      // decide which uploads work.
+      const key = `cli-default/${bucket}-multipart.bin`;
+      await awsS3('cp', bigPayload, `s3://${bucket}/${key}`);
+
+      const readBack = join(mkdtempSync(join(tmpdir(), 'cs3-cli-big-')), 'big.bin');
+      await awsS3('cp', `s3://${bucket}/${key}`, readBack);
+      // Byte for byte, because a reassembled multipart object is exactly where a
+      // mishandled part boundary would show up.
+      expect(readFileSync(readBack).equals(readFileSync(bigPayload))).toBe(true);
+    });
+
     it('aws s3 sync uploads a whole directory', async () => {
       // `sync` is the command that uploads many objects in one go, each one framed the
       // same way — and the one a customer reaches for first with real data.
       const source = mkdtempSync(join(tmpdir(), 'cs3-cli-sync-'));
       writeFileSync(join(source, 'one.txt'), 'first');
       writeFileSync(join(source, 'two.txt'), 'second');
+      // One file over the multipart threshold, so `sync` exercises both upload shapes in
+      // the one command a customer actually runs over a directory of real data.
+      copyFileSync(bigPayload, join(source, 'big.bin'));
 
       const prefix = `cli-sync/${bucket}`;
       await awsS3('sync', source, `s3://${bucket}/${prefix}`);
@@ -131,6 +162,7 @@ describeCli('the AWS CLI with nothing configured', () => {
       const listed = await awsS3('ls', '--recursive', `s3://${bucket}/${prefix}/`);
       expect(listed).toContain('one.txt');
       expect(listed).toContain('two.txt');
+      expect(listed).toContain('big.bin');
     });
   });
 });

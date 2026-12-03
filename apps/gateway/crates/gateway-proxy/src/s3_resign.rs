@@ -32,6 +32,31 @@ use crate::checksum::TrailerDigests;
 use crate::chunked_body::{decode_chunked_body, verified_empty_body, VerificationOutcome};
 use crate::forwarder::forward_streaming;
 
+/// The `x-amz-checksum-*` headers that are not a checksum *value*, and so are not
+/// forwarded by the open-ended rule in [`headers_to_preserve`].
+///
+/// `-algorithm` names an algorithm and `-type` says whether a multipart object's checksum
+/// is composite or full-object. Neither carries a digest: both ask the backend to
+/// *compute and manage* checksums, which is a job this gateway has taken on — it verifies
+/// a trailing checksum against the payload and drops it, because the value arrives after
+/// the outbound headers are gone (SUP-999). A backend that was never given a part
+/// checksum must not be asked to check one.
+///
+/// It is also what made `aws s3 cp` fail on a file over 8 MiB: the AWS CLI v2 announces
+/// `x-amz-checksum-algorithm: CRC64NVME` on `CreateMultipartUpload`, and Garage — which
+/// knows CRC32, CRC32C, SHA1 and SHA256 — answers `InvalidRequest: invalid checksum
+/// algorithm`. Forwarding an algorithm name means the backend's own set of algorithms
+/// decides which uploads work, which is exactly the coupling the gateway otherwise avoids.
+/// The matching half of this is [`crate::multipart`], which takes the restated part
+/// checksums out of the completion: having removed the algorithm, the gateway must not
+/// then ask the backend to confirm checksums it was never given.
+///
+/// **`x-amz-checksum-mode` is deliberately not here.** It asks a `GET` or `HEAD` to
+/// *report* a checksum the backend already holds, which costs nothing and loses nothing:
+/// a backend with no checksum stored simply returns none. Only the two directives that
+/// hand the backend a job belong in this list.
+const CHECKSUM_DIRECTIVES: &[&str] = &["x-amz-checksum-algorithm", "x-amz-checksum-type"];
+
 /// Headers that must survive re-signing because they change how the backend decodes the
 /// payload or validates it. Anything else the client sent is dropped: it was signed
 /// against our signature, not the backend's.
@@ -352,10 +377,12 @@ fn headers_to_preserve(headers: &http::HeaderMap, decoded: bool) -> Vec<(String,
         }
     }
 
-    // Checksum headers are open-ended (`x-amz-checksum-crc32`, `-sha256`, …).
+    // Checksum *values* are open-ended (`x-amz-checksum-crc32`, `-sha256`, …) and are
+    // the backend's to record. The two directives that merely name an algorithm are
+    // not: see `CHECKSUM_DIRECTIVES`.
     for (name, value) in headers.iter() {
         let name = name.as_str().to_ascii_lowercase();
-        if name.starts_with("x-amz-checksum-") {
+        if name.starts_with("x-amz-checksum-") && !CHECKSUM_DIRECTIVES.contains(&name.as_str()) {
             if let Ok(value) = value.to_str() {
                 out.push((name, value.to_string()));
             }
@@ -516,6 +543,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_checksum_directive_is_not_forwarded_but_a_checksum_value_is() {
+        // SUP-999. `aws s3 cp` of a file over 8 MiB announces
+        // `x-amz-checksum-algorithm: CRC64NVME` on CreateMultipartUpload, and Garage —
+        // which knows CRC32, CRC32C, SHA1 and SHA256 — refuses the request over it. The
+        // gateway verifies each part's checksum itself, so the backend is never asked to.
+        let headers = http::Request::builder()
+            .header("x-amz-checksum-algorithm", "CRC64NVME")
+            .header("x-amz-checksum-type", "FULL_OBJECT")
+            .header("x-amz-checksum-crc32", "rfPzYw==")
+            .header("x-amz-checksum-mode", "ENABLED")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0
+            .headers;
+
+        let names: Vec<String> = headers_to_preserve(&headers, false)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+
+        assert!(!names.iter().any(|n| n == "x-amz-checksum-algorithm"));
+        assert!(!names.iter().any(|n| n == "x-amz-checksum-type"));
+        // A digest the client computed is still the backend's to record…
+        assert!(names.iter().any(|n| n == "x-amz-checksum-crc32"));
+        // …and asking a read to report one the backend already holds costs nothing.
+        assert!(names.iter().any(|n| n == "x-amz-checksum-mode"));
     }
 
     #[test]

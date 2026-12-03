@@ -518,6 +518,34 @@ Three consequences worth knowing, on the re-sign path:
   a `Content-Length` for the decoded body, and the only alternative to the caller's own
   declared number is buffering the object to count it.
 
+#### Multipart checksums
+
+Above 8 MiB the AWS CLI uploads as a multipart, and three requests carry the same checksum
+intent. The gateway answers all three itself, so **no backend is ever asked to manage a
+multipart checksum**:
+
+| Request | What the client asks for | What the gateway does |
+| --- | --- | --- |
+| `CreateMultipartUpload` | `x-amz-checksum-algorithm` (`CRC64NVME`, for a current CLI), sometimes `x-amz-checksum-type` | drops both before re-signing |
+| `UploadPart` | the part's checksum in an `aws-chunked` trailer | verifies it against that part's bytes, then drops it — as a single `PutObject`'s is |
+| `CompleteMultipartUpload` | each part's checksum restated in the part list | re-emits the document without them |
+
+The `UploadPart` trailer is the check that actually covers the data; the other two are the
+client asking the backend to keep a ledger of checksums. Forwarding the algorithm made the
+*backend's* set of algorithms decide which uploads work — Garage knows CRC32, CRC32C, SHA1
+and SHA256 and answers `InvalidRequest: invalid checksum algorithm` to CRC64NVME, so
+`aws s3 cp` of any real-sized file failed on every `internal` bucket (SUP-999). And having
+removed the algorithm, the gateway must also remove the restated part checksums: leaving
+them in hands the backend two requests that disagree, which Garage happens to ignore and a
+real AWS S3 behind an `external` bucket would not.
+
+The completion the backend receives is therefore one the gateway wrote, through the emitter
+the encrypted path already used — `gateway_proxy::encrypted::xml::complete_request` — so
+neither data path can start sending a part checksum without the other noticing. One
+consequence: a completion document the gateway cannot read is `MalformedXML` from the
+gateway rather than from the backend, which is the answer S3 gives and the answer an
+encrypted bucket already gave.
+
 Verification is streaming: a chunk's bytes leave before that chunk's signature has been
 checked. What keeps that safe is the **held-back byte** — until the chain has verified to
 its end, the gateway keeps one decoded byte to itself, so what leaves stays one byte short

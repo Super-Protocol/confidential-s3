@@ -655,16 +655,11 @@ impl EncryptedGateway {
             chosen.push(found.clone());
         }
 
-        let mut completion =
-            String::from(r#"<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload>"#);
-        for part in &chosen {
-            completion.push_str(&format!(
-                "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
-                part.part_number,
-                gateway_core::xml::escape(&part.backend_etag)
-            ));
-        }
-        completion.push_str("</CompleteMultipartUpload>");
+        let completion = xml::complete_request(
+            chosen
+                .iter()
+                .map(|part| (part.part_number, part.backend_etag.as_str())),
+        );
 
         send_ok(
             ctx.backend,

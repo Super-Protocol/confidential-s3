@@ -411,6 +411,27 @@ pub struct CompletedPart {
     pub etag: String,
 }
 
+/// A `CompleteMultipartUpload` **request** body, carrying nothing but the parts.
+///
+/// Both data paths send one of these to a backend and neither sends a checksum with it:
+/// the encrypted path replays the ETags *it* was given for the sealed parts, and the
+/// re-sign path re-emits the client's own document without the per-part checksums it is
+/// not forwarding (SUP-999). One emitter, so "no part checksum reaches a backend" is one
+/// fact about this deployment rather than two implementations that happen to agree.
+pub fn complete_request<'p>(parts: impl IntoIterator<Item = (u32, &'p str)>) -> String {
+    let mut out = String::from(XML_DECL);
+    out.push_str("<CompleteMultipartUpload>");
+    for (part_number, etag) in parts {
+        out.push_str("<Part><PartNumber>");
+        out.push_str(&part_number.to_string());
+        out.push_str("</PartNumber><ETag>");
+        out.push_str(&escape(etag));
+        out.push_str("</ETag></Part>");
+    }
+    out.push_str("</CompleteMultipartUpload>");
+    out
+}
+
 /// Parse a `CompleteMultipartUpload` body.
 pub fn parse_complete_request(body: &[u8]) -> Result<Vec<CompletedPart>, GatewayError> {
     let mut parts = Vec::new();
