@@ -1,7 +1,8 @@
 # ADR-002: Object Lock — the client-facing contract
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-03
+- Accepted: 2026-12-03 (PR #19)
 - Deciders: anthrax63 (product), CTO agent (architecture)
 - Amends: [ADR-001](ADR-001-architecture.md) §6
 - Implemented by: SUP-990 stage 2 (gateway + control plane), stage 3 (console, listing, docs)
@@ -398,9 +399,18 @@ at which a hold expires by itself.
 | `GetObject`, `HeadObject`, `ListObjectsV2` | unaffected — a lock restricts writes, never reads |
 
 `CreateMultipartUpload` and `CompleteMultipartUpload` are both checked: the first fails
-fast before megabytes are uploaded, and the second is authoritative, because a lock may be
-set while an upload is in flight. `AbortMultipartUpload` is never refused — it destroys
-nothing but the caller's own unfinished parts.
+fast before megabytes are uploaded, and the second catches a lock set while the upload was
+in flight. `AbortMultipartUpload` is never refused — it destroys nothing but the caller's
+own unfinished parts.
+
+`CompleteMultipartUpload`'s check is the last one, not an atomic one. A lock that lands in
+the window between any write's check and that write reaching the backend does not protect
+that write, so the object it ends up protecting can be content the lock-setter never saw.
+Closing the window needs a commit point the gateway owns, which it has only for
+`external_encrypted` (the index upsert). SUP-992 owns the resolution: atomic there,
+narrowed and documented for `internal` and `external`. A client-visible consequence either
+way — *set the lock, then verify what it protects* is the only sequence that is safe
+against a concurrent writer, and the console should not imply otherwise.
 
 The two retention modes differ only in what can relax them:
 
