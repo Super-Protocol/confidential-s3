@@ -134,10 +134,10 @@ describe('ListBuckets', () => {
         EXTERNAL.adopted.name,
         EXTERNAL.outsourced.name,
         EXTERNAL.sealed.name,
-        // The lock-enabled external pair, one per mode, that the enforcement suite runs
-        // against (ADR-002 §9).
-        EXTERNAL['outsourced-vault'].name,
-        EXTERNAL['sealed-vault'].name,
+        // The lock-enabled external buckets: the lock and versioning suites run over one
+        // bucket per mode (ADR-002 §9), and they are ordinary buckets here.
+        EXTERNAL['vault-external'].name,
+        EXTERNAL['vault-sealed'].name,
       ].sort(),
     );
     // `ungranted` is in the workspace but granted to nobody.
@@ -149,7 +149,15 @@ describe('ListBuckets', () => {
     // `salt-readonly` holds read/list on `photos` and `outsourced`, and read/write/list on
     // `vault` — but no lock action on any of them, which is what makes it the control for
     // the Object Lock refusals.
-    expect(listed.Buckets?.map((b) => b.Name).sort()).toEqual([EXTERNAL.outsourced.name, 'photos', 'vault'].sort());
+    expect(listed.Buckets?.map((b) => b.Name).sort()).toEqual(
+      [
+        EXTERNAL.outsourced.name,
+        'photos',
+        'vault',
+        EXTERNAL['vault-external'].name,
+        EXTERNAL['vault-sealed'].name,
+      ].sort(),
+    );
   });
 
   it('returns an empty listing rather than an error for a credential with no grants', async () => {

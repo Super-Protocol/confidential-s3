@@ -717,10 +717,14 @@ dependencies = [
  "aes-gcm",
  "axum",
  "base64",
+ "hkdf",
+ "hmac",
  "http",
  "quick-xml",
  "serde_json",
+ "sha2",
  "thiserror 2.0.20",
+ "urlencoding",
 ]
 
 [[package]]

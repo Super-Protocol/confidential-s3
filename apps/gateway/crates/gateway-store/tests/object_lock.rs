@@ -775,7 +775,7 @@ async fn a_delete_runs_its_protection_test_and_its_delete_as_one_transaction() {
     // Unlocked: deleted, reporting the ciphertext to clean up.
     assert_eq!(
         store
-            .delete_object_if_unlocked(&bucket, key, Bypass::default(), now())
+            .delete_object_if_unlocked(&bucket, key, None, Bypass::default(), now())
             .await
             .unwrap(),
         IndexedDelete::Deleted(Some("__swarm_encrypted/bytes".into()))
@@ -783,7 +783,7 @@ async fn a_delete_runs_its_protection_test_and_its_delete_as_one_transaction() {
     // Idempotent, as S3's DeleteObject is.
     assert_eq!(
         store
-            .delete_object_if_unlocked(&bucket, key, Bypass::default(), now())
+            .delete_object_if_unlocked(&bucket, key, None, Bypass::default(), now())
             .await
             .unwrap(),
         IndexedDelete::Deleted(None)
@@ -808,7 +808,7 @@ async fn a_delete_runs_its_protection_test_and_its_delete_as_one_transaction() {
         .unwrap());
     assert_eq!(
         store
-            .delete_object_if_unlocked(&bucket, key, Bypass::default(), now())
+            .delete_object_if_unlocked(&bucket, key, None, Bypass::default(), now())
             .await
             .unwrap(),
         IndexedDelete::Protected
@@ -817,6 +817,61 @@ async fn a_delete_runs_its_protection_test_and_its_delete_as_one_transaction() {
         indexed_backend_key(&pool, &bucket, key).await.as_deref(),
         Some("__swarm_encrypted/bytes-again")
     );
+}
+
+#[tokio::test]
+async fn a_version_qualified_delete_compares_inside_the_transaction_that_deletes() {
+    // ADR-002 §1.1, the expensive half: a backup tool prunes by stored version id while a
+    // rewrite of the same key lands. The `?versionId=` check is a round trip earlier, so
+    // the comparison has to happen *here*, under the same advisory lock as the delete —
+    // otherwise the prune destroys the bytes the rewrite just wrote.
+    let pool = with_pool!(pool);
+    let store = store(&pool);
+    let bucket = locked_bucket(&pool).await;
+    let key = "pruned.bin";
+
+    store
+        .put_object(&bucket, &object(key, "first"))
+        .await
+        .unwrap();
+    // The rewrite: same key, new ciphertext under a new backend key.
+    store
+        .put_object(&bucket, &object_with(key, "second"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store
+            .delete_object_if_unlocked(&bucket, key, Some("__swarm_encrypted/first"), now())
+            .await
+            .unwrap(),
+        IndexedDelete::VersionMismatch
+    );
+    assert_eq!(
+        indexed_backend_key(&pool, &bucket, key).await.as_deref(),
+        Some("__swarm_encrypted/second"),
+        "a stale version id must not destroy what the rewrite wrote"
+    );
+
+    // A version id naming a key that is not there names nothing, and still deletes
+    // nothing — unlike the unqualified delete above it, which is idempotent.
+    assert_eq!(
+        store
+            .delete_object_if_unlocked(&bucket, "absent.bin", Some("__swarm_encrypted/x"), now())
+            .await
+            .unwrap(),
+        IndexedDelete::VersionMismatch
+    );
+
+    // And the id that does name the current version deletes it.
+    assert_eq!(
+        store
+            .delete_object_if_unlocked(&bucket, key, Some("__swarm_encrypted/second"), now())
+            .await
+            .unwrap(),
+        IndexedDelete::Deleted(Some("__swarm_encrypted/second".into()))
+    );
+    assert!(indexed_backend_key(&pool, &bucket, key).await.is_none());
 }
 
 #[tokio::test]
@@ -880,7 +935,7 @@ async fn a_write_clears_a_retention_row_its_object_no_longer_has() {
         .await
         .unwrap());
     store
-        .delete_object_if_unlocked(&bucket, key, Bypass::default(), now())
+        .delete_object_if_unlocked(&bucket, key, None, Bypass::default(), now())
         .await
         .unwrap();
     assert!(!has_retention(&pool, &bucket, key).await);

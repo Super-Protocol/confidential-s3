@@ -50,31 +50,33 @@ export const EXTERNAL_BUCKETS = [
   },
   {
     /**
-     * `external` with Object Lock on (ADR-002 §9, §10). The weakest of the three modes
-     * for this feature — the guarantee rests on the gateway being the only path to the
-     * backend — and the one a customer is most likely to pick, so the enforcement suite
-     * runs against it rather than only against the strong cases.
+     * Object Lock on an `external` bucket (ADR-002 §9 and §10). The lock surface has to
+     * answer identically whichever mode a customer picked — the mode decides where the
+     * bytes live and what a backend-credential holder can still do to them, not what the
+     * S3 API says — so the lock and versioning suites run over one bucket per mode.
+     *
+     * Created with the flag on, like `vault`: locking cannot be turned on afterwards.
      */
     id: 'c0000000-0000-4000-8000-000000000004',
     workspace: WORKSPACE,
-    name: 'outsourced-vault',
+    name: 'vault-external',
     mode: 'external',
     backStorageId: 'd0000000-0000-4000-8000-000000000001',
     backendBucket: 'tenant-vault',
-    objectLockEnabled: true,
-    maxRetentionDays: 365,
     createdAt: '2026-09-08T17:00:00Z',
+    objectLock: true,
+    maxRetentionDays: 365,
   },
   {
-    /** The same, in the mode where the gateway seals what it stores. */
+    /** The same, in the mode where the backend holds ciphertext under opaque names. */
     id: 'c0000000-0000-4000-8000-000000000005',
     workspace: WORKSPACE,
-    name: 'sealed-vault',
+    name: 'vault-sealed',
     mode: 'external_encrypted',
     backStorageId: 'd0000000-0000-4000-8000-000000000001',
-    backendBucket: 'tenant-sealed-vault',
-    objectLockEnabled: true,
-    maxRetentionDays: 365,
+    backendBucket: 'tenant-vault-sealed',
     createdAt: '2026-09-09T18:00:00Z',
+    objectLock: true,
+    maxRetentionDays: 365,
   },
 ];

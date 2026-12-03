@@ -174,11 +174,33 @@ impl ObjectIndex for PostgresControlPlane {
         &self,
         bucket_id: &str,
         key: &str,
+        expected_backend_key: Option<&str>,
         bypass: Bypass,
         now: i64,
     ) -> Result<IndexedDelete, GatewayError> {
         let mut tx = self.pool.begin().await.map_err(store_error)?;
         self.lock_key(&mut tx, bucket_id, key).await?;
+
+        // Inside the advisory lock, so the comparison and the delete are one decision
+        // (ADR-002 §1.1). The `?versionId=` check that produced `expected_backend_key` ran
+        // a round trip earlier; a delete merely *preceded* by it destroys whatever an
+        // overwrite put at the key in between, which is the one failure in this feature
+        // that loses data nobody asked to lose.
+        if let Some(expected) = expected_backend_key {
+            let current: Option<String> = sqlx::query_scalar(
+                "SELECT backend_key FROM encrypted_objects \
+                 WHERE bucket_id = $1::uuid AND object_key = $2",
+            )
+            .bind(bucket_id)
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(store_error)?;
+            if current.as_deref() != Some(expected) {
+                tx.rollback().await.map_err(store_error)?;
+                return Ok(IndexedDelete::VersionMismatch);
+            }
+        }
 
         if is_protected(&mut tx, bucket_id, key, bypass, now).await? {
             tx.rollback().await.map_err(store_error)?;
@@ -256,6 +278,7 @@ impl ObjectIndex for PostgresControlPlane {
                             size: row.get::<i64, _>("size") as u64,
                             etag: row.get("etag"),
                             last_modified: row.get("last_modified"),
+                            backend_key: row.get("backend_key"),
                             key: key.clone(),
                         });
                         resume = Some(ListCursor {
@@ -444,7 +467,10 @@ impl PostgresControlPlane {
         };
 
         sqlx::query(&format!(
-            "SELECT object_key, size, etag, \
+            // `backend_key` rides along because `ListObjectVersions` mints a version id
+            // per key from it (ADR-002 §1.1), and a listing that fetched it per key would
+            // be one query per object instead of one per page.
+            "SELECT object_key, size, etag, backend_key, \
                     to_char(updated_at AT TIME ZONE 'UTC', '{ISO8601}') AS last_modified \
              FROM encrypted_objects \
              WHERE bucket_id = $1::uuid \

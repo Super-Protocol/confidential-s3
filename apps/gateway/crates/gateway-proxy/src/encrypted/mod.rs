@@ -97,6 +97,14 @@ pub struct EncryptedRequest<'a> {
     /// the *same* transaction as the index commit, which is what closes the race on this
     /// mode. `None` on a bucket without locking, and on every read.
     pub requested_lock: Option<ObjectLock>,
+    /// The `backend_key` a `?versionId=` was verified against (ADR-002 §1.1), present only
+    /// for a request that named one.
+    ///
+    /// Compared *where the row is read* rather than trusted from the earlier check: the
+    /// check is a round trip behind, and an overwrite landing in between would otherwise
+    /// let a version-qualified read serve the new bytes and a version-qualified delete
+    /// destroy the new object.
+    pub expected_backend_key: Option<String>,
     /// Whether this caller asked to bypass a `GOVERNANCE` retention and is allowed to
     /// (ADR-002 §4). Decided by the pipeline, which owns both halves — the header and the
     /// `lock_bypass` grant — and carried in so that the transaction deciding the refusal
@@ -117,6 +125,7 @@ struct Context<'a> {
     key: &'a str,
     signed_chunks: Option<&'a SignedChunkedPayload>,
     requested_lock: Option<ObjectLock>,
+    expected_backend_key: Option<String>,
     bypass: Bypass,
 }
 
@@ -130,6 +139,7 @@ impl<'a> EncryptedRequest<'a> {
                 key: self.key,
                 signed_chunks: self.signed_chunks,
                 requested_lock: self.requested_lock,
+                expected_backend_key: self.expected_backend_key,
                 bypass: self.bypass,
             },
             self.body,
@@ -184,7 +194,13 @@ impl EncryptedGateway {
             | Operation::GetObjectRetention
             | Operation::PutObjectRetention
             | Operation::GetObjectLegalHold
-            | Operation::PutObjectLegalHold => Err(GatewayError::Server(format!(
+            | Operation::PutObjectLegalHold
+            // And the versioning family for the mirror reason (ADR-002 §1): the answer is
+            // a projection of what the gateway already knows about the bucket, and this
+            // backend has no versions of its own to report.
+            | Operation::GetBucketVersioning
+            | Operation::PutBucketVersioning
+            | Operation::ListObjectVersions => Err(GatewayError::Server(format!(
                 "{} is not routed to a bucket mode",
                 operation.name()
             ))),
@@ -233,6 +249,14 @@ impl EncryptedGateway {
         head_only: bool,
     ) -> Result<Response, GatewayError> {
         let object = self.require_object(ctx.bucket, ctx.key).await?;
+        // Where the row is actually read, which is the only place the comparison means
+        // anything: the `?versionId=` check ran a round trip ago, and an overwrite landing
+        // in between would otherwise serve the new bytes under the old id.
+        if let Some(expected) = &ctx.expected_backend_key {
+            if &object.backend_key != expected {
+                return Err(GatewayError::NoSuchVersion);
+            }
+        }
         let range = parse_range(header(ctx.parts, "range").as_deref(), object.size)?;
         let resolved = object.layout.resolve(range);
 
@@ -352,7 +376,13 @@ impl EncryptedGateway {
         let orphan = if ctx.bucket.lock.enabled {
             match self
                 .index
-                .delete_object_if_unlocked(&ctx.bucket.id, ctx.key, ctx.bypass, now_epoch())
+                .delete_object_if_unlocked(
+                    &ctx.bucket.id,
+                    ctx.key,
+                    ctx.expected_backend_key.as_deref(),
+                    ctx.bypass,
+                    now_epoch(),
+                )
                 .await?
             {
                 IndexedDelete::Deleted(orphan) => orphan,
@@ -364,6 +394,11 @@ impl EncryptedGateway {
                         ctx.key
                     )))
                 }
+                // The object at this key is no longer the one the request's `?versionId=`
+                // addressed (ADR-002 §1.1). Nothing was deleted, which is the point: a
+                // backup tool pruning by stored version id must not remove whatever a
+                // rewrite put there while it was asking.
+                IndexedDelete::VersionMismatch => return Err(GatewayError::NoSuchVersion),
             }
         } else {
             self.index.delete_object(&ctx.bucket.id, ctx.key).await?
@@ -396,14 +431,19 @@ impl EncryptedGateway {
             // failing the other nine hundred and ninety-nine (ADR-002 §6). That is what
             // an SDK deleting a prefix expects, and the reason `aws s3 rm --recursive`
             // over a vault bucket now leaves the locked objects standing instead of
-            // taking them.
+            // taking them. The transaction is also what keeps the row and the object in
+            // step: a refused delete cannot lose a lock, and a key that goes takes its
+            // row with it.
             let deleted = if ctx.bucket.lock.enabled {
                 self.index
-                    .delete_object_if_unlocked(&ctx.bucket.id, &key, ctx.bypass, now)
+                    // No `expected_backend_key`: a batch's per-entry `<VersionId>` is
+                    // validated before this point, and ADR-002 §2 makes it name the
+                    // current version or nothing.
+                    .delete_object_if_unlocked(&ctx.bucket.id, &key, None, ctx.bypass, now)
                     .await
                     .map(|outcome| match outcome {
                         IndexedDelete::Deleted(orphan) => Some(orphan),
-                        IndexedDelete::Protected => None,
+                        IndexedDelete::Protected | IndexedDelete::VersionMismatch => None,
                     })
             } else {
                 self.index

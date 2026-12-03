@@ -420,7 +420,10 @@ impl ObjectLockGateway {
 /// redundant hash would add no integrity and would break exactly the streamed uploads
 /// AWS's own SDKs get wrong. Accepting a request AWS would refuse never breaks a client;
 /// refusing a correctly signed one does.
-async fn read_document(body: Body, headers: &http::HeaderMap) -> Result<Vec<u8>, GatewayError> {
+pub(crate) async fn read_document(
+    body: Body,
+    headers: &http::HeaderMap,
+) -> Result<Vec<u8>, GatewayError> {
     let bytes = collect(body, MAX_LOCK_DOCUMENT).await?;
     // Both families, not just `Content-MD5`: the SDKs default to sending an
     // `x-amz-checksum-*` on these verbs, so checking only the one they mostly do not send

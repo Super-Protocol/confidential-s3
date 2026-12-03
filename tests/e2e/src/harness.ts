@@ -29,23 +29,23 @@ export const SEED = {
 
 /** The external buckets, seeded by `bootstrap-external.mjs` from the shared fixture. */
 export const EXTERNAL = Object.fromEntries(EXTERNAL_BUCKETS.map((bucket) => [bucket.name, bucket])) as Record<
-  'outsourced' | 'adopted' | 'sealed' | 'outsourced-vault' | 'sealed-vault',
+  'outsourced' | 'adopted' | 'sealed' | 'vault-external' | 'vault-sealed',
   (typeof EXTERNAL_BUCKETS)[number]
 >;
 
 /**
- * The lock-enabled buckets, one per bucket mode (ADR-002 §9).
+ * One lock-enabled bucket per mode (ADR-002 §9).
  *
- * The enforcement suite runs over this list for the same reason the CRUD suite runs over
- * {@link SERVED_BUCKETS}: a refusal that holds on `internal` and not on `external` is the
- * feature not working, and the only way to know is to ask all three the same questions.
- * `external_encrypted` is the one whose refusal is *inside* the index transaction rather
- * than before the forward, so it is the one most likely to drift.
+ * The lock and versioning surfaces are not where the modes are allowed to differ: the
+ * mode decides where the bytes live and what a backend-credential holder can still do to
+ * them, and nothing about what the S3 API answers. Running the suite over this list is
+ * what makes that a tested claim rather than an intention — `vault` is `internal`, so a
+ * suite that only used it would pass with the two external paths broken.
  */
-export const LOCK_BUCKETS = [
+export const LOCKED_BUCKETS = [
   { mode: 'internal', bucket: 'vault' },
-  { mode: 'external', bucket: 'outsourced-vault' },
-  { mode: 'external-encrypted', bucket: 'sealed-vault' },
+  { mode: 'external', bucket: 'vault-external' },
+  { mode: 'external-encrypted', bucket: 'vault-sealed' },
 ] as const;
 
 /**

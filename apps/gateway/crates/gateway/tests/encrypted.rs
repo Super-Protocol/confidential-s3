@@ -28,7 +28,8 @@ use gateway_auth::access_key::AccessKeyPayload;
 use gateway_auth::iam::InMemoryIam;
 use gateway_auth::sigv4::signature::{derive_secret_key, sign_s3_request, SigningParams};
 use gateway_auth::SigV4Authenticator;
-use gateway_core::{Bucket, BucketMode, GatewayError};
+use gateway_core::sealed::MasterKey;
+use gateway_core::{Bucket, BucketMode, GatewayError, VersionIds};
 use gateway_crypto::{BucketKek, ENCRYPTED_PREFIX};
 use gateway_policy::{InMemoryPolicyStore, PolicyRule};
 use gateway_proxy::{
@@ -127,8 +128,7 @@ fn sealed_gateway(
     // The index the encrypted path writes through is the one that consults the retention
     // store, which is what makes the protection test and the index commit one event on
     // this mode.
-    let index = Arc::new(InMemoryObjectIndex::with_locks(locks.clone()));
-
+    let index: Arc<InMemoryObjectIndex> = Arc::new(InMemoryObjectIndex::with_locks(locks.clone()));
     let state = AppState::new(AppStateParts {
         authenticator: Arc::new(SigV4Authenticator::new(iam.clone(), None, vec![])),
         buckets: iam,
@@ -166,7 +166,11 @@ fn sealed_gateway(
             CHUNK,
         )),
         locks: locks.clone(),
+        // One index, shared: the encrypted data path writes it and the versioning and lock
+        // surfaces read it, and a second instance would be a bucket whose contents depend
+        // on which surface is asking.
         index,
+        version_ids: Arc::new(VersionIds::derive(&MasterKey::from_bytes([3u8; 32]))),
         readiness: Arc::new(AlwaysReady),
     })
     .unwrap();

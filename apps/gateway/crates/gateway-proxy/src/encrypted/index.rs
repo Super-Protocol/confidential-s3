@@ -47,6 +47,13 @@ pub struct ObjectSummary {
     pub size: u64,
     pub etag: String,
     pub last_modified: String,
+    /// The opaque key its ciphertext lives at on the backend — the discriminator this
+    /// mode's version id is minted over (ADR-002 §1.1).
+    ///
+    /// Carried by the listing on purpose: `ListObjectVersions` has to name a version for
+    /// every key it reports, and fetching the backend key per key would turn one query
+    /// into one query per object. The scan already reads the row.
+    pub backend_key: String,
 }
 
 /// A `ListObjectsV2` request, already parsed out of the query string.
@@ -88,6 +95,14 @@ pub enum IndexedDelete {
     Deleted(Option<String>),
     /// The key is protected, so nothing was deleted.
     Protected,
+    /// The request named a `?versionId=` and the object at this key is no longer the one
+    /// that id addressed, so nothing was deleted (ADR-002 §1.1).
+    ///
+    /// Distinct from [`Self::Protected`] because it is a different answer on the wire —
+    /// `404 NoSuchVersion` rather than `403` — and because it is the one a *stale* delete
+    /// gets: an overwrite landed between the version check and this transaction, and the
+    /// object now at the key is not the caller's to remove.
+    VersionMismatch,
 }
 
 /// One page of a listing.
@@ -191,10 +206,18 @@ pub trait ObjectIndex: Send + Sync {
     /// retention row — expired, or a `GOVERNANCE` one `bypass` allowed — in that same
     /// transaction, so the row cannot outlive the object and a delete that did not happen
     /// cannot lose it.
+    ///
+    /// `expected_backend_key` is the discriminator a `?versionId=` was verified against
+    /// (ADR-002 §1.1), present only for a request that named one. It is compared **inside
+    /// the same transaction**, which is the whole point: the version check happens a round
+    /// trip earlier, and a delete that is merely preceded by a check destroys whatever an
+    /// overwrite put there in between — the one failure in this feature that loses data a
+    /// caller never asked to lose.
     async fn delete_object_if_unlocked(
         &self,
         bucket_id: &str,
         key: &str,
+        expected_backend_key: Option<&str>,
         bypass: Bypass,
         now: i64,
     ) -> Result<IndexedDelete, GatewayError>;
@@ -356,9 +379,27 @@ impl ObjectIndex for InMemoryObjectIndex {
         &self,
         bucket_id: &str,
         key: &str,
+        expected_backend_key: Option<&str>,
         bypass: Bypass,
         now: i64,
     ) -> Result<IndexedDelete, GatewayError> {
+        // Mirrors the SQL store's contract rather than its mechanism, as everything else
+        // here does: the comparison and the delete are two statements under one `Mutex`
+        // there and two locks of this map here, which is as atomic as a naive in-memory
+        // store gets. What it does pin is the *answer* — a stale version id deletes
+        // nothing — which is what the tests above it are about.
+        if let Some(expected) = expected_backend_key {
+            let current = self
+                .objects
+                .lock()
+                .expect("poisoned")
+                .get(&(bucket_id.to_string(), key.to_string()))
+                .map(|object| object.backend_key.clone());
+            if current.as_deref() != Some(expected) {
+                return Ok(IndexedDelete::VersionMismatch);
+            }
+        }
+
         if let Some(locks) = &self.locks {
             let protected = locks
                 .object_lock(bucket_id, key)
@@ -462,6 +503,7 @@ impl ObjectIndex for InMemoryObjectIndex {
                         size: object.size,
                         etag: object.etag.clone(),
                         last_modified: object.last_modified.clone(),
+                        backend_key: object.backend_key.clone(),
                     });
                     page.next = Some(ListCursor {
                         key: object.object_key.clone(),

@@ -75,9 +75,9 @@ const rows = EXTERNAL_BUCKETS.map(
       quote(seal(masterKey, 'back_storage.secret_access_key', secretAccessKey)),
       nullable(wrappedKek(bucket)),
       quote(bucket.createdAt),
-      // Object Lock is a creation-time property (ADR-002 §10), so it belongs in the row
-      // the fixture emits rather than in a later statement.
-      bucket.objectLockEnabled ? 'TRUE' : 'FALSE',
+      // ADR-002 §10: locking is settable only at creation, so it is part of the row the
+      // control plane writes rather than something a later step could turn on.
+      bucket.objectLock ? 'TRUE' : 'FALSE',
       bucket.maxRetentionDays === undefined ? 'NULL' : String(bucket.maxRetentionDays),
     ].join(', ')})`,
 );

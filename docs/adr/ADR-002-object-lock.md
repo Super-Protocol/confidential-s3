@@ -157,6 +157,16 @@ a guessed `(bucket, key, ETag)` offline; derived from the app master key (ADR-00
 is stable across restarts and across replicas of one deployment, and differs between two
 deployments over the same backend.
 
+**What stage 3 implemented, and the one way it differs** (SUP-994): the id is
+`'v' ‖ base64url(HMAC-SHA256(k, …)[0..23])` — 23 bytes of MAC rather than 24, with a
+constant leading `v` making up the 32 characters. The reason is not cryptographic. base64url
+starts about one id in sixty-four with `-`, and every command-line client reads a leading
+`-` as the start of a flag: `aws s3api head-object --version-id -Gyo08HE…` answers
+`expected one argument`. A version id a customer's tooling cannot pass on a command line is
+the "looks broken rather than reduced" failure this whole surface exists to avoid, so the
+first character is always alphanumeric. 184 bits still address exactly the bytes they were
+minted for, and the `v` is a constant rather than a parseable field.
+
 Two properties are the contract, and the formula is an implementation detail stage 2 may
 change as long as they hold:
 
@@ -459,8 +469,8 @@ for stage 3, not a gateway rule.
 
 ### 7. The error table
 
-Every code below is the code AWS uses for the same condition, except the two marked
-**new** — and both of those are conditions AWS cannot reach.
+Every code below is the code AWS uses for the same condition, except the three marked
+**new** — and all three are conditions AWS cannot reach.
 
 | Condition | Status | Code | Message |
 | --- | --- | --- | --- |
@@ -482,8 +492,22 @@ Every code below is the code AWS uses for the same condition, except the two mar
 | `RetainUntilDate` beyond `max_retention_days` (§6.1) | 400 | `InvalidArgument` | names the bucket's ceiling |
 | `<Days>` and `<Years>` both present, or neither | 400 | `InvalidArgument` | `Either Days or Years must be specified, but not both` |
 | malformed `Retention` / `LegalHold` / `ObjectLockConfiguration` body | 400 | `MalformedXML` | detail |
+| **a write landed and its lock did not (new)** | 500 | `LockNotRecorded` | the object was written and the lock for it was not; the existing lock, if any, is unchanged |
 | `Content-MD5` or `x-amz-checksum-*` present and not matching the body | 400 | `BadDigest` | `The Content-MD5 you specified did not match what we received.` |
 | **`PUT ?versioning` on a non-lock bucket (new)** | 501 | `NotImplemented` | names the control plane as where versioning is set |
+
+`LockNotRecorded` is the third code AWS has no analogue for, and the reason it is not
+`InternalError` is that it is the one `5xx` in this contract a caller can act on: the bytes
+replaced the object and the lock is missing, so the thing to do is read the lock and set it
+again. Every other server fault here answers `InternalError`, and a caller that had to tell
+the two apart by matching the message would be depending on prose — as would the console,
+which renders this one as "the bytes landed but the lock did not" and must not say that
+about an IO failure. It arises only on the plaintext modes, where the backend write is the
+commit and the gateway does not own it (*Consequences*, and `apps/gateway/README.md`).
+
+> Recorded in this table on 2026-12-03 during SUP-995. The condition and the status were
+> always stage 2's; the code was `InternalError` until the console needed to tell it from a
+> generic fault, which is a gap in this table rather than a change to a decision.
 
 `InvalidRequest` and `InvalidArgument` split the way AWS splits them, and the line is worth
 stating because stage 2 will otherwise pick one: `InvalidRequest` is *this request cannot be
