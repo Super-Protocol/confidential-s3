@@ -100,9 +100,19 @@ AGPL scope. This was accepted with the same reasoning that would have applied to
 
 In scope: `ListBuckets`, `ListObjectsV2`, `GetObject` (incl. `Range`), `PutObject`, `DeleteObject`,
 `DeleteObjects`, `HeadObject`, `HeadBucket`, multipart upload (create/uploadPart/complete/abort),
-presigned URLs (GET/PUT). Out of scope for v1: versioning, tagging, object lock, lifecycle, CORS
-configuration, bucket policies (AWS JSON), website hosting, `CopyObject` across encrypted buckets
-(plain `CopyObject` within a non-encrypted bucket may land in v1 if cheap).
+presigned URLs (GET/PUT). Out of scope for v1: tagging, lifecycle, CORS configuration, bucket
+policies (AWS JSON), website hosting, `CopyObject` across encrypted buckets (plain `CopyObject`
+within a non-encrypted bucket may land in v1 if cheap).
+
+**Object lock, and the versioning that comes with it, are no longer out of scope** — see
+[ADR-002](ADR-002-object-lock.md), which supersedes this paragraph for that family of verbs.
+Object lock is served as WORM retention over current objects rather than over stored versions: a
+lock-enabled bucket presents itself as a versioned bucket holding exactly one version per key, so
+`GetBucketVersioning`, `ListObjectVersions`, `?object-lock`, `?retention`, `?legal-hold` and
+`versionId` are all in scope with the semantics, errors and limitations ADR-002 fixes. Bucket
+versioning as a thing a client can switch on is not in scope, and `PutBucketVersioning` is
+accepted only where it asks for the state the bucket is already in. Full S3 versioning — multiple
+stored versions and delete markers — remains a separate epic (ADR-002, *Alternatives considered*).
 
 **Payload signing.** All four `x-amz-content-sha256` modes an SDK can use are in scope for v1, on
 every bucket mode: a full-payload hash, `UNSIGNED-PAYLOAD`, `STREAMING-UNSIGNED-PAYLOAD-TRAILER`,
