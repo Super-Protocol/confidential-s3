@@ -192,11 +192,16 @@ describe.each(LOCKED_BUCKETS)('object lock enforcement on a $mode bucket', ({ bu
     // cannot, and neither can the holder of every grant there is.
     const key = await locked('enforce/compliance.txt', 'COMPLIANCE');
 
+    // Thunks, not promises. An array literal of `send()` calls starts both requests at
+    // once, and the second one then rejects while the loop is still awaiting the first —
+    // with no handler attached yet, which Node reports as an unhandled rejection and
+    // Vitest fails the whole run over, after every assertion here has passed. Seen on
+    // CI for this exact test; whether it happens depends on which 403 comes back first.
     for (const attempt of [
-      s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: key, BypassGovernanceRetention: true })),
-      bypasser.send(new PutObjectCommand({ Bucket: BUCKET, Key: key, Body: 'x' })),
+      () => s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: key, BypassGovernanceRetention: true })),
+      () => bypasser.send(new PutObjectCommand({ Bucket: BUCKET, Key: key, Body: 'x' })),
     ]) {
-      const refused = await failure(attempt);
+      const refused = await failure(attempt());
       expect(refused.status).toBe(403);
       expect(refused.code).toBe('AccessDenied');
     }
