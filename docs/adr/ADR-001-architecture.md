@@ -104,6 +104,11 @@ presigned URLs (GET/PUT). Out of scope for v1: versioning, tagging, object lock,
 configuration, bucket policies (AWS JSON), website hosting, `CopyObject` across encrypted buckets
 (plain `CopyObject` within a non-encrypted bucket may land in v1 if cheap).
 
+> **Amended by ADR-002 (2026-12-03).** Object lock is in scope, as WORM retention over
+> single-version objects, and a lock-enabled bucket presents itself as a versioned bucket with one
+> version per key. Versioned *storage* remains out of scope: `PutBucketVersioning` stays refused.
+> ADR-002 is the authority on the whole externally visible surface of that feature.
+
 **Payload signing.** All four `x-amz-content-sha256` modes an SDK can use are in scope for v1, on
 every bucket mode: a full-payload hash, `UNSIGNED-PAYLOAD`, `STREAMING-UNSIGNED-PAYLOAD-TRAILER`,
 and signed `aws-chunked` (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, with or without trailing headers).
