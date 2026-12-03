@@ -13,7 +13,13 @@ An embedded gatekeeper can confine any service account to confidential (attested
 by a pasted evidence digest or a full Rego policy. By default a service account behaves like plain
 S3: any client is admitted.
 
-Architecture and all accepted decisions: [docs/adr/ADR-001-architecture.md](docs/adr/ADR-001-architecture.md).
+Buckets can also be created with **Object Lock** on: WORM retention and legal hold, enforced
+by the gateway and nowhere else — [docs/object-lock.md](docs/object-lock.md) says what that
+guarantees on each mode and what it does not.
+
+Architecture and all accepted decisions:
+[docs/adr/ADR-001-architecture.md](docs/adr/ADR-001-architecture.md) and
+[docs/adr/ADR-002-object-lock.md](docs/adr/ADR-002-object-lock.md).
 
 ## Layout
 
@@ -32,8 +38,12 @@ tests/console-e2e  Playwright against the console with the whole deployment behi
                  it: gateway, control plane, Garage, PostgreSQL
 tests/images     the three published images, brought up together and driven — the
                  half the suites above cannot cover
+tests/stand      the Object Lock acceptance run, with the real `aws` and `mc`, against
+                 a deployment that is already up — the stand included
 deploy/          what a deployment needs and the source tree does not: the engine
                  bootstrap the marketplace chart runs as a Job
+docs/            the product documentation: what Object Lock guarantees and what it
+                 does not (`docs/object-lock.md`)
 docs/adr/        accepted architecture decisions
 docs/contracts/  the interfaces two components have to agree on, written out:
                  control-plane state, and the policy `input` a tenant writes Rego against
@@ -92,14 +102,26 @@ their own address at deploy time.
 
 ## Status
 
-The S3 data plane serves **internal** buckets end to end: an `aws s3` client authenticates
-with a service-account key, is authorized per bucket, and reads and writes real objects in
-the built-in engine. Multipart, range GET and presigned URLs work.
+The S3 data plane serves **all three bucket modes** end to end: an `aws s3` client
+authenticates with a service-account key, is authorized per bucket, and reads and writes
+real objects — in the built-in engine, straight through to a registered backend, or sealed
+into one under keys that never leave the deployment. Multipart, range GET, presigned URLs
+and signed `aws-chunked` uploads work on each. `CopyObject` is the one verb of the v1 subset
+that is not there; `apps/gateway/README.md` § *Not here yet* is the full list.
+
+**Object Lock** (ADR-002) ships: WORM retention in `GOVERNANCE` and `COMPLIANCE` modes,
+legal hold, a governance bypass behind its own grant, and the single-version presentation
+that makes `mc` and backup software treat a locked bucket as the versioned bucket AWS
+requires. Enforcement is the gateway's and nobody else's — the lock records live in this
+deployment's database and the upload-time headers are never forwarded to a backend. What it
+guarantees, and the three limitations it publishes, are in
+[docs/object-lock.md](docs/object-lock.md).
 
 The control plane owns the schema, bootstraps its first admin from the deployment's
 parameters, and serves workspaces, members, back storages, buckets and service accounts.
 The console covers all of it: first sign-in with the bootstrap token, buckets and a file
-browser, access keys with their grants, back storages, members and settings.
+browser, access keys with their grants, lock settings at bucket creation, per-object
+retention and legal hold, back storages, members and settings.
 
 A service account can be confined to attested callers (ADR-001 §8), in either mode: paste
 the evidence digests you expect, or write Rego against
@@ -109,9 +131,11 @@ means an ordinary S3 credential.
 The three images are published and are a stack: `tests/images/run.sh` brings them up with a
 PostgreSQL and a Garage, bootstraps the engine the way the deployment does, signs in as the
 administrator the parameters seeded, and puts and gets an object through the gateway.
+`tests/stand/object-lock.sh` is the other half — the Object Lock acceptance run against a
+deployment that is already up, including a published one.
 
-What is left is the stand deployment. The Helm chart and the marketplace listing live in
+The Helm chart and the marketplace listing live in
 [`swarm-marketplace-catalog`](https://github.com/Super-Protocol/swarm-marketplace-catalog);
-the ADR is the source of truth for where the rest goes next.
+the ADRs are the source of truth for where the rest goes next.
 
 Contributing, branching and the pre-PR checklist: [CONTRIBUTING.md](CONTRIBUTING.md).

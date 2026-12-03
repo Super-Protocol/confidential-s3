@@ -48,6 +48,8 @@ libs/ui          that design system, vendored — see its README before editing
 contracts/       formats shared across languages: Rego model, JSON schemas, test vectors
 tests/e2e        the AWS SDK against the real gateway, two Garages and PostgreSQL
 tests/images     the three published container images, as a stack
+tests/stand      the Object Lock acceptance run, with the real `aws` and `mc`,
+                 against a deployment that is already up — plus its dress rehearsal
 deploy/          what a deployment needs and the source tree does not
 docs/adr/        accepted architecture decisions
 docs/contracts/  interfaces between components that are not code: the schema the
