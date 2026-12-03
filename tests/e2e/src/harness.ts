@@ -93,6 +93,12 @@ export const ACCOUNTS = {
   broken: { id: '77777777-7777-4777-8777-777777777777', salt: 'salt-broken' },
   /** Confined in advanced mode by the tenant's own Rego; full grants on `photos`. */
   advanced: { id: '88888888-8888-4888-8888-888888888888', salt: 'salt-advanced' },
+  /**
+   * Everything the full account has on the three lock buckets **except** `lock_bypass`.
+   * The control for every bypass case: it may write, delete and set locks, and still
+   * cannot relax a GOVERNANCE retention (ADR-002 §4).
+   */
+  vaultWriter: { id: '12121212-1212-4212-8212-121212121212', salt: 'salt-vault-writer' },
 } as const;
 
 /** The digest the confined accounts' policies name, as `seed.sql` writes it. */

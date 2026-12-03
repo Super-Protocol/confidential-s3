@@ -28,7 +28,11 @@ INSERT INTO gateway_service_accounts (id, workspace_id, salt, enabled) VALUES
     -- a `:` in the pattern, which regorus' matcher rejects. The API's schema refuses to
     -- save one, so it is written straight into the read interface here — this is the
     -- shape that used to answer 500 InternalError instead of denying (SUP-123).
-    ('77777777-7777-4777-8777-777777777777', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'salt-broken', TRUE);
+    ('77777777-7777-4777-8777-777777777777', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'salt-broken', TRUE),
+    -- Everything the full account has on the lock buckets **except** `lock_bypass`. The
+    -- control for every bypass case: a caller that may write, delete and set locks, and
+    -- still cannot relax a GOVERNANCE retention (ADR-002 §4).
+    ('12121212-1212-4212-8212-121212121212', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'salt-vault-writer', TRUE);
 
 -- Confined in advanced mode: the tenant's own Rego, compiled by the gateway and ANDed
 -- with the built-in model. The module is the one the console's template generates.
@@ -92,6 +96,20 @@ FROM unnest(ARRAY['read', 'write', 'delete', 'list', 'lock_read', 'lock_write', 
 INSERT INTO gateway_policy_rules (subject, object, action, effect)
 SELECT '22222222-2222-4222-8222-222222222222', '/s3/a0000000-0000-4000-8000-000000000004/**', action, 'allow'
 FROM unnest(ARRAY['read', 'write', 'list']) AS action;
+
+-- The vault writer, on all three lock buckets — `vault` (internal), `vault-external` and
+-- `vault-sealed`. Everything the full account has except `lock_bypass`, which is what
+-- makes it the control for every bypass case: it may write, delete and set locks, and a
+-- GOVERNANCE retention still refuses it (ADR-002 §4). The full account's own grants on
+-- the two external lock buckets are below, beside the rest of its external grants.
+INSERT INTO gateway_policy_rules (subject, object, action, effect)
+SELECT '12121212-1212-4212-8212-121212121212', object, action, 'allow'
+FROM unnest(ARRAY[
+        '/s3/a0000000-0000-4000-8000-000000000004/**',
+        '/s3/c0000000-0000-4000-8000-000000000004/**',
+        '/s3/c0000000-0000-4000-8000-000000000005/**'
+     ]) AS object,
+     unnest(ARRAY['read', 'write', 'delete', 'list', 'lock_read', 'lock_write']) AS action;
 
 -- A rule the disabled account would use if it were not disabled. The control plane's own
 -- view filters these out; the gateway refuses the account before it ever looks.

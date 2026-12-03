@@ -41,6 +41,13 @@
 //! - the same headers come back on a read only to a caller holding `lock_read`, which is
 //!   a second policy decision on the same request rather than a different mechanism.
 //!
+//! and one gate in front of all of it: [`refuse_protected_write`] runs before the backend
+//! is resolved and before any mode-specific write path, so an overwrite or a delete of a
+//! protected object is refused in **one** place for all three modes rather than once per
+//! route. `x-amz-bypass-governance-retention` is decided here too — the header alone is
+//! nothing, the `lock_bypass` grant alone is nothing, and neither together touches a
+//! legal hold.
+//!
 //! Every lock action is decided by the same engine, against the same rules, as every other
 //! action. A caller's grants are never consulted anywhere else.
 //!
@@ -72,8 +79,9 @@ use gateway_auth::evidence::{EvidenceCache, HttpEvidenceClient};
 use gateway_auth::iam::{BucketStore, ServiceAccount};
 use gateway_auth::{AuthenticatedRequest, SigV4Authenticator};
 use gateway_core::object_lock::{
-    check_retention_ceiling, parse_lock_headers, require_signed_lock_headers, ObjectLock,
-    RequestedLock, HEADER_LEGAL_HOLD, HEADER_MODE, HEADER_RETAIN_UNTIL, NO_BUCKET_CONFIGURATION,
+    bypass_requested, check_retention_ceiling, parse_lock_headers, require_signed_lock_headers,
+    Bypass, ObjectLock, RequestedLock, HEADER_LEGAL_HOLD, HEADER_MODE, HEADER_RETAIN_UNTIL,
+    NO_BUCKET_CONFIGURATION,
 };
 use gateway_core::versioning::HEADER_VERSION_ID;
 use gateway_core::xml::{list_all_my_buckets, BucketEntry};
@@ -82,8 +90,9 @@ use gateway_core::{
 };
 use gateway_core::{iso8601_from_epoch_seconds, PolicyAction, VersionIds};
 use gateway_policy::{PolicyEngine, PolicyStore, SubjectPolicy};
+use gateway_proxy::encrypted::xml::DeleteOutcome;
 use gateway_proxy::{
-    proxy_to_backend, BackendResolver, BucketProvisioner, ControlPlaneBackendResolver,
+    bulk_delete, proxy_to_backend, BackendResolver, BucketProvisioner, ControlPlaneBackendResolver,
     EncryptedGateway, EncryptedRequest, LockRequest, LockStore, ObjectIndex, ObjectLockGateway,
     VersionGuard, VersioningGateway, VersionsRequest,
 };
@@ -208,6 +217,10 @@ pub async fn build_resolved(config: &ResolvedConfig) -> Result<Router, GatewayEr
         config.evidence.max_entries,
     ));
 
+    // One minter for the whole process: a version id is a MAC under an HKDF subkey of the
+    // app master key, so two of them would be two namespaces for the same object.
+    let version_ids = Arc::new(VersionIds::derive(&config.master_key));
+
     let state = AppState::new(AppStateParts {
         authenticator: Arc::new(SigV4Authenticator::new(
             control_plane.clone(),
@@ -228,10 +241,11 @@ pub async fn build_resolved(config: &ResolvedConfig) -> Result<Router, GatewayEr
             control_plane.clone(),
             control_plane.clone(),
             config.encryption.chunk_size,
+            version_ids.clone(),
         )),
         locks: control_plane.clone(),
         index: control_plane.clone(),
-        version_ids: Arc::new(VersionIds::derive(&config.master_key)),
+        version_ids,
         readiness: control_plane,
     })?;
 
@@ -348,6 +362,35 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
     //     bypass header on a request that sets no lock at all.
     require_signed_lock_headers(&parts.headers, |name| authed.request.header_is_signed(name))?;
 
+    // 5b. Governance bypass: the header, and the grant that makes it mean anything.
+    //
+    //     One evaluation for the whole request, taken here so that every path below —
+    //     the lock verbs, a write, a delete, a key inside a batch — decides from the same
+    //     pair. The policy engine owns the grant half; this module must not become a
+    //     second authorization mechanism. The engine is asked only when the header is
+    //     actually present, so an ordinary request on a lock-enabled bucket pays nothing.
+    //
+    //     `authorized` refuses the header outright when the caller does not hold
+    //     `lock_bypass`, whatever the object's lock turns out to be (ADR-002 §4). Were it
+    //     refused only when it would have mattered, sending it would be a way to ask
+    //     which objects are under a GOVERNANCE retention.
+    let bypass = if bucket.lock.enabled && bypass_requested(&parts.headers) {
+        Bypass {
+            requested: true,
+            granted: holds(
+                &state,
+                &authed,
+                &bucket,
+                &decoded_key,
+                PolicyAction::LockBypass,
+                &policy,
+            ),
+        }
+    } else {
+        Bypass::default()
+    };
+    bypass.authorized()?;
+
     // 6. Route and provision. Before the lock verbs, because the two that *create* a lock
     //    have to know the object exists first, and on a plaintext bucket only the backend
     //    can say.
@@ -408,14 +451,6 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
     //     every bucket mode: the lock is this deployment's record, no backend holds it,
     //     and on an encrypted bucket the backend does not even know the object's name.
     if operation.is_object_lock() {
-        let bypass_granted = holds(
-            &state,
-            &authed,
-            &bucket,
-            &decoded_key,
-            PolicyAction::LockBypass,
-            &policy,
-        );
         return state
             .object_lock
             .serve(LockRequest {
@@ -426,7 +461,7 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
                 key: &decoded_key,
                 encoded_key: &key,
                 operation,
-                bypass_granted,
+                bypass_granted: bypass.granted,
                 now,
             })
             .await;
@@ -458,13 +493,32 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
     //     is the last thing before the bytes leave — and recorded as a known limitation in
     //     `apps/gateway/README.md` rather than pretended away.
     //
-    //     An encrypted bucket is deliberately absent: there the retention test, the index
-    //     commit and the lock write are one transaction under a per-key advisory lock, so
-    //     a check here would be a second authority over the same decision, with a race of
-    //     its own.
-    refuse_protected_write(&state, &bucket, &decoded_key, operation, now).await?;
+    //     An encrypted bucket's `PutObject` and `DeleteObject` are deliberately absent:
+    //     there the retention test, the index commit and the lock write are one
+    //     transaction under a per-key advisory lock, so a check here would be a second
+    //     authority over the same decision, with a race of its own.
+    refuse_protected_write(&state, &bucket, &decoded_key, operation, bypass, now).await?;
 
-    // 6f. The id of the version a delete is about to remove (ADR-002 §5). Minted now:
+    // 6f. A bulk delete on a lock-enabled plaintext bucket is decided per key, which a
+    //     forwarded batch cannot be. The encrypted mode serves its own batch from the
+    //     index and does not come through here.
+    if operation == Operation::DeleteObjects
+        && bucket.lock.enabled
+        && bucket.mode != BucketMode::ExternalEncrypted
+    {
+        return bulk_delete_under_lock(
+            &state,
+            &parts,
+            Body::new(body),
+            &bucket,
+            &backend,
+            bypass,
+            now,
+        )
+        .await;
+    }
+
+    // 6g. The id of the version a delete is about to remove (ADR-002 §5). Minted now:
     //     after the refusal, so a delete that is going to be denied does not pay for it,
     //     and before the delete, because afterwards there is nothing left to mint it from.
     //
@@ -508,6 +562,7 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
                     .as_ref()
                     .and_then(|guard| guard.backend_key())
                     .map(str::to_string),
+                bypass,
             })
             .await?
     } else {
@@ -543,6 +598,7 @@ async fn handle_s3(state: AppState, request: Request) -> Result<Response, Gatewa
         operation,
         upload_id.as_deref(),
         requested_lock,
+        bypass,
         response,
     )
     .await?;
@@ -724,27 +780,39 @@ fn first_element(text: &str, name: &str) -> Option<String> {
 
 /// Refuse a write or a delete of an object under a retention or a legal hold.
 ///
-/// **Scope.** This covers `PutObject`, `CreateMultipartUpload` and
-/// `CompleteMultipartUpload` on the two plaintext modes, and `DeleteObject` on all three.
-/// On an encrypted bucket the write paths are checked inside the index transaction
-/// instead — atomically, which a check here could not be.
+/// **One gate, in front of all three modes, before the backend is resolved** — which is
+/// what ADR-002 §6 asks for and what stops a mode-specific write path from being a second
+/// route around the check. `DeleteObjects` is the one operation that cannot be answered
+/// here, because its answer is per key rather than per request; it goes through
+/// [`bulk_delete_under_lock`] (plaintext) or the encrypted gateway's own batch, and both
+/// decide each key with the same [`ObjectLock::blocks`] this does.
 ///
-/// `CreateMultipartUpload` is checked to fail fast before megabytes are uploaded, and
-/// `CompleteMultipartUpload` again because a lock can land while the upload is in flight;
-/// that is ADR-002 §6's pair, and it is here rather than in the sibling issue because this
-/// PR is what makes those two paths *write a lock row*, and a write that can downgrade a
-/// `COMPLIANCE` retention is this PR's damage to prevent.
+/// What is checked where, and why the table is not uniform:
 ///
-/// What is still SUP-993's: `DeleteObjects` — which is unchecked on every mode, so
-/// `aws s3 rm --recursive` deletes locked objects today — and the
-/// `x-amz-bypass-governance-retention` relaxation of a `GOVERNANCE` lock. Until that
-/// lands, a `GOVERNANCE` object is refused as strictly as a `COMPLIANCE` one on the paths
-/// below, which is the safe direction, and `DeleteObjects` is open, which is not.
+/// | Operation | `internal` / `external` | `external_encrypted` |
+/// | --- | --- | --- |
+/// | `PutObject` | here, immediately before the forward | in the index transaction |
+/// | `DeleteObject` | here | in the index transaction |
+/// | `CreateMultipartUpload` | here | **here**, advisory |
+/// | `CompleteMultipartUpload` | here | in the index transaction |
+///
+/// An encrypted bucket's `PutObject`, `DeleteObject` and `CompleteMultipartUpload` are
+/// absent because the gateway owns their commit point there: the protection test, the
+/// index write and the lock write are one transaction under a per-key advisory lock, and a
+/// check here would be a second authority over the same decision with a race of its own.
+///
+/// `CreateMultipartUpload` is the exception on that mode, and deliberately so. It has no
+/// commit point to be atomic with — the object does not exist until the completion — so
+/// its check can only ever be advisory, and its whole purpose is to fail *before* a client
+/// streams gigabytes into a key the completion will refuse. The authoritative refusal
+/// stays in the completion's transaction; this one is an early answer to a question that
+/// will be asked again.
 async fn refuse_protected_write(
     state: &AppState,
     bucket: &Bucket,
     key: &str,
     operation: Operation,
+    bypass: Bypass,
     now: i64,
 ) -> Result<(), GatewayError> {
     if !bucket.lock.enabled {
@@ -753,23 +821,24 @@ async fn refuse_protected_write(
 
     let plaintext = bucket.mode != BucketMode::ExternalEncrypted;
     let checked = match operation {
-        Operation::DeleteObject => plaintext,
-        Operation::PutObject
-        | Operation::CreateMultipartUpload
-        | Operation::CompleteMultipartUpload => plaintext,
+        Operation::PutObject | Operation::DeleteObject | Operation::CompleteMultipartUpload => {
+            plaintext
+        }
+        // Advisory on an encrypted bucket, authoritative on a plaintext one — see above.
+        Operation::CreateMultipartUpload => true,
         _ => false,
     };
     if !checked {
         return Ok(());
     }
 
-    let protected = state
+    let blocked = state
         .locks
         .object_lock(&bucket.id, key)
         .await?
-        .is_some_and(|lock| lock.is_protected(now));
+        .is_some_and(|lock| lock.blocks(now, bypass));
 
-    if protected {
+    if blocked {
         // ADR-002 D2 and §7: with exactly one version, every delete is a permanent delete
         // and an overwrite destroys the protected bytes just as surely — so both take
         // AWS's permanent-delete answer, `403 AccessDenied`, opaque body and all.
@@ -779,6 +848,200 @@ async fn refuse_protected_write(
         )));
     }
     Ok(())
+}
+
+/// `POST /{bucket}?delete` on a lock-enabled `internal` or `external` bucket.
+///
+/// A batch is not one decision. ADR-002 §6 answers a locked key with an `<Error>` inside
+/// an otherwise successful `200` and deletes everything else, because that is what an SDK
+/// removing a prefix expects — `aws s3 rm --recursive` over a vault has to leave the
+/// locked objects standing and take the rest, not fail outright and not take everything.
+///
+/// Which shape the request takes depends on what the locks say, and the split is for the
+/// sake of the ordinary case:
+///
+/// - **nothing refused, no lock in force and no entry naming a version** — the batch is
+///   forwarded exactly as it arrived, one request, and the backend's own `DeleteResult` is
+///   the answer. The bytes are unchanged, so the payload hash the re-sign path computes
+///   over them is the one it always computed.
+/// - **anything refused, any key relying on the bypass, or any entry naming a version** —
+///   the surviving keys are deleted one signed request at a time and the document is
+///   composed here. A round trip per key, on a path only a client that tried to delete
+///   locked bytes or named a version can reach; rewriting the request body instead would
+///   mean re-deriving its payload hash and `Content-MD5` and then splicing refusals into
+///   whatever the backend answered, which is more machinery than an error path deserves.
+///
+/// An entry's `<VersionId>` is validated against the key's current version and **never
+/// forwarded** (ADR-002 §2): the id is this deployment's, minted over what identifies the
+/// stored bytes, and handing it to a backend means a refusal where versioning is off and a
+/// version of somebody else's history on an `external` bucket over a real versioned S3.
+/// That is why naming one is enough to take the per-key path, where the gateway composes
+/// each request itself.
+///
+/// A deleted key's lock row is cleared afterwards, for the same reason a single
+/// `DeleteObject` clears its own: a row that outlived its object would make the next
+/// object written at that key report a retention it was never written under.
+///
+/// **A row is cleared only for a key the backend confirmed it deleted**, and that is the
+/// whole reason the forwarded path is narrower than "nothing refused". Without the bypass
+/// a surviving row can only be an expired one, which protects nobody, so losing it when
+/// the backend failed that key costs nothing. *With* the bypass it can be a `GOVERNANCE`
+/// retention still in force — and clearing that for a key the backend did not delete
+/// would leave the object standing with its lock gone, which is the one outcome this
+/// whole feature exists to prevent. A forwarded batch cannot tell which keys the backend
+/// took without parsing its `DeleteResult`, so a batch carrying such a row takes the
+/// per-key path instead, where each outcome is known.
+#[allow(clippy::too_many_arguments)]
+async fn bulk_delete_under_lock(
+    state: &AppState,
+    parts: &axum::http::request::Parts,
+    body: Body,
+    bucket: &Bucket,
+    backend: &gateway_proxy::ResolvedBackend,
+    bypass: Bypass,
+    now: i64,
+) -> Result<Response, GatewayError> {
+    let batch = bulk_delete::read_batch(body, &parts.headers).await?;
+    let keys: Vec<String> = batch
+        .objects
+        .iter()
+        .map(|object| object.key.clone())
+        .collect();
+    let locks = state.locks.object_locks(&bucket.id, &keys).await?;
+
+    let refused: std::collections::BTreeSet<&str> = keys
+        .iter()
+        .filter(|key| locks.get(*key).is_some_and(|lock| lock.blocks(now, bypass)))
+        .map(String::as_str)
+        .collect();
+
+    // A key the batch may delete only because this caller may bypass its retention. Such
+    // a row is still in force, so it must not be cleared for a key the backend did not
+    // actually take — and a forwarded batch cannot say which keys it took. One of these
+    // in the batch is therefore enough to send the whole batch down the per-key path.
+    let bypassed = locks
+        .iter()
+        .any(|(key, lock)| !refused.contains(key.as_str()) && lock.is_protected(now));
+
+    // Keys that were deleted and had a lock row, filled in as the deletes are confirmed.
+    // A row outliving its object would make the next object written at that key report a
+    // retention it was never written under.
+    let mut clear: Vec<&str> = Vec::new();
+
+    let response = if refused.is_empty() && !bypassed && !batch.names_a_version {
+        let response = proxy_to_backend(
+            parts.clone(),
+            Body::from(batch.bytes),
+            backend,
+            // A bulk delete addresses the bucket, not a key.
+            "",
+            None,
+        )
+        .await?;
+        // Every row here is an expired one — `bypassed` is what kept the live ones off
+        // this path — so the backend's own per-key outcomes do not have to be read back.
+        // An expired row protects nobody, and ADR-002 already accepts such a row
+        // disappearing; losing one for a key the backend happened to fail costs nothing
+        // that a later `GET ?retention` was promised.
+        if response.status().is_success() {
+            clear.extend(locks.keys().map(String::as_str));
+        }
+        response
+    } else {
+        let mut outcomes = Vec::with_capacity(batch.objects.len());
+        for target in &batch.objects {
+            let key = target.key.as_str();
+            // ADR-002 §2: an entry may name a version, and it has to name the current one.
+            // Checked here and never forwarded — see `gateway_proxy::bulk_delete`. The
+            // window between this check and the delete is the one §1 already accepts for a
+            // version-qualified `DeleteObject` on a plaintext bucket, for the same reason:
+            // S3 has no conditional delete to hold the object still with.
+            //
+            // **Before the lock**, because that is the order the single-key verbs take: on
+            // every mode `DELETE /{key}?versionId=<stale>` answers `NoSuchVersion` whether
+            // or not the key is locked — on an encrypted bucket because the comparison is
+            // the first thing in the delete's transaction, on a plaintext one because the
+            // check runs before the write gate. An entry of a batch has to answer what the
+            // verb it stands for answers, and it costs nothing: a lock bucket reports
+            // `x-amz-version-id` on every response that names an object, so a caller
+            // holding `delete` can read the current id from a `HEAD` regardless.
+            if let Some(requested) = &target.version_id {
+                match state
+                    .versions
+                    .require_current_version(
+                        bucket,
+                        Some(backend),
+                        key,
+                        &bulk_delete::encode_key_path(key),
+                        requested,
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(GatewayError::NoSuchVersion) => {
+                        outcomes.push(DeleteOutcome::Failed {
+                            key: target.key.clone(),
+                            code: "NoSuchVersion",
+                            message: "The specified version does not exist.".into(),
+                        });
+                        continue;
+                    }
+                    // A backend that could not answer is not a stale version: it is this
+                    // key failing, which the batch reports as that key's own error.
+                    Err(error) => {
+                        tracing::warn!(%error, bucket = %bucket.id, %key, "a bulk delete entry's version could not be checked");
+                        outcomes.push(DeleteOutcome::Failed {
+                            key: target.key.clone(),
+                            code: "InternalError",
+                            message: "The object could not be deleted.".into(),
+                        });
+                        continue;
+                    }
+                }
+            }
+            if refused.contains(key) {
+                // The same opaque `Access Denied` a refused single delete carries: a batch
+                // must not become a probe for which keys are locked and which are absent.
+                outcomes.push(DeleteOutcome::Failed {
+                    key: target.key.clone(),
+                    code: "AccessDenied",
+                    message: "Access Denied".into(),
+                });
+                continue;
+            }
+            match bulk_delete::delete_one(backend, key).await {
+                Ok(()) => {
+                    // Confirmed gone — the only state in which this key's lock may go
+                    // too. A bypassed `GOVERNANCE` retention cleared for an object the
+                    // backend kept would be the object standing with its lock removed.
+                    if locks.contains_key(key) {
+                        clear.push(key);
+                    }
+                    outcomes.push(DeleteOutcome::Deleted(target.key.clone()))
+                }
+                // One key the backend could not delete does not fail the batch, for the
+                // same reason a locked one does not — and its lock stays exactly where it
+                // was, because the object did.
+                Err(error) => {
+                    tracing::warn!(%error, bucket = %bucket.id, %key, "a bulk delete key failed");
+                    outcomes.push(DeleteOutcome::Failed {
+                        key: target.key.clone(),
+                        code: "InternalError",
+                        message: "The object could not be deleted.".into(),
+                    })
+                }
+            }
+        }
+        bulk_delete::result_document(&outcomes, batch.quiet)
+    };
+
+    for key in clear {
+        state
+            .locks
+            .set_object_lock_if_unprotected(&bucket.id, key, ObjectLock::default(), bypass, now)
+            .await?;
+    }
+    Ok(response)
 }
 
 /// Whether this caller holds `action` on this object.
@@ -920,6 +1183,7 @@ async fn resolve_requested_lock(
 /// Takes and returns the response because two operations have to read their own body: a
 /// `CreateMultipartUpload` for the upload id, and a plaintext `CompleteMultipartUpload`
 /// for the `<Error>` document AWS can put inside a `200`.
+#[allow(clippy::too_many_arguments)]
 async fn record_requested_lock(
     state: &AppState,
     bucket: &Bucket,
@@ -927,6 +1191,7 @@ async fn record_requested_lock(
     operation: Operation,
     upload_id: Option<&str>,
     requested: Option<ObjectLock>,
+    bypass: Bypass,
     response: Response,
 ) -> Result<Response, GatewayError> {
     if !bucket.lock.enabled {
@@ -966,15 +1231,23 @@ async fn record_requested_lock(
             Ok(response)
         }
 
-        // A delete leaves no object, so it must leave no lock row either. By here the row
-        // can only be an expired one — the check before the forward refused anything else
-        // — and an expired row outliving its object would make the *next* object at that
-        // key report a retention it was never written under. The encrypted path clears it
+        // A delete leaves no object, so it must leave no lock row either: a row outliving
+        // its object would make the *next* object at that key report a retention it was
+        // never written under. By here the row is either an expired one — the check before
+        // the forward refused anything else — or a `GOVERNANCE` retention this caller was
+        // allowed to bypass, which is why `bypass` is passed on. Reached only after a 2xx
+        // on *this* key, so the object really is gone. The encrypted path clears the row
         // inside the delete's own transaction.
         Operation::DeleteObject if bucket.mode != BucketMode::ExternalEncrypted => {
             state
                 .locks
-                .set_object_lock_if_unprotected(&bucket.id, key, ObjectLock::default(), now_epoch())
+                .set_object_lock_if_unprotected(
+                    &bucket.id,
+                    key,
+                    ObjectLock::default(),
+                    bypass,
+                    now_epoch(),
+                )
                 .await?;
             Ok(response)
         }
@@ -1026,7 +1299,7 @@ async fn record_requested_lock(
             // as accepted — a retention that landed after the check and before the write.
             if !state
                 .locks
-                .set_object_lock_if_unprotected(&bucket.id, key, lock, now_epoch())
+                .set_object_lock_if_unprotected(&bucket.id, key, lock, bypass, now_epoch())
                 .await?
             {
                 tracing::error!(
@@ -1369,12 +1642,23 @@ mod tests {
                     )
                         .into_response();
                 }
-                // The two shapes a lock test needs from a backend it cannot otherwise
+                // The three shapes a lock test needs from a backend it cannot otherwise
                 // steer. A key under `refuse-abort/` answers `404 NoSuchUpload` to an
                 // abort, as a backend does for an upload that is not there; a key under
                 // `complete-error/` answers S3's `200` with an `<Error>` body, which is
                 // how `CompleteMultipartUpload` reports a failure it discovered after the
-                // status line had already gone out.
+                // status line had already gone out; a key under `refuse-delete/` fails its
+                // delete outright, which is the case where a lock row has to survive a
+                // batch that answered `200`.
+                if req.uri().path().contains("/refuse-delete/")
+                    && req.method() == http::Method::DELETE
+                {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "<?xml version=\"1.0\"?><Error><Code>SlowDown</Code></Error>".to_string(),
+                    )
+                        .into_response();
+                }
                 if req.uri().path().contains("/refuse-abort/")
                     && req.method() == http::Method::DELETE
                 {
@@ -1727,6 +2011,7 @@ mod tests {
                 Arc::new(gateway_proxy::InMemoryObjectIndex::new()),
                 Arc::new(gateway_proxy::InMemoryBucketKeys::new()),
                 gateway_crypto::DEFAULT_CHUNK_SIZE,
+                test_version_ids(),
             )),
             locks: Arc::new(InMemoryLockStore::new()),
             index: Arc::new(gateway_proxy::InMemoryObjectIndex::new()),
@@ -1798,6 +2083,7 @@ mod tests {
             index.clone(),
             Arc::new(gateway_proxy::InMemoryBucketKeys::new()),
             gateway_crypto::DEFAULT_CHUNK_SIZE,
+            test_version_ids(),
         ));
         state.versions = Arc::new(VersioningGateway::new(index.clone(), test_version_ids()));
         state.object_lock = Arc::new(gateway_proxy::ObjectLockGateway::new(
@@ -3034,6 +3320,7 @@ mod tests {
                     retain_until: Some(now_epoch() + 86_400),
                     legal_hold: false,
                 },
+                Bypass::default(),
                 now_epoch(),
             )
             .await
@@ -3079,6 +3366,812 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A lock record that protects, or one that expired, as `now` sees it.
+    fn lock_of(
+        mode: gateway_core::RetentionMode,
+        seconds_from_now: i64,
+    ) -> gateway_core::ObjectLock {
+        gateway_core::ObjectLock {
+            mode: Some(mode),
+            retain_until: Some(now_epoch() + seconds_from_now),
+            legal_hold: false,
+        }
+    }
+
+    /// Put a lock straight into the store, as a `PUT ?retention` would have left it.
+    async fn locked(locks: &InMemoryLockStore, key: &str, lock: gateway_core::ObjectLock) {
+        locks
+            .set_object_lock_if_unprotected("bkt-5", key, lock, Bypass::default(), now_epoch())
+            .await
+            .unwrap();
+    }
+
+    /// A `Delete` document naming `keys`.
+    fn delete_document(keys: &[&str]) -> String {
+        delete_document_with(&keys.iter().map(|key| (*key, None)).collect::<Vec<_>>())
+    }
+
+    /// The same, with a `<VersionId>` on the entries that name one.
+    fn delete_document_with(entries: &[(&str, Option<&str>)]) -> String {
+        let objects: String = entries
+            .iter()
+            .map(|(key, version)| match version {
+                Some(version) => {
+                    format!("<Object><Key>{key}</Key><VersionId>{version}</VersionId></Object>")
+                }
+                None => format!("<Object><Key>{key}</Key></Object>"),
+            })
+            .collect();
+        format!("<Delete>{objects}</Delete>")
+    }
+
+    /// Whether an operation can destroy or replace an object's bytes, and so has to be
+    /// refused over a protected key.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Gate {
+        /// Refused for the whole request: by [`refuse_protected_write`] on the plaintext
+        /// modes, and inside the index transaction on `external_encrypted` — except
+        /// `CreateMultipartUpload`, which the gate answers on all three.
+        Checked,
+        /// Refused per key, because a batch's answer is per key: `bulk_delete_under_lock`
+        /// on a plaintext bucket, the encrypted gateway's own loop on the other.
+        PerKey,
+        /// Writes no object and deletes none, so a lock has nothing to say about it.
+        NotAWrite,
+    }
+
+    /// Classify every operation, exhaustively.
+    ///
+    /// The point of this function is the `match`: adding a variant to `Operation` does not
+    /// compile until it is classified here, so a new write path cannot quietly arrive
+    /// without somebody having decided whether a lock must refuse it. ADR-002 §6 asks for
+    /// one enforcement point that no mode-specific path is a second route around, and the
+    /// only way to keep that true as the subset grows is to make growing it say so.
+    fn gate_of(operation: Operation) -> Gate {
+        match operation {
+            Operation::PutObject
+            | Operation::DeleteObject
+            | Operation::CreateMultipartUpload
+            | Operation::CompleteMultipartUpload => Gate::Checked,
+            Operation::DeleteObjects => Gate::PerKey,
+            // `UploadPart` writes a part, not the object: there is nothing at the key yet
+            // to protect, and the completion that creates one is checked. `Abort` destroys
+            // nothing but the caller's own unfinished parts and ADR-002 §6 never refuses
+            // it.
+            Operation::UploadPart | Operation::AbortMultipartUpload => Gate::NotAWrite,
+            Operation::ListBuckets
+            | Operation::HeadBucket
+            | Operation::GetBucketLocation
+            | Operation::ListObjects
+            | Operation::ListMultipartUploads
+            | Operation::ListParts
+            | Operation::GetObject
+            | Operation::HeadObject => Gate::NotAWrite,
+            // The lock verbs change the lock rather than the bytes, so they are refused
+            // by ADR-002 §6's own transition matrix and not by the write gate.
+            Operation::GetBucketObjectLockConfiguration
+            | Operation::PutBucketObjectLockConfiguration
+            | Operation::GetObjectRetention
+            | Operation::PutObjectRetention
+            | Operation::GetObjectLegalHold
+            | Operation::PutObjectLegalHold => Gate::NotAWrite,
+            // ADR-002 §1's versioning surface. `GET ?versioning` and `GET ?versions`
+            // report; `PUT ?versioning` looks like the one configuration change in the
+            // family and cannot be one on this deployment — every outcome is a no-op, a
+            // `409` or a `501` (§1) — so none of the three can reach an object's bytes.
+            Operation::GetBucketVersioning
+            | Operation::PutBucketVersioning
+            | Operation::ListObjectVersions => Gate::NotAWrite,
+        }
+    }
+
+    #[tokio::test]
+    async fn every_path_that_writes_or_deletes_an_object_passes_a_lock_check() {
+        // ADR-002's acceptance criterion in one test: no path writes or deletes without
+        // passing the check. Each operation below is *driven* against a locked key on a
+        // plaintext bucket and must be refused; `gate_of` is what makes the list
+        // exhaustive, so an operation added later cannot be left off it.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        locked(
+            &locks,
+            "a.jpg",
+            lock_of(gateway_core::RetentionMode::Compliance, 86_400),
+        )
+        .await;
+
+        let state = || state_with_locks(&engine, vault_rules(&[]), locks.clone());
+        let attempts: Vec<(Operation, Request)> = vec![
+            (
+                Operation::PutObject,
+                signed_with("PUT", VAULT, "", "sa-1", &[], "replacement"),
+            ),
+            (
+                Operation::DeleteObject,
+                signed_with("DELETE", VAULT, "", "sa-1", &[], ""),
+            ),
+            (
+                Operation::CreateMultipartUpload,
+                signed_with("POST", VAULT, "uploads=", "sa-1", &[], ""),
+            ),
+            (
+                Operation::CompleteMultipartUpload,
+                signed_with(
+                    "POST",
+                    VAULT,
+                    &format!("uploadId={BACKEND_UPLOAD_ID}"),
+                    "sa-1",
+                    &[],
+                    "<CompleteMultipartUpload/>",
+                ),
+            ),
+        ];
+
+        for (operation, request) in attempts {
+            let (status, body) = send(state(), request).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{} was not refused: {body}",
+                operation.name()
+            );
+            assert_eq!(error_code(&body), "AccessDenied", "{}", operation.name());
+            assert_eq!(
+                gate_of(operation),
+                Gate::Checked,
+                "{} is refused but not classified as a checked write",
+                operation.name()
+            );
+        }
+
+        // `DeleteObjects` is the one whose refusal is a `200` with a per-key `<Error>`,
+        // which is why it is not in the loop above and has a test of its own.
+        assert_eq!(gate_of(Operation::DeleteObjects), Gate::PerKey);
+
+        // Nothing reached the object. The engine sees the internal bucket being
+        // provisioned, which addresses no key.
+        assert!(
+            !engine
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|seen| seen.contains("/bkt-5/a.jpg")),
+            "a refused write reached the backend: {:?}",
+            engine.seen.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bulk_delete_refuses_the_locked_keys_and_takes_the_rest() {
+        // ADR-002 §6: a locked key is an `<Error>` inside a `200`, not a failed batch.
+        // Before this, `aws s3 rm --recursive` over a vault deleted everything in it —
+        // `DeleteObjects` was the one write path a lock did not reach.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        locked(
+            &locks,
+            "locked.bin",
+            lock_of(gateway_core::RetentionMode::Compliance, 86_400),
+        )
+        .await;
+        locked(
+            &locks,
+            "held.bin",
+            gateway_core::ObjectLock {
+                legal_hold: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        // An expired row protects nothing, so its object goes — and the row goes with it.
+        locked(
+            &locks,
+            "expired.bin",
+            lock_of(gateway_core::RetentionMode::Governance, -1),
+        )
+        .await;
+
+        let (status, body) = send(
+            state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+            signed_with(
+                "POST",
+                "/vault",
+                "delete=",
+                "sa-1",
+                &[],
+                &delete_document(&["locked.bin", "held.bin", "free.bin", "expired.bin"]),
+            ),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for refused in ["locked.bin", "held.bin"] {
+            assert!(
+                body.contains(&format!(
+                    "<Error><Key>{refused}</Key><Code>AccessDenied</Code>"
+                )),
+                "{refused} is not refused in: {body}"
+            );
+        }
+        for deleted in ["free.bin", "expired.bin"] {
+            assert!(
+                body.contains(&format!("<Deleted><Key>{deleted}</Key></Deleted>")),
+                "{deleted} is not reported deleted in: {body}"
+            );
+        }
+
+        // The refused keys never reached the backend, and the rest did — one signed
+        // `DELETE` each, because a forwarded batch cannot carry a per-key answer.
+        let seen = engine.seen.lock().unwrap().clone();
+        for refused in ["locked.bin", "held.bin"] {
+            assert!(
+                !seen.iter().any(|request| request.contains(refused)),
+                "{refused} reached the backend: {seen:?}"
+            );
+        }
+        for deleted in ["free.bin", "expired.bin"] {
+            assert!(
+                seen.contains(&format!("DELETE /bkt-5/{deleted}")),
+                "{deleted} was not deleted on the backend: {seen:?}"
+            );
+        }
+
+        // The expired row went with its object. A row that outlived it would make the next
+        // object written at that key report a retention it was never written under.
+        assert!(locks
+            .object_lock("bkt-5", "expired.bin")
+            .await
+            .unwrap()
+            .is_none());
+        // And the locks that refused are untouched.
+        assert!(locks
+            .object_lock("bkt-5", "locked.bin")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn a_bulk_delete_entry_may_name_a_version_and_it_has_to_be_the_current_one() {
+        // ADR-002 §2 accepts a version id on a batch's entries as it does on
+        // `DeleteObject`, and `s3_resign` strips only the one in a query — a body's ids
+        // belong to whoever owns the batch, which is this. A stale one deletes nothing.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let state = || state_with_locks(&engine, vault_rules(&[]), locks.clone());
+
+        // The id a read reports is the id a delete accepts.
+        let (status, headers, _) = send_response(state(), signed("GET", VAULT, "", "sa-1")).await;
+        assert_eq!(status, StatusCode::OK);
+        let current = version_id_of(&headers).expect("a lock bucket reports its version");
+
+        let (status, body) = send(
+            state(),
+            signed_with(
+                "POST",
+                "/vault",
+                "delete=",
+                "sa-1",
+                &[],
+                &delete_document_with(&[
+                    ("a.jpg", Some(&current)),
+                    // A well-shaped id from another deployment, and the literal reserved
+                    // for the unversioned presentation: neither names a current version.
+                    ("stale.bin", Some("r9Qh2v1pL0sYc8KmTbN4wXeZ")),
+                    ("nulled.bin", Some("null")),
+                    ("plain.bin", None),
+                ]),
+            ),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for refused in ["stale.bin", "nulled.bin"] {
+            assert!(
+                body.contains(&format!(
+                    "<Error><Key>{refused}</Key><Code>NoSuchVersion</Code>"
+                )),
+                "{refused} was not refused as a stale version: {body}"
+            );
+        }
+        for deleted in ["a.jpg", "plain.bin"] {
+            assert!(
+                body.contains(&format!("<Deleted><Key>{deleted}</Key></Deleted>")),
+                "{deleted} was not deleted: {body}"
+            );
+        }
+
+        let seen = engine.seen.lock().unwrap().clone();
+        // Naming a version is enough to take the batch apart, because the id must not be
+        // forwarded — a backend with versioning off refuses it outright, and on an
+        // `external` bucket over a real versioned S3 it would address a version of that
+        // bucket's own history.
+        assert!(
+            !seen.contains(&"POST /bkt-5?delete=".to_string()),
+            "a batch naming a version was forwarded whole: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|request| request.contains("versionId")),
+            "a gateway-minted version id reached the backend: {seen:?}"
+        );
+        for refused in ["stale.bin", "nulled.bin"] {
+            // The `HEAD` that read the key's current version is expected; a `DELETE` is
+            // the thing a stale id must not reach.
+            assert!(
+                !seen.contains(&format!("DELETE /bkt-5/{refused}")),
+                "{refused} was deleted despite a stale version: {seen:?}"
+            );
+        }
+        assert!(
+            seen.contains(&"DELETE /bkt-5/a.jpg".to_string()),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_locked_key_answers_a_batch_entry_exactly_as_it_answers_a_single_delete() {
+        // An entry of a batch stands for the verb it names, so it has to answer what that
+        // verb answers — including the order the two refusals come in. On every mode a
+        // stale `?versionId=` beats the lock, because the comparison is the first thing in
+        // the encrypted delete's transaction and runs before the write gate on a plaintext
+        // one. A batch that answered `AccessDenied` where the single verb answers
+        // `NoSuchVersion` would be a third behaviour to keep in agreement with two.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let state = || state_with_locks(&engine, vault_rules(&[]), locks.clone());
+
+        let (status, headers, _) = send_response(state(), signed("GET", VAULT, "", "sa-1")).await;
+        assert_eq!(status, StatusCode::OK);
+        let current = version_id_of(&headers).expect("a lock bucket reports its version");
+
+        locked(
+            &locks,
+            "a.jpg",
+            lock_of(gateway_core::RetentionMode::Compliance, 86_400),
+        )
+        .await;
+
+        // The single verb, for both ids, is the reference the batch is held to.
+        for (id, code) in [
+            (current.as_str(), "AccessDenied"),
+            ("r9Qh2v1pL0sYc8KmTbN4wXeZ", "NoSuchVersion"),
+        ] {
+            let (_, single) = send(
+                state(),
+                signed_with("DELETE", VAULT, &format!("versionId={id}"), "sa-1", &[], ""),
+            )
+            .await;
+            assert_eq!(error_code(&single), code, "DELETE ?versionId={id}");
+
+            let (status, batch) = send(
+                state(),
+                signed_with(
+                    "POST",
+                    "/vault",
+                    "delete=",
+                    "sa-1",
+                    &[],
+                    &delete_document_with(&[("a.jpg", Some(id))]),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{batch}");
+            assert!(
+                batch.contains(&format!("<Error><Key>a.jpg</Key><Code>{code}</Code>")),
+                "the batch and the single delete disagree for ?versionId={id}: {batch}"
+            );
+        }
+
+        // An entry naming no version answers the lock, as the unqualified verb does.
+        let (status, batch) = send(
+            state(),
+            signed_with(
+                "POST",
+                "/vault",
+                "delete=",
+                "sa-1",
+                &[],
+                &delete_document(&["a.jpg"]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            batch.contains("<Error><Key>a.jpg</Key><Code>AccessDenied</Code>"),
+            "{batch}"
+        );
+        assert!(locks.object_lock("bkt-5", "a.jpg").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_bulk_delete_with_nothing_locked_is_still_one_request_to_the_backend() {
+        // The ordinary case must not become a thousand round trips because the bucket has
+        // locking on. Nothing refused means the batch is forwarded exactly as it arrived.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+
+        let (status, _) = send(
+            state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+            signed_with(
+                "POST",
+                "/vault",
+                "delete=",
+                "sa-1",
+                &[],
+                &delete_document(&["a.bin", "b.bin", "c.bin"]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let seen = engine.seen.lock().unwrap().clone();
+        assert!(
+            seen.contains(&"POST /bkt-5?delete=".to_string()),
+            "the batch was not forwarded as one request: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|request| request.starts_with("DELETE ")),
+            "the batch was taken apart with nothing to refuse: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bypassed_key_the_backend_kept_keeps_its_retention() {
+        // The defect CTO review caught on PR #21. Clearing a lock row for a key the
+        // backend did not actually delete leaves the object standing with its retention
+        // gone — the one outcome this whole feature exists to prevent. Without the bypass
+        // it could not happen, because a row that survives a refusal is an expired one;
+        // with the bypass the row can be a `GOVERNANCE` retention still in force.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let kept = "refuse-delete/kept.bin";
+        let taken = "bulk/taken.bin";
+        let held = "bulk/held.bin";
+        locked(
+            &locks,
+            kept,
+            lock_of(gateway_core::RetentionMode::Governance, 86_400),
+        )
+        .await;
+        locked(
+            &locks,
+            taken,
+            lock_of(gateway_core::RetentionMode::Governance, 86_400),
+        )
+        .await;
+        // A legal hold in the same batch, so the run also takes the per-key path for a
+        // reason other than the bypass and the two cannot be confused.
+        locked(
+            &locks,
+            held,
+            gateway_core::ObjectLock {
+                legal_hold: true,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let (status, body) = send(
+            state_with_locks(&engine, vault_rules(&["lock_bypass"]), locks.clone()),
+            signed_with(
+                "POST",
+                "/vault",
+                "delete=",
+                "sa-1",
+                &[("x-amz-bypass-governance-retention", "true")],
+                &delete_document(&[kept, taken, held]),
+            ),
+        )
+        .await;
+
+        // The batch succeeds, as ADR-002 §6 wants, and reports each key for itself.
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.contains(&format!(
+                "<Error><Key>{kept}</Key><Code>InternalError</Code>"
+            )),
+            "the backend's failure is not reported: {body}"
+        );
+        assert!(
+            body.contains(&format!("<Deleted><Key>{taken}</Key></Deleted>")),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!(
+                "<Error><Key>{held}</Key><Code>AccessDenied</Code>"
+            )),
+            "{body}"
+        );
+
+        // The point of the test: the object the backend kept kept its retention, and the
+        // one it deleted did not keep a row to hand to the next object at that key.
+        assert_eq!(
+            locks
+                .object_lock("bkt-5", kept)
+                .await
+                .unwrap()
+                .and_then(|lock| lock.retention())
+                .map(|(mode, _)| mode),
+            Some(gateway_core::RetentionMode::Governance),
+            "a bypassed key the backend refused lost its retention"
+        );
+        assert!(locks.object_lock("bkt-5", taken).await.unwrap().is_none());
+        assert!(locks.object_lock("bkt-5", held).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_batch_relying_on_the_bypass_is_never_forwarded_whole() {
+        // The forwarded path cannot say which keys the backend took, so it may only ever
+        // drop rows that protect nobody. A single key relying on the bypass is enough to
+        // send the whole batch down the per-key path — which is what keeps the case above
+        // out of the forwarded path rather than merely rare there.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let bypassed = "refuse-delete/live.bin";
+        locked(
+            &locks,
+            bypassed,
+            lock_of(gateway_core::RetentionMode::Governance, 86_400),
+        )
+        .await;
+        // An expired row beside it: expired rows are exactly what the forwarded path is
+        // still allowed to carry, and they must not drag the live one onto it.
+        locked(
+            &locks,
+            "bulk/expired.bin",
+            lock_of(gateway_core::RetentionMode::Governance, -1),
+        )
+        .await;
+
+        let (status, _) = send(
+            state_with_locks(&engine, vault_rules(&["lock_bypass"]), locks.clone()),
+            signed_with(
+                "POST",
+                "/vault",
+                "delete=",
+                "sa-1",
+                &[("x-amz-bypass-governance-retention", "true")],
+                &delete_document(&[bypassed, "bulk/expired.bin"]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let seen = engine.seen.lock().unwrap().clone();
+        assert!(
+            !seen.contains(&"POST /bkt-5?delete=".to_string()),
+            "a batch relying on the bypass was forwarded whole: {seen:?}"
+        );
+        assert!(
+            seen.contains(&format!("DELETE /bkt-5/{bypassed}")),
+            "{seen:?}"
+        );
+        assert!(
+            locks
+                .object_lock("bkt-5", bypassed)
+                .await
+                .unwrap()
+                .is_some(),
+            "the live retention was cleared for a key the backend refused"
+        );
+
+        // A batch whose only rows are expired still goes down the forwarded path, which
+        // is the whole reason that path survives: it is the ordinary case, and an expired
+        // row protects nobody whether or not the backend took its key.
+        let plain = Arc::new(InMemoryLockStore::new());
+        locked(
+            &plain,
+            "bulk/stale.bin",
+            lock_of(gateway_core::RetentionMode::Compliance, -1),
+        )
+        .await;
+        let (status, _) = send(
+            state_with_locks(&engine, vault_rules(&["lock_bypass"]), plain.clone()),
+            signed_with(
+                "POST",
+                "/vault",
+                "delete=",
+                "sa-1",
+                &[("x-amz-bypass-governance-retention", "true")],
+                &delete_document(&["bulk/stale.bin"]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            engine
+                .seen
+                .lock()
+                .unwrap()
+                .contains(&"POST /bkt-5?delete=".to_string()),
+            "an all-expired batch was not forwarded as one request"
+        );
+        assert!(plain
+            .object_lock("bkt-5", "bulk/stale.bin")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_governance_retention_yields_to_a_bypass_the_caller_holds_and_to_nothing_less() {
+        // ADR-002 §4 and §6. Three requests that all look alike to a reader of the wire
+        // and must not behave alike: the header with the grant relaxes a GOVERNANCE
+        // retention, the header without it is refused, and the grant without the header
+        // relaxes nothing — a `lock_bypass` holder does not delete locked objects by
+        // accident.
+        let engine = fake_engine().await;
+        let bypass_header = ("x-amz-bypass-governance-retention", "true");
+
+        // The grant, and the header.
+        let locks = Arc::new(InMemoryLockStore::new());
+        locked(
+            &locks,
+            "a.jpg",
+            lock_of(gateway_core::RetentionMode::Governance, 86_400),
+        )
+        .await;
+        let (status, body) = send(
+            state_with_locks(&engine, vault_rules(&["lock_bypass"]), locks.clone()),
+            signed_with("DELETE", VAULT, "", "sa-1", &[bypass_header], ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            engine
+                .seen
+                .lock()
+                .unwrap()
+                .contains(&"DELETE /bkt-5/a.jpg".to_string()),
+            "the bypassed delete never reached the backend"
+        );
+        // The row went with the object it was protecting.
+        assert!(locks.object_lock("bkt-5", "a.jpg").await.unwrap().is_none());
+
+        // The header, no grant. Refused with the same opaque answer the operation gets
+        // without the header, so the header is not an oracle for which grants are held.
+        let locks = Arc::new(InMemoryLockStore::new());
+        locked(
+            &locks,
+            "a.jpg",
+            lock_of(gateway_core::RetentionMode::Governance, 86_400),
+        )
+        .await;
+        let (status, body) = send(
+            state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+            signed_with("DELETE", VAULT, "", "sa-1", &[bypass_header], ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&body), "AccessDenied");
+        assert!(locks.object_lock("bkt-5", "a.jpg").await.unwrap().is_some());
+
+        // The grant, no header.
+        let (status, body) = send(
+            state_with_locks(&engine, vault_rules(&["lock_bypass"]), locks.clone()),
+            signed_with("DELETE", VAULT, "", "sa-1", &[], ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&body), "AccessDenied");
+        assert!(locks.object_lock("bkt-5", "a.jpg").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn the_bypass_header_is_refused_on_a_request_that_would_not_have_needed_it() {
+        // ADR-002 §4: the header without `lock_bypass` is `403`, whatever the object's
+        // lock turns out to be. Refusing it only where it would have made a difference
+        // would make sending it a way to ask which objects are under a GOVERNANCE
+        // retention and which are not locked at all.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+
+        let (status, body) = send(
+            state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+            signed_with(
+                "DELETE",
+                "/vault/never-locked.jpg",
+                "",
+                "sa-1",
+                &[("x-amz-bypass-governance-retention", "true")],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(error_code(&body), "AccessDenied");
+
+        // A value that is not `true` is treated as absent, as AWS treats it — so the same
+        // request with `false` is an ordinary delete and needs no grant.
+        let (status, _) = send(
+            state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+            signed_with(
+                "DELETE",
+                "/vault/never-locked.jpg",
+                "",
+                "sa-1",
+                &[("x-amz-bypass-governance-retention", "false")],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn neither_compliance_nor_a_legal_hold_yields_to_a_bypass() {
+        // The two irreducible refusals of ADR-002 §6, asserted against the strongest
+        // caller the product has: every grant, and the header. A COMPLIANCE retention is
+        // the one thing no credential can undo, and a legal hold is relaxed by
+        // `PUT ?legal-hold OFF` and by nothing else — not by a header, not by a grant.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        locked(
+            &locks,
+            "compliance.bin",
+            lock_of(gateway_core::RetentionMode::Compliance, 86_400),
+        )
+        .await;
+        // A hold over a retention that lapsed yesterday: the hold alone is doing the work.
+        locked(
+            &locks,
+            "held.bin",
+            gateway_core::ObjectLock {
+                legal_hold: true,
+                ..lock_of(gateway_core::RetentionMode::Governance, -1)
+            },
+        )
+        .await;
+
+        for key in ["compliance.bin", "held.bin"] {
+            for method in ["PUT", "DELETE"] {
+                let (status, body) = send(
+                    state_with_locks(
+                        &engine,
+                        vault_rules(&["lock_read", "lock_write", "lock_bypass"]),
+                        locks.clone(),
+                    ),
+                    signed_with(
+                        method,
+                        &format!("/vault/{key}"),
+                        "",
+                        "sa-1",
+                        &[("x-amz-bypass-governance-retention", "true")],
+                        "bytes",
+                    ),
+                )
+                .await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {key}: {body}");
+                assert_eq!(error_code(&body), "AccessDenied", "{method} {key}");
+            }
+        }
+
+        // And a batch is no softer than a single request.
+        let (status, body) = send(
+            state_with_locks(
+                &engine,
+                vault_rules(&["lock_read", "lock_write", "lock_bypass"]),
+                locks.clone(),
+            ),
+            signed_with(
+                "POST",
+                "/vault",
+                "delete=",
+                "sa-1",
+                &[("x-amz-bypass-governance-retention", "true")],
+                &delete_document(&["compliance.bin", "held.bin"]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body.matches("<Code>AccessDenied</Code>").count(),
+            2,
+            "{body}"
+        );
     }
 
     #[tokio::test]
@@ -3385,7 +4478,13 @@ mod tests {
             .await
             .unwrap();
         locks
-            .set_object_lock_if_unprotected("bkt-5", "raced.bin", protected, now_epoch())
+            .set_object_lock_if_unprotected(
+                "bkt-5",
+                "raced.bin",
+                protected,
+                Bypass::default(),
+                now_epoch(),
+            )
             .await
             .unwrap();
 
@@ -3398,6 +4497,7 @@ mod tests {
             Operation::CompleteMultipartUpload,
             Some(BACKEND_UPLOAD_ID),
             Some(protected),
+            Bypass::default(),
             "engine-ok".into_response(),
         )
         .await;
@@ -3492,7 +4592,13 @@ mod tests {
             legal_hold: false,
         };
         locks
-            .set_object_lock_if_unprotected("bkt-5", "locked.bin", compliance, now_epoch())
+            .set_object_lock_if_unprotected(
+                "bkt-5",
+                "locked.bin",
+                compliance,
+                Bypass::default(),
+                now_epoch(),
+            )
             .await
             .unwrap();
 
@@ -3595,7 +4701,13 @@ mod tests {
 
         for (method, body) in [("DELETE", ""), ("PUT", "bytes")] {
             locks
-                .set_object_lock_if_unprotected("bkt-5", "a.jpg", expired, now_epoch())
+                .set_object_lock_if_unprotected(
+                    "bkt-5",
+                    "a.jpg",
+                    expired,
+                    Bypass::default(),
+                    now_epoch(),
+                )
                 .await
                 .unwrap();
             assert!(locks.object_lock("bkt-5", "a.jpg").await.unwrap().is_some());
@@ -4123,6 +5235,7 @@ mod tests {
                 Arc::new(gateway_proxy::InMemoryObjectIndex::new()),
                 Arc::new(gateway_proxy::InMemoryBucketKeys::new()),
                 gateway_crypto::DEFAULT_CHUNK_SIZE,
+                test_version_ids(),
             )),
             locks: Arc::new(InMemoryLockStore::new()),
             index: Arc::new(gateway_proxy::InMemoryObjectIndex::new()),

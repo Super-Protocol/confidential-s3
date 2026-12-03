@@ -295,11 +295,43 @@ pub fn location_constraint(region: &str) -> String {
     )
 }
 
+/// One `<Object>` of a `Delete` document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteTarget {
+    pub key: String,
+    /// The entry's own `<VersionId>`, where it has one.
+    ///
+    /// ADR-002 §2 accepts a version id here as it does on `DeleteObject`, and it has to
+    /// be *validated* rather than passed along: it is this deployment's id, minted over
+    /// what identifies the stored bytes, and a backend has never heard of that namespace.
+    /// The `?versionId=` in a query is stripped by `s3_resign`; this one lives in a body
+    /// and so belongs to whoever owns the batch, which is the Object Lock enforcement.
+    pub version_id: Option<String>,
+}
+
 /// The `Delete` document of a `DeleteObjects` request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeleteRequest {
-    pub keys: Vec<String>,
+    pub objects: Vec<DeleteTarget>,
     pub quiet: bool,
+}
+
+impl DeleteRequest {
+    /// The keys, in the order the document named them.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.objects.iter().map(|object| object.key.as_str())
+    }
+
+    /// Whether any entry names a version.
+    ///
+    /// A batch that does cannot be forwarded as it arrived: the id would reach a backend
+    /// that does not know it, refused outright where versioning is off and addressing
+    /// *that* bucket's history on an `external` bucket over a real versioned S3.
+    pub fn names_a_version(&self) -> bool {
+        self.objects
+            .iter()
+            .any(|object| object.version_id.is_some())
+    }
 }
 
 /// Parse a `DeleteObjects` body.
@@ -311,17 +343,42 @@ pub fn parse_delete_request(body: &[u8]) -> Result<DeleteRequest, GatewayError> 
 
     loop {
         match reader.read_event_into(&mut buf).map_err(malformed)? {
-            Event::Start(element) => path.push(local_name(element.name().as_ref())),
+            Event::Start(element) => {
+                let name = local_name(element.name().as_ref());
+                // A new entry, so its `Key` and `VersionId` are read into the same
+                // target. Reading them into two parallel lists was the first shape and
+                // was wrong: an entry without a version would shift every later id onto
+                // the wrong key, which is a delete of the wrong object.
+                if name == "Object" && path.as_slice() == ["Delete"] {
+                    request.objects.push(DeleteTarget {
+                        key: String::new(),
+                        version_id: None,
+                    });
+                }
+                path.push(name);
+            }
             Event::End(_) => {
                 path.pop();
             }
             Event::Text(text) => {
                 let value = text.unescape().map_err(malformed)?.into_owned();
                 match path.as_slice() {
-                    [root, object, key]
-                        if root == "Delete" && object == "Object" && key == "Key" =>
+                    [root, object, field]
+                        if root == "Delete" && object == "Object" && field == "Key" =>
                     {
-                        request.keys.push(value)
+                        if let Some(target) = request.objects.last_mut() {
+                            target.key = value;
+                        }
+                    }
+                    [root, object, field]
+                        if root == "Delete" && object == "Object" && field == "VersionId" =>
+                    {
+                        if let Some(target) = request.objects.last_mut() {
+                            // An empty element names nothing, exactly as an empty
+                            // `?versionId=` does, and is treated as absent.
+                            let value = value.trim().to_string();
+                            target.version_id = (!value.is_empty()).then_some(value);
+                        }
                     }
                     [root, quiet] if root == "Delete" && quiet == "Quiet" => {
                         request.quiet = value.trim().eq_ignore_ascii_case("true")
@@ -335,7 +392,10 @@ pub fn parse_delete_request(body: &[u8]) -> Result<DeleteRequest, GatewayError> 
         buf.clear();
     }
 
-    if request.keys.is_empty() {
+    // An `<Object/>` with no `<Key>` names nothing; it is dropped rather than turned into
+    // a delete of the empty key.
+    request.objects.retain(|object| !object.key.is_empty());
+    if request.objects.is_empty() {
         return Err(GatewayError::MalformedXml(
             "a DeleteObjects request must name at least one object".into(),
         ));
@@ -559,12 +619,47 @@ mod tests {
             <Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
               <Quiet>false</Quiet>
               <Object><Key>bulk/1</Key></Object>
-              <Object><Key>bulk/2</Key><VersionId>ignored</VersionId></Object>
+              <Object><Key>bulk/2</Key><VersionId>v2</VersionId></Object>
+              <Object><Key>bulk/3</Key><VersionId>  </VersionId></Object>
             </Delete>"#;
 
         let parsed = parse_delete_request(body).unwrap();
-        assert_eq!(parsed.keys, vec!["bulk/1", "bulk/2"]);
+        assert_eq!(
+            parsed.keys().collect::<Vec<_>>(),
+            vec!["bulk/1", "bulk/2", "bulk/3"]
+        );
+        // Each id stays with the key its own `<Object>` named — the pairing is what makes
+        // a mixed batch safe, because a shift by one is a delete of the wrong object.
+        assert_eq!(
+            parsed
+                .objects
+                .iter()
+                .map(|object| object.version_id.as_deref())
+                .collect::<Vec<_>>(),
+            vec![None, Some("v2"), None]
+        );
+        assert!(parsed.names_a_version());
         assert!(!parsed.quiet);
+    }
+
+    #[test]
+    fn a_delete_request_that_names_no_version_says_so() {
+        let body =
+            br#"<Delete><Object><Key>a</Key></Object><Object><Key>b</Key></Object></Delete>"#;
+        assert!(!parse_delete_request(body).unwrap().names_a_version());
+    }
+
+    #[test]
+    fn an_object_entry_with_no_key_is_dropped_rather_than_deleting_the_empty_key() {
+        let body = br#"<Delete><Object/><Object><Key>a</Key></Object></Delete>"#;
+        let parsed = parse_delete_request(body).unwrap();
+        assert_eq!(parsed.keys().collect::<Vec<_>>(), vec!["a"]);
+
+        // And a document whose every entry is empty names nothing at all.
+        assert!(matches!(
+            parse_delete_request(b"<Delete><Object/></Delete>"),
+            Err(GatewayError::MalformedXml(_))
+        ));
     }
 
     #[test]

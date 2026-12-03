@@ -34,6 +34,8 @@
 //! A `hashtext` collision between two different keys costs nothing but a little extra
 //! serialization, which is why the cheap hash is the right one.
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use sqlx::Row;
 
@@ -96,6 +98,32 @@ impl LockStore for PostgresControlPlane {
         .transpose()
     }
 
+    /// One query for the whole batch. A `DeleteObjects` names up to a thousand keys and
+    /// almost none of them have a lock row — rows exist only while an object is locked —
+    /// so a thousand round trips to learn that would be the wrong shape entirely.
+    async fn object_locks(
+        &self,
+        bucket_id: &str,
+        keys: &[String],
+    ) -> Result<HashMap<String, ObjectLock>, GatewayError> {
+        let rows = sqlx::query(&format!(
+            "SELECT object_key, {RETENTION_COLUMNS} FROM object_retention \
+             WHERE bucket_id = $1::uuid AND object_key = ANY($2)"
+        ))
+        .bind(bucket_id)
+        .bind(keys)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store_error)?;
+
+        rows.into_iter()
+            .map(|row| {
+                let key: String = row.get("object_key");
+                Ok((key, lock_from_row(row)?))
+            })
+            .collect()
+    }
+
     async fn change_object_lock(
         &self,
         bucket_id: &str,
@@ -135,12 +163,13 @@ impl LockStore for PostgresControlPlane {
         bucket_id: &str,
         key: &str,
         lock: ObjectLock,
+        bypass: Bypass,
         now: i64,
     ) -> Result<bool, GatewayError> {
         let mut tx = self.pool.begin().await.map_err(store_error)?;
         self.lock_key(&mut tx, bucket_id, key).await?;
 
-        if is_protected(&mut tx, bucket_id, key, now).await? {
+        if is_protected(&mut tx, bucket_id, key, bypass, now).await? {
             tx.rollback().await.map_err(store_error)?;
             return Ok(false);
         }
@@ -311,30 +340,38 @@ impl LockStore for PostgresControlPlane {
 /// says the last writer wins for the object's bytes, and the completing upload *is* the
 /// last writer — so the lock follows the bytes rather than contradicting them. A second
 /// `CreateMultipartUpload` on the key replaces the intent for the same reason.
-/// Whether the key is protected at `now`, read inside the caller's transaction.
+/// Whether the key is protected at `now` against *this* caller, read inside the caller's
+/// transaction.
 ///
 /// `pub(crate)` so [`crate::objects`] can run the same predicate under the same advisory
 /// lock: one spelling of "is this protected", or a lock that holds on one path and not
 /// another.
+///
+/// The row is fetched and [`ObjectLock::blocks`] decides, rather than the predicate being
+/// written a second time in SQL. A `GOVERNANCE` retention a `lock_bypass` caller may
+/// relax, a `COMPLIANCE` one nobody may, and a legal hold nobody may — that is three
+/// cases, and the place they are allowed to be spelled out is ADR-002 §6's one
+/// implementation in `gateway-core`.
 pub(crate) async fn is_protected(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     bucket_id: &str,
     key: &str,
+    bypass: Bypass,
     now: i64,
 ) -> Result<bool, GatewayError> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1 FROM object_retention
-             WHERE bucket_id = $1::uuid AND object_key = $2
-               AND (legal_hold OR retain_until > to_timestamp($3))
-         )",
-    )
+    let lock = sqlx::query(&format!(
+        "SELECT {RETENTION_COLUMNS} FROM object_retention \
+         WHERE bucket_id = $1::uuid AND object_key = $2"
+    ))
     .bind(bucket_id)
     .bind(key)
-    .bind(now as f64)
-    .fetch_one(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
-    .map_err(store_error)
+    .map_err(store_error)?
+    .map(lock_from_row)
+    .transpose()?;
+
+    Ok(lock.is_some_and(|lock| lock.blocks(now, bypass)))
 }
 
 /// Write a lock, or remove the row when it records nothing.

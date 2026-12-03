@@ -690,6 +690,7 @@ fn document(body: String) -> Response {
 mod tests {
     use super::*;
     use crate::encrypted::index::{InMemoryObjectIndex, IndexedDelete, IndexedObject};
+    use gateway_core::object_lock::Bypass;
     use gateway_core::sealed::{MasterKey, MASTER_KEY_BYTES};
     use gateway_core::types::{BucketLock, BucketMode};
     use gateway_crypto::ObjectLayout;
@@ -1149,7 +1150,13 @@ mod tests {
 
         assert_eq!(
             index
-                .delete_object_if_unlocked("bkt", "k", Some("__swarm_encrypted/1"), 0)
+                .delete_object_if_unlocked(
+                    "bkt",
+                    "k",
+                    Some("__swarm_encrypted/1"),
+                    Bypass::default(),
+                    0
+                )
                 .await
                 .unwrap(),
             IndexedDelete::VersionMismatch
@@ -1169,7 +1176,13 @@ mod tests {
         // version at all is unchanged.
         assert_eq!(
             index
-                .delete_object_if_unlocked("bkt", "k", Some("__swarm_encrypted/2"), 0)
+                .delete_object_if_unlocked(
+                    "bkt",
+                    "k",
+                    Some("__swarm_encrypted/2"),
+                    Bypass::default(),
+                    0
+                )
                 .await
                 .unwrap(),
             IndexedDelete::Deleted(Some("__swarm_encrypted/2".into()))

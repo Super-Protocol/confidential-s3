@@ -68,13 +68,43 @@ pub struct ObjectLock {
 }
 
 impl ObjectLock {
-    /// Whether a write or delete of this object must be refused at `now`.
+    /// Whether a write or delete of this object must be refused at `now`, for a caller
+    /// that may bypass nothing.
     ///
     /// A legal hold is independent of the retention and survives its expiry: an object
     /// whose retention lapsed yesterday and whose hold is `ON` is still protected, and
     /// there is no date at which a hold expires by itself (ADR-002 §6).
     pub fn is_protected(&self, now: i64) -> bool {
-        self.legal_hold || self.retain_until.is_some_and(|until| until > now)
+        self.blocks(now, Bypass::default())
+    }
+
+    /// Whether a write or delete must be refused at `now`, given what this caller is
+    /// allowed to bypass — **the one spelling of ADR-002 §6's refusal**.
+    ///
+    /// Every write path asks this question and no path may answer it its own way, which
+    /// is why it lives on the record rather than beside each caller. What `bypass` can
+    /// and cannot reach is the whole of the difference between the two retention modes
+    /// and the whole of what makes a legal hold worth having:
+    ///
+    /// - a **legal hold** blocks whatever the caller holds. There is no grant, header or
+    ///   admin route that lifts one over the API; it is cleared by `PUT ?legal-hold` with
+    ///   `OFF` and `lock_write`, and nothing else.
+    /// - a **`COMPLIANCE`** retention in force blocks the same way. That mode exists to
+    ///   be undoable by nobody, workspace admin included.
+    /// - a **`GOVERNANCE`** retention in force blocks unless the caller both sent
+    ///   `x-amz-bypass-governance-retention: true` and holds `lock_bypass`.
+    pub fn blocks(&self, now: i64, bypass: Bypass) -> bool {
+        if self.legal_hold {
+            return true;
+        }
+        match self.retention() {
+            Some((RetentionMode::Governance, until)) => until > now && !bypass.allows(),
+            Some((RetentionMode::Compliance, until)) => until > now,
+            // A date with no mode is not a shape this store writes — the two are set
+            // together — so it is a corrupt row rather than a relaxable retention, and it
+            // blocks. Reporting such an object as writable would be the wrong failure.
+            None => self.retain_until.is_some_and(|until| until > now),
+        }
     }
 
     /// Whether the lock records nothing, and so should not exist as a row.
@@ -306,8 +336,27 @@ pub struct Bypass {
 }
 
 impl Bypass {
-    fn allows(&self) -> bool {
+    /// Whether a `GOVERNANCE` retention may be relaxed for this caller.
+    pub fn allows(&self) -> bool {
         self.requested && self.granted
+    }
+
+    /// ADR-002 §4: the header without the grant is refused outright, on every operation
+    /// that accepts it, whether or not the object it names is locked at all.
+    ///
+    /// Checked separately from [`Self::allows`] so that the refusal does not depend on
+    /// what the object's lock happens to be: if sending the header only failed when it
+    /// would have made a difference, the header would be an oracle for which objects are
+    /// under a `GOVERNANCE` retention. The code and the body are the opaque
+    /// `403 AccessDenied` every other lock refusal carries.
+    pub fn authorized(&self) -> Result<(), GatewayError> {
+        if self.requested && !self.granted {
+            return Err(GatewayError::Forbidden(format!(
+                "{} was sent by a caller that does not hold lock_bypass",
+                HEADER_BYPASS
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -977,6 +1026,86 @@ mod tests {
         requested: false,
         granted: false,
     };
+
+    #[test]
+    fn what_a_write_or_a_delete_is_refused_by_and_what_bypass_reaches() {
+        // ADR-002 §6's refusal table, which every write path asks through this one
+        // predicate. The three rows that matter are the three it would be easiest to get
+        // wrong in a hurry: COMPLIANCE is not relaxable, a legal hold is not relaxable,
+        // and GOVERNANCE is relaxable only by both halves of the bypass together.
+        assert!(governance(FUTURE_EPOCH).blocks(NOW, NO_BYPASS));
+        assert!(!governance(FUTURE_EPOCH).blocks(NOW, BYPASS));
+        assert!(compliance(FUTURE_EPOCH).blocks(NOW, NO_BYPASS));
+        assert!(
+            compliance(FUTURE_EPOCH).blocks(NOW, BYPASS),
+            "no credential relaxes a COMPLIANCE retention — that is what the mode is"
+        );
+
+        // Half a bypass is no bypass. The header without the grant is refused outright by
+        // `authorized`, and the grant without the header relaxes nothing silently.
+        for half in [
+            Bypass {
+                requested: true,
+                granted: false,
+            },
+            Bypass {
+                requested: false,
+                granted: true,
+            },
+        ] {
+            assert!(governance(FUTURE_EPOCH).blocks(NOW, half), "{:?}", half);
+        }
+
+        // A legal hold blocks whatever the caller holds, and outlives the retention it
+        // was set beside — bypass is for a retention and there is no bypass for a hold.
+        let held = ObjectLock {
+            legal_hold: true,
+            ..governance(NOW - 1)
+        };
+        assert!(held.blocks(NOW, BYPASS));
+        assert!(held.blocks(NOW + 86_400 * 365 * 100, BYPASS));
+
+        // An expired retention protects nothing, so it refuses nothing — bypass or not.
+        assert!(!governance(NOW).blocks(NOW, NO_BYPASS));
+        assert!(!compliance(NOW).blocks(NOW, NO_BYPASS));
+        assert!(!ObjectLock::default().blocks(NOW, NO_BYPASS));
+
+        // A date with no mode is a row this store never writes. It blocks, and no bypass
+        // reaches it: a corrupt row must not read as a relaxable retention.
+        let modeless = ObjectLock {
+            mode: None,
+            retain_until: Some(FUTURE_EPOCH),
+            legal_hold: false,
+        };
+        assert!(modeless.blocks(NOW, BYPASS));
+    }
+
+    #[test]
+    fn the_bypass_header_without_the_grant_is_refused_whatever_the_object() {
+        // ADR-002 §4. Refused on its own rather than only when it would have mattered:
+        // if sending it failed only over a GOVERNANCE object, it would be an oracle for
+        // which objects are under one.
+        let error = Bypass {
+            requested: true,
+            granted: false,
+        }
+        .authorized()
+        .expect_err("the header without the grant is refused");
+        let s3 = error.to_s3_error();
+        assert_eq!(s3.status, 403);
+        assert_eq!(s3.code, "AccessDenied");
+        assert_eq!(s3.message, "Access Denied");
+
+        // The grant with no header is an ordinary request, and so is neither.
+        assert!(Bypass {
+            requested: false,
+            granted: true
+        }
+        .authorized()
+        .is_ok());
+        assert!(NO_BYPASS.authorized().is_ok());
+        assert!(BYPASS.authorized().is_ok());
+    }
 
     #[test]
     fn a_retention_can_always_be_extended_and_governance_upgraded() {

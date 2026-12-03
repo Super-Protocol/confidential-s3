@@ -330,19 +330,111 @@ mode. Losing that race over-protects rather than destroys — the lock lands on 
 overwrite put at the key, which is a lock over bytes the caller did not name rather than no
 lock at all — so they are left with the check and no conditional.
 
-#### What is not enforced yet
+#### What refuses a write, and where it is decided
 
-`DeleteObjects` (`POST /{bucket}?delete`) is **not** checked against a lock, on any mode —
-so `aws s3 rm --recursive` deletes locked objects today. Neither is the
-`x-amz-bypass-governance-retention` relaxation of a `GOVERNANCE` lock implemented, which
-means a `GOVERNANCE` object is currently refused as strictly as a `COMPLIANCE` one on the
-paths that *are* checked. Both are SUP-993; this section exists so that the gap is written
-down somewhere a reader of this file will find it rather than discovered.
+One gate, in front of all three modes: `refuse_protected_write` in
+`crates/gateway/src/server.rs`, before the backend is resolved and before any
+mode-specific write path, so no route is a second way around the check. The exception is
+`DeleteObjects`, whose answer is per key rather than per request — see below.
 
-The paths that are checked: `PutObject`, `CreateMultipartUpload`,
-`CompleteMultipartUpload` and `DeleteObject`.
+| Operation | `internal` / `external` | `external_encrypted` |
+| --- | --- | --- |
+| `PutObject` | the gate, immediately before the forward | inside the index transaction |
+| `DeleteObject` | the gate | inside the index transaction |
+| `CreateMultipartUpload` | the gate | the gate, **advisory** |
+| `CompleteMultipartUpload` | the gate | inside the index transaction |
+| `DeleteObjects` | per key, `bulk_delete` | per key, in the index transaction |
 
-Two more rough edges worth knowing about rather than discovering:
+`CreateMultipartUpload` on an encrypted bucket is the one advisory check in the feature,
+and deliberately so: it has no commit point to be atomic with, and its purpose is to fail
+before a client streams gigabytes into a key the completion will refuse anyway. The
+authoritative refusal is the completion's transaction.
+
+`x-amz-bypass-governance-retention` is decided once per request, in the same place: the
+header alone is nothing, the `lock_bypass` grant alone is nothing, and the header without
+the grant is `403 AccessDenied` **whatever the object's lock turns out to be** — refusing
+it only where it would have mattered would make sending it a way to ask which objects are
+under a `GOVERNANCE` retention. Neither half, nor both, reaches a `COMPLIANCE` retention
+or a legal hold.
+
+#### `DeleteObjects` costs a round trip per key when it refuses one
+
+ADR-002 §6 answers a locked key with an `<Error>` inside an otherwise successful `200` and
+deletes the rest, which is what an SDK removing a prefix expects. A forwarded batch cannot
+carry that answer, so on a lock-enabled **plaintext** bucket the shape depends on what the
+locks say:
+
+- **nothing refused, and no lock in force on any key** — the batch is forwarded exactly as
+  it arrived, one request, and the backend's own `DeleteResult` is the answer. This is the
+  ordinary case and it costs nothing extra;
+- **anything refused, or any key relying on the bypass** — the surviving keys are deleted
+  one signed `DELETE` at a time and the document is composed by the gateway. Only a client
+  that tried to delete locked bytes reaches this. Rewriting the request body instead would
+  mean re-deriving its payload hash and `Content-MD5` and then splicing refusals into
+  whatever the backend answered, which is more machinery than an error path earns.
+
+**A lock row is cleared only for a key the backend confirmed it deleted**, and that is why
+the forwarded path is narrower than "nothing refused" rather than being the default for
+every batch that refuses nothing. Without the bypass a surviving row can only be an
+expired one, which protects nobody, so losing it because the backend failed that key costs
+nothing. *With* the bypass it can be a `GOVERNANCE` retention still in force — and
+clearing that for a key the backend did not delete would leave the object standing with
+its lock gone. A forwarded batch cannot say which keys the backend took without parsing its
+`DeleteResult`, so a batch carrying such a row takes the per-key path, where each outcome
+is known. The encrypted mode has nothing to arrange here: its delete and its row clear are
+one index transaction per key.
+
+**The bypass grant is evaluated at bucket level for a batch**, because a bulk delete names
+no key of its own — the same place `delete` itself is evaluated for it. A `lock_bypass`
+grant scoped to a prefix therefore does not authorize the header on a `DeleteObjects`, and
+the batch is refused `403 AccessDenied` as a whole, while the same caller can bypass each
+of those keys through a single `DeleteObject`. That is the safe direction and it is
+deliberate; per-key evaluation of the bypass would mean a second policy decision per key
+in the batch.
+
+**An entry's `<VersionId>` is validated and never forwarded** (ADR-002 §2). A batch may
+name a version per entry as `DeleteObject` may in its query, and `s3_resign` strips only
+the query form — a body's ids belong to whoever owns the batch. The id is this
+deployment's, minted over what identifies the stored bytes, so handing it to a backend
+means a refusal where versioning is off and a version of somebody else's history on an
+`external` bucket over a real versioned S3. An entry naming a version is therefore enough
+to take the per-key path, where the gateway composes each request itself; an id that does
+not name the key's current version is that key's own
+`<Error><Code>NoSuchVersion</Code></Error>` — **before** the lock is consulted, because
+that is the order the single-key verb takes on every mode, and an entry of a batch has to
+answer what the verb it stands for answers. (It reveals nothing a `HEAD` does not: a lock
+bucket reports `x-amz-version-id` on every response that names an object.) An entry naming
+the key's *current* version, or naming none, answers the lock — `AccessDenied`, opaque.
+On `external_encrypted` the comparison happens
+inside the delete's own transaction; on the plaintext modes it is the window §1 already
+accepts for a version-qualified `DeleteObject`, for the same reason — there is no
+conditional delete to hold the object still with. A bucket **without** locking has no ids
+of this deployment's to name and never reports one, so its batch is forwarded untouched as
+it always was.
+
+One consequence of reading the batch at all: a `Delete` document sent as signed
+`aws-chunked` is refused with `501 NotImplemented` on a lock-enabled bucket, because the
+bytes are chunk framing rather than XML and decoding them here would mean re-running the
+chunk-signature chain outside the path that owns it. No SDK sends one that way — chunked
+signing is for streamed uploads — and a bucket without locking still forwards it
+untouched.
+
+#### The alias an `external` lock could be deleted around
+
+ADR-002 §9 rests the `external` and `external_encrypted` guarantee on one sentence: *the
+gateway is the only path to the backend*. A second bucket over the same
+`(back_storage_id, backend_bucket)` **without** the lock flag breaks that sentence from
+inside: the gateway would delete a locked object through the other name with nothing but
+`delete` — no bypass header, no `lock_bypass` — because the request never names the bucket
+whose refusals would have applied.
+
+The fix is in the control plane, not here: `BucketsService.create` refuses to create a
+bucket over a backend bucket a lock-enabled one already owns, and refuses the reverse
+ordering too, naming the bucket it collides with. Two buckets over one backend bucket when
+neither has locking stay allowed. Re-pointing an existing bucket needs no check because
+there is no way to do it.
+
+Three more rough edges worth knowing about rather than discovering:
 
 - **`PUT ?retention` on an `external` bucket needs the backend to answer a `HEAD`
   honestly.** The gateway checks the object exists before creating a lock for it, and on a

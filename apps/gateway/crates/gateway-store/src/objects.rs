@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use sqlx::postgres::PgRow;
 use sqlx::Row;
 
-use gateway_core::object_lock::ObjectLock;
+use gateway_core::object_lock::{Bypass, ObjectLock};
 use gateway_core::sealed::{open, SealPurpose};
 use gateway_core::GatewayError;
 use gateway_crypto::{BucketKek, ObjectLayout};
@@ -133,13 +133,14 @@ impl ObjectIndex for PostgresControlPlane {
         bucket_id: &str,
         object: &IndexedObject,
         lock: Option<ObjectLock>,
+        bypass: Bypass,
         now: i64,
     ) -> Result<PutOutcome, GatewayError> {
         let mut tx = self.pool.begin().await.map_err(store_error)?;
         self.lock_key(&mut tx, bucket_id, &object.object_key)
             .await?;
 
-        if is_protected(&mut tx, bucket_id, &object.object_key, now).await? {
+        if is_protected(&mut tx, bucket_id, &object.object_key, bypass, now).await? {
             // Roll back rather than commit an empty transaction, and release the lock.
             tx.rollback().await.map_err(store_error)?;
             return Ok(PutOutcome::Protected);
@@ -166,12 +167,15 @@ impl ObjectIndex for PostgresControlPlane {
     /// This runs the protection test and the delete under one advisory lock, so a
     /// retention landing between them cannot be stepped over — the gateway owns the commit
     /// point here, so unlike the plaintext modes there is no reason to accept that window.
-    /// It clears the key's retention row too, which by then can only be an expired one.
+    /// It clears the key's retention row too — expired, or a `GOVERNANCE` one `bypass`
+    /// allowed — in the same transaction as the delete, so a row can never outlive the
+    /// object it protected and a refused delete can never lose one.
     async fn delete_object_if_unlocked(
         &self,
         bucket_id: &str,
         key: &str,
         expected_backend_key: Option<&str>,
+        bypass: Bypass,
         now: i64,
     ) -> Result<IndexedDelete, GatewayError> {
         let mut tx = self.pool.begin().await.map_err(store_error)?;
@@ -198,7 +202,7 @@ impl ObjectIndex for PostgresControlPlane {
             }
         }
 
-        if is_protected(&mut tx, bucket_id, key, now).await? {
+        if is_protected(&mut tx, bucket_id, key, bypass, now).await? {
             tx.rollback().await.map_err(store_error)?;
             return Ok(IndexedDelete::Protected);
         }

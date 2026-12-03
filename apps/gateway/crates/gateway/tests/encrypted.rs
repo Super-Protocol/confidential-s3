@@ -73,6 +73,47 @@ fn encrypted_bucket() -> Bucket {
 }
 
 fn gateway(backend: &FakeObjectStore) -> Router {
+    sealed_gateway(
+        backend,
+        encrypted_bucket(),
+        &[],
+        Arc::new(InMemoryLockStore::new()),
+    )
+    .0
+}
+
+/// The same bucket, created with Object Lock on (ADR-002 §10).
+fn locked_encrypted_bucket() -> Bucket {
+    Bucket {
+        lock: gateway_core::BucketLock {
+            enabled: true,
+            default_retention: None,
+            max_retention_days: Some(365),
+        },
+        ..encrypted_bucket()
+    }
+}
+
+/// A lock-enabled encrypted bucket, the retention store handed back so a test can put a
+/// lock in it, and whichever lock actions the test wants granted.
+fn locked_gateway(
+    backend: &FakeObjectStore,
+    lock_actions: &[&str],
+) -> (Router, Arc<InMemoryLockStore>) {
+    sealed_gateway(
+        backend,
+        locked_encrypted_bucket(),
+        lock_actions,
+        Arc::new(InMemoryLockStore::new()),
+    )
+}
+
+fn sealed_gateway(
+    backend: &FakeObjectStore,
+    bucket: Bucket,
+    lock_actions: &[&str],
+    locks: Arc<InMemoryLockStore>,
+) -> (Router, Arc<InMemoryLockStore>) {
     let iam = Arc::new(
         InMemoryIam::new()
             .with_service_account(gateway_auth::ServiceAccount {
@@ -81,16 +122,23 @@ fn gateway(backend: &FakeObjectStore) -> Router {
                 salt: SALT.into(),
                 enabled: true,
             })
-            .with_bucket(encrypted_bucket()),
+            .with_bucket(bucket),
     );
 
-    let index: Arc<InMemoryObjectIndex> = Arc::new(InMemoryObjectIndex::new());
+    // The index the encrypted path writes through is the one that consults the retention
+    // store, which is what makes the protection test and the index commit one event on
+    // this mode.
+    let index: Arc<InMemoryObjectIndex> = Arc::new(InMemoryObjectIndex::with_locks(locks.clone()));
+    // One minter, shared by the data path and the versioning surface: two would be two
+    // namespaces for the same object.
+    let version_ids = Arc::new(VersionIds::derive(&MasterKey::from_bytes([3u8; 32])));
     let state = AppState::new(AppStateParts {
         authenticator: Arc::new(SigV4Authenticator::new(iam.clone(), None, vec![])),
         buckets: iam,
         policy_store: Arc::new(InMemoryPolicyStore::new(
             ["read", "write", "delete", "list"]
                 .iter()
+                .chain(lock_actions.iter())
                 .map(|action| PolicyRule::allow(SA, &format!("/s3/{BUCKET_ID}/**"), action))
                 .collect(),
         )),
@@ -119,18 +167,19 @@ fn gateway(backend: &FakeObjectStore) -> Router {
                 InMemoryBucketKeys::new().with_bucket(BUCKET_ID, BucketKek::from_bytes([5u8; 32])),
             ),
             CHUNK,
+            version_ids.clone(),
         )),
-        locks: Arc::new(InMemoryLockStore::new()),
+        locks: locks.clone(),
         // One index, shared: the encrypted data path writes it and the versioning and lock
         // surfaces read it, and a second instance would be a bucket whose contents depend
         // on which surface is asking.
         index,
-        version_ids: Arc::new(VersionIds::derive(&MasterKey::from_bytes([3u8; 32]))),
+        version_ids,
         readiness: Arc::new(AlwaysReady),
     })
     .unwrap();
 
-    router(state)
+    (router(state), locks)
 }
 
 /// A request signed the way an SDK signs one, with an optional body.
@@ -569,6 +618,363 @@ async fn a_bulk_delete_reports_each_key_and_clears_the_backend() {
     assert!(text.contains("<Key>bulk/2</Key>"), "{text}");
     assert!(!text.contains("<Error>"), "{text}");
     assert_eq!(backend.keys().len(), 1);
+}
+
+// ----------------------------------------------------- Object Lock (ADR-002 §6, §9)
+
+/// A request whose extra headers are **inside** `SignedHeaders`, which every
+/// `x-amz-object-lock-*` header has to be (ADR-002 §4).
+fn signed_full(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+) -> Request {
+    let access_key = AccessKeyPayload::plain(SA).encode();
+    let secret = derive_secret_key(&access_key, SALT);
+    let extra: Vec<(String, String)> = headers
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    let signed = sign_s3_request(&SigningParams {
+        method,
+        path,
+        query,
+        host: HOST,
+        access_key: &access_key,
+        secret_key: &secret,
+        region: REGION,
+        payload_hash: "UNSIGNED-PAYLOAD",
+        extra_headers: &extra,
+    });
+
+    let uri = if query.is_empty() {
+        format!("http://{HOST}{path}")
+    } else {
+        format!("http://{HOST}{path}?{query}")
+    };
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", HOST)
+        .header("x-amz-date", &signed.x_amz_date)
+        .header("x-amz-content-sha256", &signed.x_amz_content_sha256)
+        .header("authorization", &signed.authorization)
+        .header("content-length", body.len().to_string());
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request.body(Body::from(body.to_vec())).unwrap()
+}
+
+fn epoch_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+async fn lock_key(locks: &InMemoryLockStore, key: &str, lock: gateway_core::ObjectLock) {
+    use gateway_proxy::LockStore as _;
+    locks
+        .set_object_lock_if_unprotected(
+            BUCKET_ID,
+            key,
+            lock,
+            gateway_core::object_lock::Bypass::default(),
+            epoch_now(),
+        )
+        .await
+        .unwrap();
+}
+
+fn retention(mode: gateway_core::RetentionMode, seconds: i64) -> gateway_core::ObjectLock {
+    gateway_core::ObjectLock {
+        mode: Some(mode),
+        retain_until: Some(epoch_now() + seconds),
+        legal_hold: false,
+    }
+}
+
+#[tokio::test]
+async fn a_bulk_delete_on_a_sealed_vault_refuses_each_locked_key_and_takes_the_rest() {
+    // ADR-002 §6 on the mode that serves its own batch: the refusal is per key, and it
+    // comes out of the same index transaction a single delete uses, so there is no window
+    // between deciding and deleting here at all.
+    let backend = fake_object_store().await;
+    let (app, locks) = locked_gateway(&backend, &[]);
+    for key in ["locked.bin", "held.bin", "free.bin"] {
+        assert_eq!(put(&app, key, b"bytes", &[]).await.status, 200);
+    }
+    lock_key(
+        &locks,
+        "locked.bin",
+        retention(gateway_core::RetentionMode::Compliance, 86_400),
+    )
+    .await;
+    lock_key(
+        &locks,
+        "held.bin",
+        gateway_core::ObjectLock {
+            legal_hold: true,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let body = b"<Delete><Object><Key>locked.bin</Key></Object>\
+                 <Object><Key>held.bin</Key></Object>\
+                 <Object><Key>free.bin</Key></Object></Delete>";
+    let answer = call(
+        &app,
+        signed("POST", &format!("/{BUCKET}"), "delete", body, &[]),
+    )
+    .await;
+
+    assert_eq!(answer.status, 200, "{}", answer.text());
+    let text = answer.text();
+    for refused in ["locked.bin", "held.bin"] {
+        assert!(
+            text.contains(&format!(
+                "<Error><Key>{refused}</Key><Code>AccessDenied</Code>"
+            )),
+            "{refused} is not refused in: {text}"
+        );
+    }
+    assert!(
+        text.contains("<Deleted><Key>free.bin</Key></Deleted>"),
+        "{text}"
+    );
+
+    // And the ciphertext tells the same story: the two locked objects still read back,
+    // the third is gone from the backend as well as from the index.
+    assert_eq!(get(&app, "locked.bin", &[]).await.status, 200);
+    assert_eq!(get(&app, "held.bin", &[]).await.status, 200);
+    assert_eq!(get(&app, "free.bin", &[]).await.status, 404);
+    assert_eq!(backend.keys().len(), 2);
+}
+
+#[tokio::test]
+async fn a_bulk_delete_entry_on_a_sealed_vault_has_to_name_the_current_version() {
+    // ADR-002 §2 on the mode where the check can be atomic: the id is resolved to the
+    // `backend_key` it was minted over and the delete compares it inside its own
+    // transaction, so an overwrite cannot land between the two.
+    let backend = fake_object_store().await;
+    let (app, _) = locked_gateway(&backend, &["lock_read"]);
+    for key in ["named.bin", "stale.bin", "plain.bin"] {
+        assert_eq!(put(&app, key, b"bytes", &[]).await.status, 200);
+    }
+
+    // The id a read reports is the id a delete accepts.
+    let current = get(&app, "named.bin", &[])
+        .await
+        .header("x-amz-version-id")
+        .expect("a lock bucket reports its version");
+
+    let body = format!(
+        "<Delete><Object><Key>named.bin</Key><VersionId>{current}</VersionId></Object>\
+         <Object><Key>stale.bin</Key><VersionId>r9Qh2v1pL0sYc8KmTbN4wXeZ</VersionId></Object>\
+         <Object><Key>plain.bin</Key></Object></Delete>"
+    );
+    let answer = call(
+        &app,
+        signed(
+            "POST",
+            &format!("/{BUCKET}"),
+            "delete",
+            body.as_bytes(),
+            &[],
+        ),
+    )
+    .await;
+
+    assert_eq!(answer.status, 200, "{}", answer.text());
+    let text = answer.text();
+    assert!(
+        text.contains("<Error><Key>stale.bin</Key><Code>NoSuchVersion</Code>"),
+        "{text}"
+    );
+    for deleted in ["named.bin", "plain.bin"] {
+        assert!(
+            text.contains(&format!("<Deleted><Key>{deleted}</Key></Deleted>")),
+            "{deleted} was not deleted: {text}"
+        );
+    }
+
+    // And the objects agree with the document: the one whose id was stale is still there.
+    assert_eq!(get(&app, "named.bin", &[]).await.status, 404);
+    assert_eq!(get(&app, "plain.bin", &[]).await.status, 404);
+    assert_eq!(get(&app, "stale.bin", &[]).await.status, 200);
+    assert_eq!(backend.keys().len(), 1);
+}
+
+#[tokio::test]
+async fn a_multipart_upload_onto_a_locked_key_is_refused_at_create_and_again_at_complete() {
+    // The fail-fast half of ADR-002 §6's pair, which on this mode is *advisory*: the
+    // authoritative refusal is the completion's index transaction, and this one exists so
+    // that a client does not stream gigabytes into a key it was never going to be allowed
+    // to write. The two must agree, which is why both halves are asserted here — the
+    // early refusal for a key that is already locked, and the late one for a lock that
+    // arrived while the parts were going up.
+    let backend = fake_object_store().await;
+    let (app, locks) = locked_gateway(&backend, &[]);
+    assert_eq!(put(&app, "big.bin", b"bytes", &[]).await.status, 200);
+    lock_key(
+        &locks,
+        "big.bin",
+        retention(gateway_core::RetentionMode::Governance, 86_400),
+    )
+    .await;
+
+    let refused = call(
+        &app,
+        signed("POST", &format!("/{BUCKET}/big.bin"), "uploads", b"", &[]),
+    )
+    .await;
+    assert_eq!(refused.status, 403, "{}", refused.text());
+    assert!(
+        refused.text().contains("AccessDenied"),
+        "{}",
+        refused.text()
+    );
+
+    // Nothing was started: no upload to abandon, and no part key on the backend beyond
+    // the one object that was already there.
+    assert_eq!(backend.keys().len(), 1);
+
+    // The other half of the pair, and the one that is authoritative: a lock that lands
+    // while the upload is in flight. The `Create` passed its check because there was
+    // nothing to refuse yet, so only the completion's own transaction can catch this.
+    let upload = start_upload(&app, "late.bin").await;
+    let part = call(
+        &app,
+        signed(
+            "PUT",
+            &format!("/{BUCKET}/late.bin"),
+            &format!("partNumber=1&uploadId={upload}"),
+            &filler(80),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(part.status, 200, "{}", part.text());
+    let etag = part.header("etag").expect("a part is given an etag");
+
+    // Something else writes the key and locks it, which is the shape the race has.
+    assert_eq!(put(&app, "late.bin", b"first", &[]).await.status, 200);
+    lock_key(
+        &locks,
+        "late.bin",
+        retention(gateway_core::RetentionMode::Compliance, 86_400),
+    )
+    .await;
+
+    let completed = complete_with_part(&app, "late.bin", &upload, &etag).await;
+    assert_eq!(completed.status, 403, "{}", completed.text());
+    assert!(
+        completed.text().contains("AccessDenied"),
+        "{}",
+        completed.text()
+    );
+    // The locked bytes are untouched: the completion refused before the index pointed at
+    // the assembled object.
+    assert_eq!(get(&app, "late.bin", &[]).await.body, b"first".to_vec());
+}
+
+#[tokio::test]
+async fn a_governance_lock_on_a_sealed_bucket_yields_only_to_a_bypass_the_caller_holds() {
+    // The bypass has to reach *inside* the index transaction on this mode, because that
+    // transaction is where the refusal lives. A bypass decided in the pipeline and then
+    // dropped on the way down would read as a working grant and refuse every request.
+    let backend = fake_object_store().await;
+    let header = &[("x-amz-bypass-governance-retention", "true")][..];
+
+    // Granted `lock_bypass`: the overwrite and then the delete both go through.
+    let (app, locks) = locked_gateway(&backend, &["lock_bypass"]);
+    assert_eq!(put(&app, "a.bin", b"first", &[]).await.status, 200);
+    lock_key(
+        &locks,
+        "a.bin",
+        retention(gateway_core::RetentionMode::Governance, 86_400),
+    )
+    .await;
+
+    let overwritten = call(
+        &app,
+        signed_full("PUT", &format!("/{BUCKET}/a.bin"), "", b"second", header),
+    )
+    .await;
+    assert_eq!(overwritten.status, 200, "{}", overwritten.text());
+    assert_eq!(get(&app, "a.bin", &[]).await.body, b"second".to_vec());
+
+    lock_key(
+        &locks,
+        "a.bin",
+        retention(gateway_core::RetentionMode::Governance, 86_400),
+    )
+    .await;
+    let deleted = call(
+        &app,
+        signed_full("DELETE", &format!("/{BUCKET}/a.bin"), "", b"", header),
+    )
+    .await;
+    assert_eq!(deleted.status, 204, "{}", deleted.text());
+    assert!(backend.keys().is_empty());
+
+    // Without the grant, the same request is refused — and the object is still there.
+    let (app, locks) = locked_gateway(&backend, &[]);
+    assert_eq!(put(&app, "b.bin", b"bytes", &[]).await.status, 200);
+    lock_key(
+        &locks,
+        "b.bin",
+        retention(gateway_core::RetentionMode::Governance, 86_400),
+    )
+    .await;
+    for method in ["PUT", "DELETE"] {
+        let answer = call(
+            &app,
+            signed_full(method, &format!("/{BUCKET}/b.bin"), "", b"x", header),
+        )
+        .await;
+        assert_eq!(answer.status, 403, "{method}: {}", answer.text());
+    }
+    assert_eq!(get(&app, "b.bin", &[]).await.body, b"bytes".to_vec());
+}
+
+#[tokio::test]
+async fn a_legal_hold_on_a_sealed_bucket_is_not_bypassable() {
+    // A hold is cleared by `PUT ?legal-hold OFF` and by nothing else — not by the header,
+    // not by `lock_bypass`, not by both. Asserted against the strongest caller there is.
+    let backend = fake_object_store().await;
+    let (app, locks) = locked_gateway(&backend, &["lock_read", "lock_write", "lock_bypass"]);
+    assert_eq!(put(&app, "held.bin", b"bytes", &[]).await.status, 200);
+    lock_key(
+        &locks,
+        "held.bin",
+        gateway_core::ObjectLock {
+            legal_hold: true,
+            // A hold over a retention that lapsed yesterday: the hold alone protects.
+            ..retention(gateway_core::RetentionMode::Governance, -1)
+        },
+    )
+    .await;
+
+    for method in ["PUT", "DELETE"] {
+        let answer = call(
+            &app,
+            signed_full(
+                method,
+                &format!("/{BUCKET}/held.bin"),
+                "",
+                b"x",
+                &[("x-amz-bypass-governance-retention", "true")],
+            ),
+        )
+        .await;
+        assert_eq!(answer.status, 403, "{method}: {}", answer.text());
+    }
+    assert_eq!(get(&app, "held.bin", &[]).await.body, b"bytes".to_vec());
 }
 
 #[tokio::test]

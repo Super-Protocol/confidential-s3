@@ -7,12 +7,14 @@
 //! customer picked — the lock vocabulary is not where the modes are allowed to differ.
 //!
 //! What is *not* here is the refusal of a write or a delete over a protected object. That
-//! is the sibling issue (SUP-993), which consumes [`LockStore::object_lock`] on the five
-//! write paths of ADR-002 §6. The one exception is the write that closes the check/write
-//! race on an encrypted bucket — [`crate::encrypted`] folds the retention test into the
-//! index upsert itself, because that statement is the commit point and a separate check
-//! before it would be the race.
+//! reads this store from three places, which is as few as the modes allow:
+//! `refuse_protected_write` in the `gateway` crate asks [`LockStore::object_lock`] before
+//! the backend is resolved, [`crate::bulk_delete`] asks [`LockStore::object_locks`] once
+//! for a whole batch, and on an encrypted bucket [`crate::encrypted`] folds the retention
+//! test into the index upsert itself — because that statement is the commit point and a
+//! separate check before it would be the race.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -54,6 +56,17 @@ pub trait LockStore: Send + Sync {
         key: &str,
     ) -> Result<Option<ObjectLock>, GatewayError>;
 
+    /// The locks on a batch of keys, for the keys that have one.
+    ///
+    /// `DeleteObjects` names up to a thousand keys and almost none of them are locked —
+    /// a row exists only while an object is — so the batch asks once rather than a
+    /// thousand times. Keys with no row are simply absent from the map.
+    async fn object_locks(
+        &self,
+        bucket_id: &str,
+        keys: &[String],
+    ) -> Result<HashMap<String, ObjectLock>, GatewayError>;
+
     /// Read the lock, apply `change` to it, and write the result — atomically with
     /// respect to any other lock write on the same key.
     ///
@@ -82,16 +95,22 @@ pub trait LockStore: Send + Sync {
     /// must not be a way *around* the §6 matrix either, and a blind upsert was exactly
     /// that — a bucket whose default rule is `GOVERNANCE` for a day would let an ordinary
     /// write replace a `COMPLIANCE` retention running to 2036 with it. Refusing the bytes
-    /// of a protected object is the sibling issue's; refusing to *downgrade its lock row*
+    /// of a protected object is the write gate's; refusing to *downgrade its lock row*
     /// belongs wherever that row is written, which is here.
     ///
     /// Returns `false` when the key was protected and nothing was written, so the caller
     /// can report the refusal rather than a success.
+    ///
+    /// `bypass` is the same one the write itself was admitted under: a caller that was
+    /// allowed to overwrite or delete a `GOVERNANCE`-protected object must be allowed to
+    /// replace the row that protected it, or the write would land and then fail to record
+    /// its own lock.
     async fn set_object_lock_if_unprotected(
         &self,
         bucket_id: &str,
         key: &str,
         lock: ObjectLock,
+        bypass: Bypass,
         now: i64,
     ) -> Result<bool, GatewayError>;
 
@@ -467,6 +486,22 @@ impl LockStore for InMemoryLockStore {
             .copied())
     }
 
+    async fn object_locks(
+        &self,
+        bucket_id: &str,
+        keys: &[String],
+    ) -> Result<HashMap<String, ObjectLock>, GatewayError> {
+        let locks = self.locks.lock();
+        Ok(keys
+            .iter()
+            .filter_map(|key| {
+                locks
+                    .get(&(bucket_id.to_string(), key.clone()))
+                    .map(|lock| (key.clone(), *lock))
+            })
+            .collect())
+    }
+
     async fn change_object_lock(
         &self,
         bucket_id: &str,
@@ -492,13 +527,14 @@ impl LockStore for InMemoryLockStore {
         bucket_id: &str,
         key: &str,
         lock: ObjectLock,
+        bypass: Bypass,
         now: i64,
     ) -> Result<bool, GatewayError> {
         let mut locks = self.locks.lock();
         let at = (bucket_id.to_string(), key.to_string());
         if locks
             .get(&at)
-            .is_some_and(|current| current.is_protected(now))
+            .is_some_and(|current| current.blocks(now, bypass))
         {
             return Ok(false);
         }
@@ -1362,7 +1398,7 @@ mod tests {
     async fn an_upload_time_lock_write_cannot_downgrade_an_active_retention() {
         // A bucket default of `GOVERNANCE` for a day, over an object under `COMPLIANCE`
         // until 2027: a blind upsert would let an ordinary write replace the one with the
-        // other. Refusing the *bytes* is the sibling issue's; refusing to rewrite the lock
+        // other. Refusing the *bytes* is the write gate's; refusing to rewrite the lock
         // row belongs wherever that row is written.
         let (_gateway, store, _index) = gateway();
         store
@@ -1374,6 +1410,7 @@ mod tests {
                     retain_until: Some(FUTURE_EPOCH),
                     legal_hold: false,
                 },
+                Bypass::default(),
                 NOW,
             )
             .await
@@ -1386,7 +1423,7 @@ mod tests {
         };
         assert!(
             !store
-                .set_object_lock_if_unprotected("bkt-1", "a.jpg", weaker, NOW)
+                .set_object_lock_if_unprotected("bkt-1", "a.jpg", weaker, Bypass::default(), NOW)
                 .await
                 .unwrap(),
             "a protected row was replaced"
@@ -1403,13 +1440,25 @@ mod tests {
 
         // Clearing it is refused the same way: an empty lock is still a rewrite.
         assert!(!store
-            .set_object_lock_if_unprotected("bkt-1", "a.jpg", ObjectLock::default(), NOW)
+            .set_object_lock_if_unprotected(
+                "bkt-1",
+                "a.jpg",
+                ObjectLock::default(),
+                Bypass::default(),
+                NOW
+            )
             .await
             .unwrap());
 
         // Once the retention has expired it protects nothing, and the row is replaceable.
         assert!(store
-            .set_object_lock_if_unprotected("bkt-1", "a.jpg", weaker, FUTURE_EPOCH + 1)
+            .set_object_lock_if_unprotected(
+                "bkt-1",
+                "a.jpg",
+                weaker,
+                Bypass::default(),
+                FUTURE_EPOCH + 1
+            )
             .await
             .unwrap());
     }
@@ -1430,6 +1479,7 @@ mod tests {
                     retain_until: Some(FUTURE_EPOCH),
                     legal_hold: true,
                 },
+                Bypass::default(),
                 NOW,
             )
             .await
