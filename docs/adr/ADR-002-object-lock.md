@@ -75,7 +75,9 @@ does not carry `x-amz-meta-*` either, and only the encrypted write path handles 
 metadata (`gateway-proxy/src/encrypted/mod.rs`, with the only test for it in
 `gateway/tests/encrypted.rs`). On `internal` and `external` buckets a `PutObject`'s user
 metadata therefore appears to be dropped, which has nothing to do with object lock. Filed
-separately rather than folded in.
+as SUP-997 rather than folded into a lock stage — and whoever fixes it has to widen the
+allow-list for metadata without widening it for the lock headers, which D3 keeps off the
+backend on purpose.
 
 ## Decision
 
