@@ -412,12 +412,12 @@ conditional delete to hold the object still with. A bucket **without** locking h
 of this deployment's to name and never reports one, so its batch is forwarded untouched as
 it always was.
 
-One consequence of reading the batch at all: a `Delete` document sent as signed
-`aws-chunked` is refused with `501 NotImplemented` on a lock-enabled bucket, because the
+One consequence of reading the batch at all: a `Delete` document sent as `aws-chunked` —
+signed or not — is refused with `501 NotImplemented` on a lock-enabled bucket, because the
 bytes are chunk framing rather than XML and decoding them here would mean re-running the
 chunk-signature chain outside the path that owns it. No SDK sends one that way — chunked
-signing is for streamed uploads — and a bucket without locking still forwards it
-untouched.
+framing is for streamed uploads, and a `Delete` document is a small string the signer has
+in hand — and a bucket without locking still forwards it untouched.
 
 #### The alias an `external` lock could be deleted around
 
@@ -459,15 +459,15 @@ Three more rough edges worth knowing about rather than discovering:
 ### Payload signing modes
 
 `x-amz-content-sha256` tells the gateway how the body is presented, and there are four
-answers an SDK can give. Three of them describe bytes the backend can be handed
-unchanged:
+answers an SDK can give. Two of them describe bytes the backend can be handed unchanged;
+the two `aws-chunked` framings are decoded here:
 
 | `x-amz-content-sha256` | Who sends it | What the gateway does |
 | --- | --- | --- |
-| a hex SHA-256 | boto3, aws CLI | forwards the body and the hash |
+| a hex SHA-256 | boto3, `aws` CLI with checksums off | forwards the body and the hash |
 | `UNSIGNED-PAYLOAD` | presigned URLs | forwards the body |
-| `STREAMING-UNSIGNED-PAYLOAD-TRAILER` | JS SDK v3 with flexible checksums | forwards the framing; the backend decodes it (an encrypted bucket decodes it here — it has to seal the plaintext) |
-| `STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-TRAILER]` | **AWS Java SDK**, some Go setups, anything over plain HTTP with chunked signing on | verifies the chunk chain and decodes the framing here, in both data paths |
+| `STREAMING-UNSIGNED-PAYLOAD[-TRAILER]` | **AWS CLI v2 by default**, JS SDK v3 with flexible checksums | strips the framing here, in both data paths; holds the payload to the declared length and any trailing `x-amz-checksum-*` to the payload |
+| `STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-TRAILER]` | **AWS Java SDK**, some Go setups, anything over plain HTTP with chunked signing on | verifies the chunk chain and strips the framing here, in both data paths |
 
 One decoder reads that framing for both data paths — `gateway_auth::sigv4::chunked`,
 with the caller's chunk chain when there is one and with none at all for unsigned
@@ -476,29 +476,47 @@ framing — and one wrapper decides when a decoded byte may leave,
 proxy, which forwards it, and a stream for the encrypted path, which seals it. Two
 implementations of either would be two places for a divergence to become a security bug.
 
-A presigned request is the one case still refused: its signature lives in the query
-string, AWS roots no chunk chain in one, and there would be nothing to verify the frames
-against.
+A presigned request that declares signed chunks is the one case still refused: its
+signature lives in the query string, AWS roots no chunk chain in one, and there would be
+nothing to verify the frames against.
 
-The last mode cannot be forwarded. Its body is `aws-chunked`-framed, and every chunk
-carries a signature chained from the caller's *seed* signature under the caller's own
-signing key — which re-signing for the backend replaces, so the backend would recompute
-different chunk signatures and refuse a request the gateway had already admitted. So the
-gateway terminates that framing itself: it verifies the chain with the caller's key (the
-same integrity check the backend would have done), strips the framing, and forwards the
-payload at its decoded length with the framing headers removed. An encrypted bucket runs
-the same verification and seals the payload instead of forwarding it.
+**Neither chunked mode is forwarded, for two different reasons.**
 
-Two consequences worth knowing, on the re-sign path:
+The signed one *cannot* be. Every chunk carries a signature chained from the caller's
+*seed* signature under the caller's own signing key — which re-signing for the backend
+replaces, so the backend would recompute different chunk signatures and refuse a request
+the gateway had already admitted (SUP-125). So the gateway terminates that framing itself:
+it verifies the chain with the caller's key (the same integrity check the backend would
+have done), strips the framing, and forwards the payload at its decoded length with the
+framing headers removed. An encrypted bucket runs the same verification and seals the
+payload instead of forwarding it.
+
+The unsigned one *could* be forwarded, and until SUP-999 it was — on the theory that the
+framing is the backend's to decode. That is true of a backend that accepts it and false of
+Garage, the engine behind every `internal` bucket, which reads the literal
+`STREAMING-UNSIGNED-PAYLOAD-TRAILER` as a malformed hex digest and answers `InvalidRequest:
+Invalid content sha256 hash`. Since that literal is the AWS CLI v2 default, `aws s3 cp`
+failed out of the box on two of the three bucket modes. Deciding per backend would mean
+the gateway knowing what each one supports, which it otherwise never does — so this
+framing ends here too, through the same decoder, minus the chain verification there is
+none of.
+
+Three consequences worth knowing, on the re-sign path:
 
 - The outbound request is `UNSIGNED-PAYLOAD`. A hash cannot be stated for bytes that have
   not arrived yet, and an object is not buffered to compute one; the payload is
-  authenticated by the chunk chain instead, and the hop to the backend is the
-  deployment's own.
-- A trailing checksum is verified here and then dropped, because its value arrives after
-  the outbound headers are long gone. The bytes are no less verified for it — the
-  trailer's signature is the last link of the chain — but the backend records no checksum
-  of its own for such an upload.
+  authenticated by the chunk chain instead (or, unsigned, held to the length and checksum
+  the caller declared), and the hop to the backend is the deployment's own.
+- A trailing `x-amz-checksum-*` is **verified against the payload** and then dropped,
+  because its value arrives after the outbound headers are long gone — so the backend
+  records no checksum of its own for such an upload, but a value that does not match the
+  bytes is `400 BadDigest` rather than a silent pass. The digest runs as the payload
+  streams, since the trailer and the bytes it describes never exist at the same moment
+  otherwise; `x-amz-trailer` is a signed header, so a body sending a trailer it never
+  announced is refused rather than accepted unchecked.
+- `x-amz-decoded-content-length` is required of both framings. The backend has to be given
+  a `Content-Length` for the decoded body, and the only alternative to the caller's own
+  declared number is buffering the object to count it.
 
 Verification is streaming: a chunk's bytes leave before that chunk's signature has been
 checked. What keeps that safe is the **held-back byte** — until the chain has verified to
@@ -527,16 +545,16 @@ caller's *own* key, so what an unverified empty body costs is not a stray object
 one already there — and because the chain never ran there is no recorded failure for the
 check after the write to find, so the caller is told it succeeded. Measured against the
 code with the check removed: 128 bytes at the key, an empty body with a broken
-final-chunk signature, `200 OK`, nothing left. `crates/gateway/tests/signed_chunked.rs`
+final-chunk signature, `200 OK`, nothing left. `crates/gateway/tests/aws_chunked.rs`
 puts those bytes there and asserts they survive.
 
 Without the held-back byte the invariant has an end-of-stream hole, and the peer picks
 where it opens: flush the last payload byte without the CRLF that closes its chunk, and
 the object is committed while the signature that rejects it is still in flight. The same
-trick hides a bad final chunk or a bad trailer. `crates/gateway/tests/signed_chunked.rs` and
+trick hides a bad final chunk or a bad trailer. `crates/gateway/tests/aws_chunked.rs` and
 `crates/gateway/tests/encrypted.rs` split a stream at exactly that boundary — for
 `PutObject` and for `UploadPart` — and assert the 403 with nothing stored and nothing
-indexed; `tests/e2e/src/{signed-chunked,encrypted}.e2e.ts` do it again, in two writes,
+indexed; `tests/e2e/src/{aws-chunked,encrypted}.e2e.ts` do it again, in two writes,
 against a real Garage and a real MinIO.
 
 ## Build and test

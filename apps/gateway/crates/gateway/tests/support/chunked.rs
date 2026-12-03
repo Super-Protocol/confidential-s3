@@ -1,11 +1,12 @@
-//! The *client* side of a signed `aws-chunked` upload, written out from the AWS
-//! specification rather than borrowed from the decoder — so a mistake in the decoder
-//! cannot make a test agree with it.
+//! The *client* side of an `aws-chunked` upload, signed or unsigned, written out from
+//! the AWS specification rather than borrowed from the decoder — so a mistake in the
+//! decoder cannot make a test agree with it.
 //!
 //! Shared by the two suites that need one, because the two data paths both have to read
-//! the framing a Java SDK actually puts on the wire: `signed_chunked.rs` forwards the
-//! decoded payload to a backend, `encrypted.rs` seals it. A second copy of this would be
-//! a second chance for one path's tests to drift from the other's.
+//! the framing real clients put on the wire — the AWS Java SDK's signed chunks and the
+//! AWS CLI v2's unsigned ones: `aws_chunked.rs` forwards the decoded payload to a
+//! backend, `encrypted.rs` seals it. A second copy of this would be a second chance for
+//! one path's tests to drift from the other's.
 
 #![allow(dead_code)]
 
@@ -37,6 +38,10 @@ pub struct ChunkedUpload<'a> {
     payload: &'a [u8],
     chunk_size: usize,
     trailer: Option<(&'a str, &'a str)>,
+    /// Frames with no `;chunk-signature=` extension and a trailer with no signature of
+    /// its own — `STREAMING-UNSIGNED-PAYLOAD[-TRAILER]`, which is what the AWS CLI v2
+    /// sends by default.
+    unsigned: bool,
     corrupt: bool,
     corrupt_signature: bool,
 }
@@ -58,9 +63,17 @@ impl<'a> ChunkedUpload<'a> {
             payload,
             chunk_size: payload.len().max(1),
             trailer: None,
+            unsigned: false,
             corrupt: false,
             corrupt_signature: false,
         }
+    }
+
+    /// The same upload with nothing signed over its frames: the AWS CLI v2's default,
+    /// and the framing SUP-999 is about.
+    pub fn unsigned(mut self) -> Self {
+        self.unsigned = true;
+        self
     }
 
     /// How much payload goes in each frame. The default is one frame for the whole
@@ -151,10 +164,11 @@ impl<'a> ChunkedUpload<'a> {
         let access_key = AccessKeyPayload::plain(id).encode();
         let secret = derive_secret_key(&access_key, salt);
 
-        let content_sha256 = if self.trailer.is_some() {
-            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
-        } else {
-            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+        let content_sha256 = match (self.unsigned, self.trailer.is_some()) {
+            (false, false) => "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+            (false, true) => "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+            (true, false) => "STREAMING-UNSIGNED-PAYLOAD",
+            (true, true) => "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
         };
         let decoded_length = self.payload.len().to_string();
 
@@ -204,11 +218,11 @@ impl<'a> ChunkedUpload<'a> {
 
         let mut wire = Vec::new();
         for piece in self.payload.chunks(self.chunk_size.max(1)) {
-            wire.extend_from_slice(&chain.chunk(piece));
+            wire.extend_from_slice(&chain.frame(piece, self.unsigned));
         }
-        wire.extend_from_slice(&chain.chunk(b""));
+        wire.extend_from_slice(&chain.frame(b"", self.unsigned));
         if let Some((name, value)) = self.trailer {
-            wire.extend_from_slice(&chain.trailer(name, value));
+            wire.extend_from_slice(&chain.trailer(name, value, self.unsigned));
         }
         if self.corrupt {
             // The first payload byte: a data byte, so what fails is the chunk's
@@ -264,6 +278,18 @@ struct Chain {
 }
 
 impl Chain {
+    /// One frame. `unsigned` leaves off the `;chunk-signature=` extension — the
+    /// difference between what the Java SDK sends and what the AWS CLI does.
+    fn frame(&mut self, data: &[u8], unsigned: bool) -> Vec<u8> {
+        if unsigned {
+            let mut out = format!("{:x}\r\n", data.len()).into_bytes();
+            out.extend_from_slice(data);
+            out.extend_from_slice(b"\r\n");
+            return out;
+        }
+        self.chunk(data)
+    }
+
     fn chunk(&mut self, data: &[u8]) -> Vec<u8> {
         let signature = hmac_sha256_hex(
             &self.signing_key,
@@ -285,7 +311,12 @@ impl Chain {
         out
     }
 
-    fn trailer(&mut self, name: &str, value: &str) -> Vec<u8> {
+    /// The trailing-header block. Unsigned framing has no chain to sign it with, so it
+    /// is the header alone — what the AWS CLI v2 puts after its final frame.
+    fn trailer(&mut self, name: &str, value: &str, unsigned: bool) -> Vec<u8> {
+        if unsigned {
+            return format!("{name}:{value}\r\n\r\n").into_bytes();
+        }
         let signature = hmac_sha256_hex(
             &self.signing_key,
             format!(

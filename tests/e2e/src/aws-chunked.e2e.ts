@@ -1,12 +1,18 @@
 /**
- * Signed `aws-chunked` uploads through the **re-sign** data path (SUP-125).
+ * `aws-chunked` uploads through the **re-sign** data path — signed (SUP-125) and unsigned
+ * (SUP-999).
  *
- * This is the default `PutObject` mode of the AWS Java SDK, and of some Go
+ * The signed form is the default `PutObject` mode of the AWS Java SDK, and of some Go
  * configurations, whenever the endpoint is plain HTTP — which is how a client reaches a
  * gateway that has TLS terminated in front of it. The body arrives framed, with every
  * chunk signed under a chain rooted in the caller's own seed signature, so the gateway
  * cannot forward it after re-signing: it terminates the framing, verifies the chain and
  * passes the payload on.
+ *
+ * The unsigned form is the **AWS CLI v2's default**, and the gateway did forward it —
+ * which is why `aws s3 cp` failed against a real Garage until SUP-999. `cli.e2e.ts` is
+ * the acceptance test for that, with the real CLI and nothing exported; what is here is
+ * the framing driven directly, so the cases no CLI will produce get covered too.
  *
  * The client side lives in `./chunked-upload`, written out from the AWS specification
  * rather than borrowed from the decoder. `encrypted.e2e.ts` drives the same client
@@ -191,5 +197,84 @@ describe('signed aws-chunked uploads, re-signed to the backend', () => {
     const document = await response.text();
     expect(errorCode(document)).toBe('NotImplemented');
     expect(document).toContain('STREAMING-AWS4-HMAC-SHA256-PAYLOAD');
+  });
+});
+
+describe('unsigned aws-chunked uploads, decoded rather than forwarded', () => {
+  /** The same upload with nothing signed over its frames: what `aws s3 cp` sends. */
+  const unsignedUpload = (key: string, payload: Buffer, extra: Partial<Parameters<typeof chunkedUpload>[0]> = {}) =>
+    chunkedUpload({ bucket: BUCKET, key, payload, unsigned: true, ...extra });
+
+  it('stores the payload, not the framing, and tells the engine its real length', async () => {
+    // SUP-999. The gateway used to forward the framing *and* the literal
+    // `x-amz-content-sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER`, which Garage reads as a
+    // hex digest — so this request came back `InvalidRequest: Invalid content sha256
+    // hash` and nothing was stored.
+    const payload = filler(9_000);
+    const key = 'chunked/cli-default.bin';
+    const framed = unsignedUpload(key, payload, {
+      chunkSize: 4_096,
+      trailer: { name: 'x-amz-checksum-crc32', value: crc32(payload) },
+    });
+    expect(framed.body.length).toBeGreaterThan(payload.length);
+
+    const response = await put(framed);
+    expect(response.status).toBe(200);
+
+    const got = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
+    expect(got.ContentLength).toBe(payload.length);
+    expect(await body(got.Body)).toEqual(payload);
+
+    // And in the engine: the plain payload, with no chunk headers anywhere in it.
+    const stored = await engine.send(new GetObjectCommand({ Bucket: SEED.buckets.photos, Key: key }));
+    expect(await body(stored.Body)).toEqual(payload);
+  });
+
+  it('refuses an upload whose trailing checksum describes other bytes', async () => {
+    // Nothing signs an unsigned frame, so the checksum the caller volunteered is the only
+    // claim there is about these bytes. Before SUP-999 the trailer was read by nobody, so
+    // this upload succeeded and the client was told its bytes arrived intact.
+    const key = 'chunked/cli-bad-checksum.bin';
+    const payload = filler(1_500);
+
+    const response = await put(
+      unsignedUpload(key, payload, { trailer: { name: 'x-amz-checksum-crc32', value: crc32(filler(99)) } }),
+    );
+    expect(response.status).toBe(400);
+    expect(errorCode(await response.text())).toBe('BadDigest');
+
+    const missing = await failure(s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key })));
+    expect(missing.status).toBe(404);
+  });
+
+  it('stores nothing when the checksum fails only after the last payload byte is out', async () => {
+    // The end-of-stream hole, on this framing: every payload byte is flushed, then the
+    // trailer that rejects them. The held-back byte is what keeps Garage from holding a
+    // complete body — and committing the object — while the answer is still in flight.
+    const key = 'chunked/cli-split-bad.bin';
+    const payload = filler(1_500);
+
+    const response = await putInTwoWrites(
+      unsignedUpload(key, payload, { trailer: { name: 'x-amz-checksum-crc32', value: crc32(filler(99)) } }),
+      payload.length,
+    );
+    expect(response.status).toBe(400);
+    expect(errorCode(await response.text())).toBe('BadDigest');
+
+    const missing = await failure(s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key })));
+    expect(missing.status).toBe(404);
+  });
+
+  it('stores an empty object sent as a single final chunk', async () => {
+    const key = 'chunked/cli-empty.bin';
+    const response = await put(
+      unsignedUpload(key, Buffer.alloc(0), {
+        trailer: { name: 'x-amz-checksum-crc32', value: crc32(Buffer.alloc(0)) },
+      }),
+    );
+    expect(response.status).toBe(200);
+
+    const got = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
+    expect(got.ContentLength).toBe(0);
   });
 });

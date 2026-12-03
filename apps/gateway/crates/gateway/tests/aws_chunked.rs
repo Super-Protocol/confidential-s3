@@ -1,11 +1,15 @@
-//! The signed `aws-chunked` data path, end to end through the router (SUP-125).
+//! The `aws-chunked` data path, end to end through the router — signed (SUP-125) and
+//! unsigned (SUP-999).
 //!
 //! The pieces are unit-tested where they live — the chunk chain and the framing in
 //! `gateway_auth::sigv4::chunked`, the streaming body in `gateway_proxy::chunked_body`,
 //! the header rewriting in `gateway_proxy::s3_resign`. What can only be checked here is
-//! the whole trip: a client signs a chunked `PutObject` the way the AWS Java SDK does,
-//! and the storage backend receives the object — plain bytes, at the right length,
-//! described by headers that match what it was sent.
+//! the whole trip: a client sends a chunked `PutObject` the way the AWS Java SDK or the
+//! AWS CLI v2 does, and the storage backend receives the object — plain bytes, at the
+//! right length, described by headers that match what it was sent. That last part is
+//! what SUP-999 was: the backend was being told `x-amz-content-sha256:
+//! STREAMING-UNSIGNED-PAYLOAD-TRAILER` and a framed body, and Garage reads that literal
+//! as a hex digest and refuses the upload.
 //!
 //! The client side of the framing lives in [`support::chunked`], written out from the
 //! AWS specification rather than borrowed from the decoder, so a mistake in the decoder
@@ -20,6 +24,7 @@ use std::time::Duration;
 use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Router;
+use base64::Engine as _;
 use http_body_util::BodyExt as _;
 use tower::ServiceExt as _;
 
@@ -147,6 +152,13 @@ fn upload(payload: &[u8], chunk_size: usize) -> ChunkedUpload<'_> {
     ChunkedUpload::new(HOST, REGION, (SA, SALT), "/photos/a.jpg", payload).chunk_size(chunk_size)
 }
 
+/// The CRC32 an SDK would put in the trailer, computed here the way a client computes
+/// it rather than through the gateway's own checksum code.
+fn crc32_of(payload: &[u8]) -> String {
+    let crc = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC).checksum(payload);
+    base64::engine::general_purpose::STANDARD.encode(crc.to_be_bytes())
+}
+
 #[tokio::test]
 async fn a_signed_chunked_upload_arrives_at_storage_as_the_object_it_is() {
     let backend = fake_object_store().await;
@@ -182,7 +194,9 @@ async fn an_upload_with_a_signed_trailing_checksum_is_accepted_too() {
     let (status, body) = send(
         &backend,
         upload(&payload, 8)
-            .trailer("x-amz-checksum-crc32", "wdBDMA==")
+            // The payload's real CRC32, because the gateway now holds the trailer to the
+            // bytes it describes (SUP-999) rather than reading the value and dropping it.
+            .trailer("x-amz-checksum-crc32", "By1GdA==")
             .request(),
     )
     .await;
@@ -194,6 +208,97 @@ async fn an_upload_with_a_signed_trailing_checksum_is_accepted_too() {
     let (_, headers) = &object_puts(&backend)[0];
     assert_eq!(header(headers, "x-amz-trailer"), None);
     assert_eq!(header(headers, "x-amz-sdk-checksum-algorithm"), None);
+}
+
+#[tokio::test]
+async fn the_cli_default_upload_reaches_storage_as_plain_bytes() {
+    // SUP-999: `aws s3 cp` with nothing configured. Unsigned frames, the payload length
+    // declared beside them, the CRC32 promised in a trailer — and before this the
+    // gateway forwarded all of it, so Garage answered "Invalid content sha256 hash:
+    // Invalid character 'S' at position 0" and the upload failed.
+    let backend = fake_object_store().await;
+    let payload: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+    let crc32 = crc32_of(&payload);
+
+    let (status, body) = send(
+        &backend,
+        upload(&payload, 700)
+            .unsigned()
+            .trailer("x-amz-checksum-crc32", &crc32)
+            .request(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert_eq!(backend.object("a.jpg").as_deref(), Some(payload.as_slice()));
+
+    let puts = object_puts(&backend);
+    assert_eq!(puts.len(), 1, "expected exactly one stored object");
+    let (request, headers) = &puts[0];
+    assert_eq!(request, "PUT /a.jpg");
+    // The payload's own length, and no framing left for the backend to decode — nor a
+    // trailer announced to it whose value was consumed here.
+    assert_eq!(header(headers, "content-length").as_deref(), Some("2500"));
+    assert_eq!(header(headers, "content-encoding"), None);
+    assert_eq!(header(headers, "x-amz-decoded-content-length"), None);
+    assert_eq!(header(headers, "x-amz-trailer"), None);
+    assert_eq!(header(headers, "x-amz-sdk-checksum-algorithm"), None);
+    // Not the `STREAMING-…` literal that Garage refused.
+    assert_eq!(
+        header(headers, "x-amz-content-sha256").as_deref(),
+        Some("UNSIGNED-PAYLOAD")
+    );
+}
+
+#[tokio::test]
+async fn an_unsigned_upload_whose_trailing_checksum_is_wrong_stores_nothing() {
+    // Nothing signs an unsigned frame, so the checksum the caller volunteered is the
+    // only claim there is about these bytes — and it is held to them before the backend
+    // can hold a complete body. Before SUP-999 nothing read the trailer at all.
+    let backend = fake_object_store().await;
+    let payload: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+
+    let (status, body) = send(
+        &backend,
+        upload(&payload, 700)
+            .unsigned()
+            .trailer("x-amz-checksum-crc32", &crc32_of(b"other bytes"))
+            .request(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "BadDigest");
+    assert_eq!(backend.object("a.jpg"), None);
+}
+
+#[tokio::test]
+async fn an_empty_unsigned_upload_is_a_single_final_chunk_too() {
+    // The one payload the held-back byte cannot carry, on the framing this suite gained
+    // in SUP-999: an empty body is checked up front rather than written and regretted.
+    let backend = fake_object_store().await;
+
+    let (status, body) = send(
+        &backend,
+        upload(b"", 64)
+            .unsigned()
+            .trailer("x-amz-checksum-crc32", &crc32_of(b""))
+            .request(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(backend.object("a.jpg").as_deref(), Some(&b""[..]));
+}
+
+#[tokio::test]
+async fn an_unsigned_upload_may_send_no_trailer_at_all() {
+    // `STREAMING-UNSIGNED-PAYLOAD`, which is what the CLI sends with checksums off but
+    // chunking on. Nothing announced a trailer, so there is nothing to miss.
+    let backend = fake_object_store().await;
+    let payload = b"no trailer here".to_vec();
+
+    let (status, body) = send(&backend, upload(&payload, 4).unsigned().request()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(backend.object("a.jpg").as_deref(), Some(payload.as_slice()));
 }
 
 #[tokio::test]

@@ -1345,7 +1345,10 @@ async fn an_upload_whose_checksum_arrives_in_a_signed_trailer_is_sealed_too() {
         &app,
         chunked(&path, &payload)
             .chunk_size(8)
-            .trailer("x-amz-checksum-crc32", "wdBDMA==")
+            // The payload's real CRC32. It used to be any old base64: nothing compared
+            // it with the bytes, so the test could not have told the difference — which
+            // is the gap SUP-999 closed.
+            .trailer("x-amz-checksum-crc32", "gReHfQ==")
             .request(),
     )
     .await;
@@ -1353,6 +1356,31 @@ async fn an_upload_whose_checksum_arrives_in_a_signed_trailer_is_sealed_too() {
 
     let read = get(&app, "trailer.txt", &[]).await;
     assert_eq!(read.body, payload);
+}
+
+#[tokio::test]
+async fn a_trailing_checksum_of_other_bytes_is_refused_and_nothing_is_sealed() {
+    // The trailer arrives after the plaintext, so the digest has to run past with it —
+    // and the answer still lands before the held byte leaves, so the sealed object is
+    // never complete and no index row makes it visible.
+    let backend = fake_object_store().await;
+    let app = gateway(&backend);
+    let payload = b"a confidential upload with a wrong checksum".to_vec();
+    let path = format!("/{BUCKET}/bad-trailer.txt");
+
+    let refused = call(
+        &app,
+        chunked(&path, &payload)
+            .chunk_size(8)
+            .trailer("x-amz-checksum-crc32", "AAAAAA==")
+            .request(),
+    )
+    .await;
+    assert_eq!(refused.status, 400, "{}", refused.text());
+    assert!(refused.text().contains("BadDigest"), "{}", refused.text());
+
+    let read = get(&app, "bad-trailer.txt", &[]).await;
+    assert_eq!(read.status, 404, "{}", read.text());
 }
 
 #[tokio::test]

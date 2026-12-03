@@ -9,9 +9,10 @@
 //! which cannot work at all for virtual-host addressing, where the path carries no
 //! bucket); an `external-encrypted` bucket is refused here rather than proxied as
 //! plaintext; a backend that wants virtual-host addressing gets it (the source was
-//! path-style only, which AWS S3 no longer prefers); a signed `aws-chunked` body is
-//! decoded here rather than forwarded into a signature error (SUP-125); the source had
-//! no tests for the URL helpers.
+//! path-style only, which AWS S3 no longer prefers); an `aws-chunked` body is decoded
+//! here rather than forwarded — a signed one into a signature error (SUP-125), an
+//! unsigned one into Garage reading the `STREAMING-…` literal as a hex digest (SUP-999);
+//! the source had no tests for the URL helpers.
 //!
 //! What it does: strip the caller's signature, point the request at the backend's
 //! bucket, re-sign with the backend's own credentials, and stream the body through.
@@ -21,13 +22,14 @@ use axum::response::Response;
 use http::header::CONTENT_LENGTH;
 use http::request::Parts;
 
-use gateway_auth::sigv4::chunked::{PayloadFraming, SignedChunkedPayload};
+use gateway_auth::sigv4::chunked::{ChunkedDecoder, PayloadFraming, SignedChunkedPayload};
 use gateway_auth::sigv4::signature::{sign_s3_request, SigningParams};
 use gateway_core::GatewayError;
 
 use crate::addressing::{address, build_target_uri, Address};
 use crate::backend::ResolvedBackend;
-use crate::chunked_body::{decode_signed_chunks, verified_empty_body, VerificationOutcome};
+use crate::checksum::TrailerDigests;
+use crate::chunked_body::{decode_chunked_body, verified_empty_body, VerificationOutcome};
 use crate::forwarder::forward_streaming;
 
 /// Headers that must survive re-signing because they change how the backend decodes the
@@ -189,63 +191,88 @@ impl Payload {
         body: Body,
         chunked: Option<&SignedChunkedPayload>,
     ) -> Result<Self, GatewayError> {
-        match (PayloadFraming::from_headers(headers), chunked) {
+        // Each aws-chunked framing's decoder, with the payload length it needs — the
+        // backend has to be given a `Content-Length` for the decoded body, and the only
+        // alternative to the caller's own declared number is buffering the object.
+        let (decoder, length) = match (PayloadFraming::from_headers(headers), chunked) {
+            // Already the bytes the backend should see: a full-payload hash, or
+            // UNSIGNED-PAYLOAD from a presigned PUT. Forwarded as it arrived.
+            (PayloadFraming::Plain, _) => {
+                return Ok(Self {
+                    body,
+                    hash: headers
+                        .get("x-amz-content-sha256")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("UNSIGNED-PAYLOAD")
+                        .to_string(),
+                    // Keep the original when the client sent one; a plain body is not
+                    // aws-chunked, so a decoded length it also declared is the same
+                    // number.
+                    length: headers
+                        .get(CONTENT_LENGTH)
+                        .or_else(|| headers.get("x-amz-decoded-content-length"))
+                        .cloned(),
+                    decoded: false,
+                    verification: None,
+                });
+            }
+            // Unsigned aws-chunked. Nothing signs these frames, so the framing *could*
+            // be forwarded — and used to be, on the theory that the backend decodes it.
+            // Garage does not: it reads `x-amz-content-sha256:
+            // STREAMING-UNSIGNED-PAYLOAD-TRAILER` as a hex digest and refuses the
+            // upload, which is the AWS CLI v2 default and so broke `aws s3 cp` on every
+            // `internal` bucket (SUP-999). Deciding per backend would mean knowing what
+            // each one supports, which this gateway otherwise never does — so the
+            // framing ends here too, exactly as the signed form's does.
+            (PayloadFraming::Unsigned { trailer }, _) => {
+                let length = decoded_content_length(headers)?;
+                (ChunkedDecoder::unsigned(Some(length), trailer), length)
+            }
             // Signed aws-chunked: each chunk's signature is chained from the caller's
-            // seed signature, which re-signing replaces — so the framing has to end
+            // seed signature, which re-signing replaces — so the framing *has* to end
             // here. What the backend gets is the payload, at its decoded length, with
             // the chunk chain already verified on the way past.
             (PayloadFraming::Signed { .. }, Some(chain)) => {
                 let length = decoded_content_length(headers)?;
-                let (body, outcome) = decode_signed_chunks(chain, length, body);
-                Ok(Self {
-                    body,
-                    // The gateway cannot state a payload hash it has not seen yet, and
-                    // will not buffer an object to compute one. Unsigned is what a
-                    // presigned PUT already forwards; the bytes are authenticated by the
-                    // chunk chain and the hop to the backend is the deployment's own.
-                    hash: "UNSIGNED-PAYLOAD".into(),
-                    length: Some(length.into()),
-                    decoded: true,
-                    verification: Some(outcome),
-                })
+                (chain.decoder(length), length)
             }
             // Signed aws-chunked with no chain to verify it against: only a presigned
             // request can get here, and AWS roots no chunk chain in a presigned
             // signature. Refuse it in terms the caller can act on.
-            (PayloadFraming::Signed { .. }, None) => Err(GatewayError::NotImplemented(
-                "a signed aws-chunked payload (x-amz-content-sha256: \
-                 STREAMING-AWS4-HMAC-SHA256-PAYLOAD) needs an Authorization header to \
-                 chain its chunk signatures from; a presigned request must send its \
-                 payload unsigned"
-                    .into(),
-            )),
-            // Everything else is already the bytes the backend should see, or framing
-            // the backend decodes itself: a full-payload hash, UNSIGNED-PAYLOAD, or
-            // STREAMING-UNSIGNED-PAYLOAD-TRAILER.
-            (PayloadFraming::Plain | PayloadFraming::Unsigned, _) => Ok(Self {
-                body,
-                hash: headers
-                    .get("x-amz-content-sha256")
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or("UNSIGNED-PAYLOAD")
-                    .to_string(),
-                // Keep the original when the client sent one; otherwise fall back to the
-                // decoded length, but only for payloads that are not aws-chunked — for
-                // those the wire length is larger than the decoded length.
-                length: headers.get(CONTENT_LENGTH).cloned().or_else(|| {
-                    (!is_aws_chunked(headers))
-                        .then(|| headers.get("x-amz-decoded-content-length").cloned())
-                        .flatten()
-                }),
-                decoded: false,
-                verification: None,
-            }),
-        }
+            (PayloadFraming::Signed { .. }, None) => {
+                return Err(GatewayError::NotImplemented(
+                    "a signed aws-chunked payload (x-amz-content-sha256: \
+                     STREAMING-AWS4-HMAC-SHA256-PAYLOAD) needs an Authorization header to \
+                     chain its chunk signatures from; a presigned request must send its \
+                     payload unsigned"
+                        .into(),
+                ))
+            }
+        };
+
+        let (body, outcome) =
+            decode_chunked_body(decoder, TrailerDigests::announced(headers), body);
+        Ok(Self {
+            body,
+            // The gateway cannot state a payload hash it has not seen yet, and will not
+            // buffer an object to compute one. Unsigned is what a presigned PUT already
+            // forwards; the hop to the backend is the deployment's own, and the bytes
+            // are held to the chunk chain (signed) or to the length and checksum the
+            // caller declared (unsigned).
+            hash: "UNSIGNED-PAYLOAD".into(),
+            length: Some(length.into()),
+            decoded: true,
+            verification: Some(outcome),
+        })
     }
 }
 
-/// The payload length a signed aws-chunked body declared, which its own signature
-/// covers.
+/// The payload length an aws-chunked body declared.
+///
+/// Required of both framings now that both are decoded here: the backend has to be given
+/// a `Content-Length` for the payload, and the only alternative to the caller's own
+/// number is buffering the object to count it. A signed body's signature covers this
+/// header; an unsigned body's does too, since `x-amz-decoded-content-length` is signed.
 fn decoded_content_length(headers: &http::HeaderMap) -> Result<u64, GatewayError> {
     headers
         .get("x-amz-decoded-content-length")
@@ -253,8 +280,7 @@ fn decoded_content_length(headers: &http::HeaderMap) -> Result<u64, GatewayError
         .and_then(|value| value.trim().parse::<u64>().ok())
         .ok_or_else(|| {
             GatewayError::InvalidRequest(
-                "a signed aws-chunked payload must carry a valid x-amz-decoded-content-length"
-                    .into(),
+                "an aws-chunked payload must carry a valid x-amz-decoded-content-length".into(),
             )
         })
 }
@@ -297,13 +323,6 @@ fn without_aws_chunked(value: &str) -> Option<String> {
         .collect();
 
     (!rest.is_empty()).then(|| rest.join(","))
-}
-
-fn is_aws_chunked(headers: &http::HeaderMap) -> bool {
-    headers
-        .get("content-encoding")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|enc| enc.to_ascii_lowercase().contains("aws-chunked"))
 }
 
 /// Collect the headers that must be re-signed and forwarded verbatim.
@@ -521,26 +540,91 @@ mod tests {
             .any(|name| name.starts_with("x-amz-object-lock")));
     }
 
+    /// What the AWS CLI v2 puts on a default `aws s3 cp`: unsigned `aws-chunked`
+    /// framing, the payload length beside it, and the CRC32 promised in a trailer.
+    fn cli_upload_headers() -> http::HeaderMap {
+        http::Request::builder()
+            .header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+            .header("content-encoding", "aws-chunked")
+            .header("content-length", "120")
+            .header("x-amz-decoded-content-length", "9")
+            .header("x-amz-sdk-checksum-algorithm", "CRC32")
+            .header("x-amz-trailer", "x-amz-checksum-crc32")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0
+            .headers
+    }
+
     #[test]
-    fn aws_chunked_payloads_are_recognised() {
-        let with = http::Request::builder()
+    fn the_cli_default_upload_is_decoded_here_rather_than_forwarded() {
+        // SUP-999. Forwarding the framing meant forwarding the literal
+        // `STREAMING-UNSIGNED-PAYLOAD-TRAILER` as the payload hash, and Garage — the
+        // engine behind every `internal` bucket — reads that as a malformed hex digest
+        // and refuses the upload. The decoder was already here for the signed form; what
+        // was missing was using it for this one.
+        let payload = Payload::prepare(&cli_upload_headers(), Body::empty(), None).unwrap();
+
+        assert!(payload.decoded, "the framing must end at the gateway");
+        assert_eq!(payload.hash, "UNSIGNED-PAYLOAD");
+        // The backend is told the payload's length, not the wire length of its framing.
+        assert_eq!(payload.length.unwrap(), "9");
+        assert!(payload.verification.is_some());
+    }
+
+    #[test]
+    fn the_headers_that_described_the_framing_do_not_outlive_it() {
+        // A backend told to expect `aws-chunked` frames, or a trailing checksum whose
+        // value was consumed here, is a backend that refuses the request or records a
+        // promise nothing kept.
+        let preserved = headers_to_preserve(&cli_upload_headers(), true);
+        let names: Vec<&str> = preserved.iter().map(|(k, _)| k.as_str()).collect();
+
+        assert!(!names.contains(&"content-encoding"));
+        assert!(!names.contains(&"x-amz-decoded-content-length"));
+        assert!(!names.contains(&"x-amz-trailer"));
+        assert!(!names.contains(&"x-amz-sdk-checksum-algorithm"));
+    }
+
+    #[test]
+    fn an_aws_chunked_body_that_declares_no_payload_length_is_refused_in_words() {
+        // Both framings are decoded now, and the backend has to be given a
+        // `Content-Length` for the decoded body — which leaves the caller's own declared
+        // number as the only source that does not mean buffering the object.
+        let headers = http::Request::builder()
             .header("content-encoding", "aws-chunked")
             .body(())
             .unwrap()
             .into_parts()
             .0
             .headers;
-        assert!(is_aws_chunked(&with));
 
-        let without = http::Request::builder()
-            .header("content-encoding", "gzip")
+        let Err(error) = Payload::prepare(&headers, Body::empty(), None) else {
+            panic!("an aws-chunked body with no declared payload length must be refused");
+        };
+        assert_eq!(error.to_s3_error().code, "InvalidRequest");
+    }
+
+    #[test]
+    fn a_plain_body_is_still_forwarded_as_it_arrived() {
+        // The hash the client computed over the whole payload is the backend's to check,
+        // and there is no framing in the way of it.
+        let hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let headers = http::Request::builder()
+            .header("x-amz-content-sha256", hash)
+            .header("content-length", "9")
             .body(())
             .unwrap()
             .into_parts()
             .0
             .headers;
-        assert!(!is_aws_chunked(&without));
-        assert!(!is_aws_chunked(&http::HeaderMap::new()));
+
+        let payload = Payload::prepare(&headers, Body::empty(), None).unwrap();
+        assert!(!payload.decoded);
+        assert_eq!(payload.hash, hash);
+        assert_eq!(payload.length.unwrap(), "9");
+        assert!(payload.verification.is_none());
     }
 
     fn parts() -> Parts {
@@ -721,28 +805,6 @@ mod tests {
         assert_eq!(payload.hash, "UNSIGNED-PAYLOAD");
         assert_eq!(payload.length.unwrap(), "3000");
         assert!(payload.verification.is_some());
-    }
-
-    #[test]
-    fn a_payload_sent_as_it_stands_is_forwarded_with_the_client_s_own_hash() {
-        let headers = http::Request::builder()
-            .header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
-            .header("content-encoding", "aws-chunked")
-            .header("x-amz-decoded-content-length", "3000")
-            .body(())
-            .unwrap()
-            .into_parts()
-            .0
-            .headers;
-
-        let payload = Payload::prepare(&headers, Body::empty(), None).unwrap();
-
-        assert!(!payload.decoded);
-        assert_eq!(payload.hash, "STREAMING-UNSIGNED-PAYLOAD-TRAILER");
-        // Unsigned aws-chunked is framing the backend decodes itself, so the length on
-        // the wire is the framed one — which only the client knows.
-        assert!(payload.length.is_none());
-        assert!(payload.verification.is_none());
     }
 
     #[test]

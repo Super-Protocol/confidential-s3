@@ -1,5 +1,6 @@
 //! Stripping `aws-chunked` framing off a body on its way through, verifying the chunk
-//! chain as it goes (SUP-125, SUP-129).
+//! chain as it goes (SUP-125, SUP-129) and holding a trailing checksum to the bytes it
+//! describes (SUP-999).
 //!
 //! Why a wrapper rather than "read it, check it, send it": a `PutObject` may be
 //! gigabytes, and the gateway runs inside a confidential VM with a fixed amount of
@@ -23,6 +24,13 @@
 //! An aborted stream is still unhelpful on its own — the transport error says nothing
 //! about why — so [`VerificationOutcome`] carries the real reason back to the handler
 //! and the client is told what actually went wrong.
+//!
+//! The same byte buys the trailing checksum its answer. `x-amz-checksum-*` in a trailer
+//! arrives *after* the payload, so [`crate::checksum::TrailerDigests`] runs the digest
+//! past as the bytes go by and compares it once the trailer lands — which is still
+//! before the held byte leaves. A body whose checksum does not match is therefore never
+//! complete on the backend, and the caller gets `BadDigest` rather than a stored object
+//! it was told nothing about.
 //!
 //! ## The one payload the held-back byte cannot carry
 //!
@@ -67,9 +75,11 @@ use bytes::Bytes;
 use futures_util::stream::{unfold, Stream, StreamExt as _};
 use http_body::{Body as HttpBody, Frame};
 
-use gateway_auth::sigv4::chunked::{ChunkedDecoder, SignedChunkedPayload};
+use gateway_auth::sigv4::chunked::ChunkedDecoder;
 use gateway_core::GatewayError;
 use gateway_crypto::stream::ByteStream;
+
+use crate::checksum::TrailerDigests;
 
 /// Somewhere for a mid-stream verification failure to be recorded, so the handler can
 /// report it as the 403 (or 400) it is rather than as the broken-pipe it became.
@@ -97,16 +107,22 @@ impl VerificationOutcome {
 pub(crate) struct HeldBack {
     decoder: ChunkedDecoder,
     outcome: VerificationOutcome,
+    /// The checksums the request announced it would send in a trailer, run over the
+    /// payload on its way past — the trailing value arrives after the bytes it
+    /// describes, so this is the only moment they exist together. Taken once the
+    /// comparison has been made, so it is made exactly once.
+    digests: Option<TrailerDigests>,
     /// The last decoded byte, withheld until the chain has verified to its end so that
     /// the backend cannot see — and therefore cannot store — a complete body first.
     held: Option<u8>,
 }
 
 impl HeldBack {
-    fn new(decoder: ChunkedDecoder) -> Self {
+    fn new(decoder: ChunkedDecoder, digests: TrailerDigests) -> Self {
         Self {
             decoder,
             outcome: VerificationOutcome::default(),
+            digests: Some(digests),
             held: None,
         }
     }
@@ -115,18 +131,53 @@ impl HeldBack {
     /// far except its final byte, until the chain has verified to its end. Empty means
     /// "framing only, or the one payload byte is still being held".
     fn decode(&mut self, input: &[u8]) -> Result<Bytes, String> {
-        match self.decoder.decode(input) {
-            Ok(decoded) => Ok(self.release(decoded)),
-            Err(error) => Err(self.abort(error)),
+        let decoded = match self.decoder.decode(input) {
+            Ok(decoded) => decoded,
+            Err(error) => return Err(self.abort(error)),
+        };
+        // Before the hold-back, so the digest covers the whole payload: the byte being
+        // withheld is still one of its bytes.
+        if let Some(digests) = self.digests.as_mut() {
+            digests.update(&decoded);
         }
+        // And before `release`, which lets the held byte go the moment the framing is
+        // complete — so the trailing checksum has to be answered here rather than at
+        // `finish`, which is after. A body whose trailer arrives in the same read as
+        // its final frame would otherwise be complete on the backend before anything
+        // had compared the two.
+        if let Err(error) = self.check_trailers() {
+            return Err(self.abort(error));
+        }
+        Ok(self.release(decoded))
     }
 
-    /// The body has ended, so the chunk chain must have ended too. Verified to the end,
-    /// the byte held back for exactly this moment is released.
+    /// The body has ended, so the chunk chain must have ended too. Verified to the end
+    /// — trailing checksums included — the byte held back for exactly this moment is
+    /// released.
     fn finish(&mut self) -> Result<Option<Bytes>, String> {
-        match self.decoder.finish() {
-            Ok(()) => Ok(self.held.take().map(|last| Bytes::copy_from_slice(&[last]))),
-            Err(error) => Err(self.abort(error)),
+        if let Err(error) = self.decoder.finish() {
+            return Err(self.abort(error));
+        }
+        // For a body that only became complete as it ended: no CRLF after its final
+        // frame, or a trailing-header block the end of the body closed.
+        if let Err(error) = self.check_trailers() {
+            return Err(self.abort(error));
+        }
+        Ok(self.held.take().map(|last| Bytes::copy_from_slice(&[last])))
+    }
+
+    /// Hold the trailing checksums to the payload, once the framing is complete and
+    /// every payload byte has gone into the digest.
+    ///
+    /// Nothing to do until then, and nothing to do twice: taking the digests is what
+    /// makes the second call a no-op.
+    fn check_trailers(&mut self) -> Result<(), GatewayError> {
+        if !self.decoder.is_complete() {
+            return Ok(());
+        }
+        match self.digests.take() {
+            Some(digests) => digests.verify(self.decoder.trailers()),
+            None => Ok(()),
         }
     }
 
@@ -165,16 +216,17 @@ impl HeldBack {
     }
 }
 
-/// Replace a signed aws-chunked request body with the payload bytes inside it.
+/// Replace an aws-chunked request body with the payload bytes inside it.
 ///
-/// `decoded_length` is the client's `x-amz-decoded-content-length`, which its own
-/// signature covers.
-pub(crate) fn decode_signed_chunks(
-    chain: &SignedChunkedPayload,
-    decoded_length: u64,
+/// `decoder` is what decides how much is being promised, as for
+/// [`decode_chunked_stream`] below; `digests` are the trailing checksums the request
+/// announced, held to the payload once the trailer lands.
+pub(crate) fn decode_chunked_body(
+    decoder: ChunkedDecoder,
+    digests: TrailerDigests,
     body: Body,
 ) -> (Body, VerificationOutcome) {
-    let held = HeldBack::new(chain.decoder(decoded_length));
+    let held = HeldBack::new(decoder, digests);
     let outcome = held.outcome.clone();
     let decoded = DecodedBody {
         inner: body,
@@ -194,9 +246,10 @@ pub(crate) fn decode_signed_chunks(
 /// object cannot reach the backend whole before its framing has been accounted for.
 pub(crate) fn decode_chunked_stream(
     decoder: ChunkedDecoder,
+    digests: TrailerDigests,
     inner: ByteStream,
 ) -> (ByteStream, VerificationOutcome) {
-    let held = HeldBack::new(decoder);
+    let held = HeldBack::new(decoder, digests);
     let outcome = held.outcome.clone();
 
     let state = Decoding {
@@ -342,6 +395,7 @@ impl HttpBody for DecodedBody {
 mod tests {
     use http_body_util::BodyExt as _;
 
+    use gateway_auth::sigv4::chunked::SignedChunkedPayload;
     use gateway_auth::sigv4::parser::S3Request;
     use gateway_auth::sigv4::signature::{derive_secret_key, sign_s3_request, SigningParams};
 
@@ -351,7 +405,7 @@ mod tests {
     /// declares a signed aws-chunked payload, then read the chain back out of its parts.
     ///
     /// The happy path — a body that verifies and reaches a backend without its framing —
-    /// is covered end to end in `gateway/tests/signed_chunked.rs` and, for the sealing
+    /// is covered end to end in `gateway/tests/aws_chunked.rs` and, for the sealing
     /// path, in `gateway/tests/encrypted.rs`. What matters here is the other half: what a
     /// body that does *not* verify does to the stream, in both shapes.
     fn chain() -> SignedChunkedPayload {
@@ -435,8 +489,11 @@ mod tests {
         // backend would hold a complete body, and would have stored the object, before
         // the failing link was even parseable.
         let head = format!("4;chunk-signature={}\r\nbody", "a".repeat(64)).into_bytes();
-        let (body, outcome) =
-            decode_signed_chunks(&chain(), 4, Frames::body([head, b"\r\n".to_vec()]));
+        let (body, outcome) = decode_chunked_body(
+            chain().decoder(4),
+            announcing(""),
+            Frames::body([head, b"\r\n".to_vec()]),
+        );
 
         let (emitted, failed) = drain(body).await;
         assert_eq!(
@@ -456,7 +513,8 @@ mod tests {
         // exactly what the backend used to receive when the gateway re-signed the
         // request and forwarded the client's chunks verbatim.
         let wire = format!("4;chunk-signature={}\r\nbody\r\n", "a".repeat(64));
-        let (body, outcome) = decode_signed_chunks(&chain(), 4, Body::from(wire));
+        let (body, outcome) =
+            decode_chunked_body(chain().decoder(4), announcing(""), Body::from(wire));
 
         assert!(body.collect().await.is_err());
         // Without the recorded outcome the caller would see a bad-gateway for a request
@@ -470,8 +528,11 @@ mod tests {
     #[tokio::test]
     async fn plain_http_chunked_framing_is_reported_as_the_bad_request_it_is() {
         // A client that asks for signed chunks and then sends unsigned ones.
-        let (body, outcome) =
-            decode_signed_chunks(&chain(), 4, Body::from("4\r\nbody\r\n0\r\n\r\n"));
+        let (body, outcome) = decode_chunked_body(
+            chain().decoder(4),
+            announcing(""),
+            Body::from("4\r\nbody\r\n0\r\n\r\n"),
+        );
 
         assert!(body.collect().await.is_err());
         assert!(matches!(
@@ -482,7 +543,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_body_that_ends_before_its_final_chunk_aborts_the_stream() {
-        let (body, outcome) = decode_signed_chunks(&chain(), 4, Body::empty());
+        let (body, outcome) =
+            decode_chunked_body(chain().decoder(4), announcing(""), Body::empty());
 
         assert!(body.collect().await.is_err());
         assert!(matches!(
@@ -518,8 +580,11 @@ mod tests {
         // next. One plaintext byte short is one sealed chunk short, so the backend's
         // write cannot complete and no index row is ever written.
         let head = format!("4;chunk-signature={}\r\nbody", "a".repeat(64)).into_bytes();
-        let (stream, outcome) =
-            decode_chunked_stream(chain().decoder(4), frames([head, b"\r\n".to_vec()]));
+        let (stream, outcome) = decode_chunked_stream(
+            chain().decoder(4),
+            announcing(""),
+            frames([head, b"\r\n".to_vec()]),
+        );
 
         let (emitted, failed) = drain_stream(stream).await;
         assert_eq!(
@@ -538,7 +603,8 @@ mod tests {
         // Unsigned framing that stops right after its final frame, without the CRLF some
         // SDKs omit: `finish` accepts it, and the byte held for that moment comes out.
         let (stream, outcome) = decode_chunked_stream(
-            ChunkedDecoder::unsigned(Some(11)),
+            ChunkedDecoder::unsigned(Some(11), false),
+            announcing(""),
             frames([b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec()]),
         );
 
@@ -548,12 +614,78 @@ mod tests {
         assert!(outcome.take().is_none());
     }
 
+    /// The digests a client's `x-amz-trailer` asks for — empty for a body that
+    /// announced no trailer at all.
+    fn announcing(trailer: &str) -> TrailerDigests {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-amz-trailer", trailer.parse().unwrap());
+        TrailerDigests::announced(&headers)
+    }
+
+    #[tokio::test]
+    async fn a_trailing_checksum_is_held_to_the_payload_it_describes() {
+        // The AWS CLI v2's default upload: unsigned frames, the CRC32 in a trailer. The
+        // value arrives after the bytes, so the digest has to have been running — and
+        // the comparison still happens before the held byte leaves, which is why a
+        // mismatch cannot leave a complete body on the backend.
+        let wire = b"4\r\ndata\r\n0\r\nx-amz-checksum-crc32:rfPzYw==\r\n\r\n".to_vec();
+        let (body, outcome) = decode_chunked_body(
+            ChunkedDecoder::unsigned(Some(4), true),
+            announcing("x-amz-checksum-crc32"),
+            Frames::body([wire.clone()]),
+        );
+        let (emitted, failed) = drain(body).await;
+        assert_eq!(emitted, b"data");
+        assert!(!failed);
+        assert!(outcome.take().is_none());
+
+        // The same upload with the checksum of some other bytes, split the way a peer
+        // that wants to choose the boundary would: every payload byte in one frame, the
+        // trailer that rejects them in the next. Before SUP-999 this was accepted on
+        // every bucket mode — the trailer was read by nobody, so a client was told its
+        // bytes arrived intact by a gateway that had never looked.
+        let (body, outcome) = decode_chunked_body(
+            ChunkedDecoder::unsigned(Some(4), true),
+            announcing("x-amz-checksum-crc32"),
+            Frames::body([
+                b"4\r\ndata\r\n".to_vec(),
+                b"0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n".to_vec(),
+            ]),
+        );
+        let (emitted, failed) = drain(body).await;
+        assert_eq!(
+            emitted, b"dat",
+            "the last byte must not leave before the checksum has been checked"
+        );
+        assert!(failed);
+        assert!(matches!(outcome.take(), Some(GatewayError::BadDigest)));
+    }
+
+    #[tokio::test]
+    async fn a_trailing_checksum_the_request_never_announced_is_refused() {
+        // `x-amz-trailer` is signed, so a body sending a trailer it did not declare has
+        // contradicted its own signature — and nothing was computed to check it with.
+        // Accepting it would be the silent pass this whole path exists to remove.
+        let wire = b"4\r\ndata\r\n0\r\nx-amz-checksum-sha256:rfPzYw==\r\n\r\n".to_vec();
+        let (body, outcome) = decode_chunked_body(
+            ChunkedDecoder::unsigned(Some(4), true),
+            announcing("x-amz-checksum-crc32"),
+            Frames::body([wire]),
+        );
+        assert!(drain(body).await.1);
+        assert!(matches!(
+            outcome.take(),
+            Some(GatewayError::InvalidRequest(_))
+        ));
+    }
+
     #[tokio::test]
     async fn the_stream_shape_reports_why_it_stopped_rather_than_leaving_a_bare_abort() {
         // Without the recorded outcome this would reach the caller as whatever the
         // backend made of a short write — a 502 for a request whose own body was wrong.
         let (stream, outcome) = decode_chunked_stream(
-            ChunkedDecoder::unsigned(Some(16)),
+            ChunkedDecoder::unsigned(Some(16), false),
+            announcing(""),
             frames([b"10\r\nonly-four".to_vec()]),
         );
 

@@ -12,7 +12,7 @@
 //! nothing else.
 //!
 //! Every test binary that declares `mod support` compiles its own copy, and each one
-//! uses a different part of it — `encrypted.rs` reads bytes back, `signed_chunked.rs`
+//! uses a different part of it — `encrypted.rs` reads bytes back, `aws_chunked.rs`
 //! reads the headers a write arrived with — so an accessor is always unused somewhere.
 //!
 //! [`chunked`] is the other half: the client side of a signed `aws-chunked` upload, which

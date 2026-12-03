@@ -16,6 +16,20 @@
 //! them costs no new code in the build — and the current SDKs default to CRC32 on exactly
 //! these verbs, which is why covering only the ones RustCrypto happens to provide would
 //! have left the common case unchecked.
+//!
+//! ## Two shapes, one list of algorithms
+//!
+//! [`verify_body_digests`] has the body in hand: a lock request's XML document, which is
+//! small and already buffered. An uploaded object is neither, and the checksum of a
+//! chunked upload arrives *after* its payload — in a trailer — so there is nothing to
+//! compare it with unless the digest was computed on the way past.
+//! [`TrailerDigests`] is that: the algorithms `x-amz-trailer` announced, run over the
+//! payload as it streams, checked when the trailer lands (SUP-999).
+//!
+//! Both go through [`Running`], so the set of algorithms this deployment verifies is
+//! written once. A streaming upload silently skipping an algorithm the buffered path
+//! checks is exactly the divergence that would make "verified when present" untrue in the
+//! only case where the bytes are large enough to matter.
 
 use base64::Engine as _;
 
@@ -54,30 +68,148 @@ pub fn verify_body_digests(headers: &http::HeaderMap, body: &[u8]) -> Result<(),
 /// The algorithm name arrives from the header, so it is matched case-insensitively — a
 /// header name reaches here lowercased, but the comparison does not depend on that.
 fn checksum_of(algorithm: &str, body: &[u8]) -> Option<String> {
-    use crc::{Crc, CRC_32_ISCSI, CRC_32_ISO_HDLC, CRC_64_NVME};
-    use sha1::Digest as _;
+    let mut running = Running::named(algorithm)?;
+    running.update(body);
+    Some(running.finish())
+}
 
-    let algorithm = algorithm.to_ascii_lowercase();
-    let digest = match algorithm.as_str() {
-        "crc32" => Crc::<u32>::new(&CRC_32_ISO_HDLC)
-            .checksum(body)
-            .to_be_bytes()
-            .to_vec(),
-        "crc32c" => Crc::<u32>::new(&CRC_32_ISCSI)
-            .checksum(body)
-            .to_be_bytes()
-            .to_vec(),
-        "crc64nvme" => Crc::<u64>::new(&CRC_64_NVME)
-            .checksum(body)
-            .to_be_bytes()
-            .to_vec(),
-        "sha1" => sha1::Sha1::digest(body).to_vec(),
-        "sha256" => sha2::Sha256::digest(body).to_vec(),
-        // Not an algorithm this API defines. `-algorithm`, which names one rather than
-        // carrying a value, lands here too and is correctly ignored.
-        _ => return None,
-    };
-    Some(base64::engine::general_purpose::STANDARD.encode(digest))
+/// One flexible checksum, mid-computation.
+///
+/// The `crc` crate's `Digest` borrows its `Crc`, and a `Crc` is a lookup table built at
+/// compile time — so the tables live in statics and a running digest borrows them for
+/// `'static`, which is what lets this be held across a streaming body.
+enum Running {
+    Crc32(crc::Digest<'static, u32>),
+    Crc32c(crc::Digest<'static, u32>),
+    Crc64Nvme(crc::Digest<'static, u64>),
+    Sha1(sha1::Sha1),
+    Sha256(sha2::Sha256),
+}
+
+static CRC32: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
+static CRC32C: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI);
+static CRC64NVME: crc::Crc<u64> = crc::Crc::<u64>::new(&crc::CRC_64_NVME);
+
+impl Running {
+    /// A digest for one of AWS's flexible-checksum algorithms, or `None` for a name
+    /// outside that set.
+    ///
+    /// This match is the one list of algorithms this deployment verifies; both the
+    /// buffered and the streaming path read it.
+    fn named(algorithm: &str) -> Option<Self> {
+        match algorithm.to_ascii_lowercase().as_str() {
+            "crc32" => Some(Self::Crc32(CRC32.digest())),
+            "crc32c" => Some(Self::Crc32c(CRC32C.digest())),
+            "crc64nvme" => Some(Self::Crc64Nvme(CRC64NVME.digest())),
+            "sha1" => Some(Self::Sha1(Default::default())),
+            "sha256" => Some(Self::Sha256(Default::default())),
+            // Not an algorithm this API defines. `-algorithm`, which names one rather
+            // than carrying a value, lands here too and is correctly ignored.
+            _ => None,
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        use sha1::Digest as _;
+        match self {
+            Self::Crc32(digest) | Self::Crc32c(digest) => digest.update(bytes),
+            Self::Crc64Nvme(digest) => digest.update(bytes),
+            Self::Sha1(digest) => digest.update(bytes),
+            Self::Sha256(digest) => digest.update(bytes),
+        }
+    }
+
+    /// The value as AWS writes it in a header: base64 of the big-endian digest.
+    fn finish(self) -> String {
+        use sha1::Digest as _;
+        let digest = match self {
+            Self::Crc32(digest) | Self::Crc32c(digest) => digest.finalize().to_be_bytes().to_vec(),
+            Self::Crc64Nvme(digest) => digest.finalize().to_be_bytes().to_vec(),
+            Self::Sha1(digest) => digest.finalize().to_vec(),
+            Self::Sha256(digest) => digest.finalize().to_vec(),
+        };
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    }
+}
+
+/// The checksums a chunked upload announced it would send in a trailer, running over the
+/// payload so that the value which arrives after it can be held to the bytes it
+/// describes.
+///
+/// `x-amz-trailer` is a signed header, so what it names is the caller's own statement of
+/// what will follow. Preparing from it rather than from the trailer itself is what makes
+/// a streaming check possible at all: by the time the trailer arrives the payload is
+/// gone, and the gateway will not buffer an object to get it back.
+pub(crate) struct TrailerDigests {
+    /// One per announced `x-amz-checksum-*`, keyed by that header's full lowercased name.
+    announced: Vec<(String, Running)>,
+}
+
+impl TrailerDigests {
+    /// The digests this request's `x-amz-trailer` named, ready to run.
+    ///
+    /// A name that is not a checksum header, or names an algorithm outside AWS's set, is
+    /// not prepared for: there is no value this API could compute for it, so there is
+    /// nothing it could later be wrong about.
+    pub(crate) fn announced(headers: &http::HeaderMap) -> Self {
+        let announced = headers
+            .get_all("x-amz-trailer")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .filter_map(|name| {
+                let name = name.trim().to_ascii_lowercase();
+                let algorithm = name.strip_prefix("x-amz-checksum-")?;
+                let running = Running::named(algorithm)?;
+                Some((name, running))
+            })
+            .collect();
+        Self { announced }
+    }
+
+    /// Payload bytes, in order, exactly once each.
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        for (_, running) in &mut self.announced {
+            running.update(bytes);
+        }
+    }
+
+    /// Check the trailing headers the body actually sent against the payload that went
+    /// past.
+    ///
+    /// An announced checksum that never arrives is no error — nothing required the
+    /// caller to send it. One that arrives and does not match is `400 BadDigest`, the
+    /// same answer the buffered path gives. One that arrives *unannounced* is refused
+    /// too: `x-amz-trailer` is signed, so a body sending a trailer it never declared has
+    /// contradicted its own signature, and the alternative is to accept a claim about
+    /// the bytes that nothing checked.
+    pub(crate) fn verify(mut self, trailers: &[(String, String)]) -> Result<(), GatewayError> {
+        for (name, declared) in trailers {
+            let Some(algorithm) = name.strip_prefix("x-amz-checksum-") else {
+                continue;
+            };
+            match self.announced.iter().position(|(sent, _)| sent == name) {
+                Some(at) => {
+                    let (_, running) = self.announced.remove(at);
+                    if !matches(&running.finish(), declared) {
+                        return Err(GatewayError::BadDigest);
+                    }
+                }
+                // Not an algorithm this API defines: nothing to be wrong about, exactly
+                // as the buffered path treats it.
+                None if Running::named(algorithm).is_none() => continue,
+                None => {
+                    return Err(GatewayError::InvalidRequest(format!(
+                        "the body sent a trailing {} that the request never announced in \
+                         x-amz-trailer, so there is nothing to verify it as",
+                        name
+                    )))
+                }
+            }
+        }
+        // What is left announced never arrived, and nothing required it to.
+        Ok(())
+    }
 }
 
 fn md5_of(body: &[u8]) -> String {
