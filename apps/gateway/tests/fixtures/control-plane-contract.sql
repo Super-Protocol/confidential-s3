@@ -206,13 +206,17 @@ CREATE TABLE IF NOT EXISTS object_lock_rules (
 -- name outlives the upload that made it, and the next completion on that key inherits a
 -- lock it never asked for. See the migration's own note.
 CREATE TABLE IF NOT EXISTS object_lock_upload_intents (
-    upload_id    TEXT PRIMARY KEY,
+    upload_id    TEXT NOT NULL,
     bucket_id    UUID NOT NULL,
     object_key   TEXT NOT NULL,
     mode         TEXT CHECK (mode IN ('GOVERNANCE', 'COMPLIANCE')),
     retain_until TIMESTAMPTZ,
     legal_hold   BOOLEAN NOT NULL DEFAULT FALSE,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- Keyed by bucket as well as id: on `external` the tenant owns the backend and so the
+    -- ids it mints, and one unique only within that backend must not collide across
+    -- buckets.
+    PRIMARY KEY (bucket_id, upload_id),
     CONSTRAINT object_lock_upload_intents_mode_with_date
         CHECK ((mode IS NULL) = (retain_until IS NULL))
 );

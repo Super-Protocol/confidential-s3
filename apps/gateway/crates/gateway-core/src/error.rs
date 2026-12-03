@@ -101,6 +101,16 @@ pub enum GatewayError {
     #[error("the object has no object lock configuration")]
     NoSuchObjectLockConfiguration,
 
+    /// The object was written and the Object Lock it was to carry could not be recorded.
+    ///
+    /// A `5xx` and not a `403`, because by the time this can happen the bytes have already
+    /// replaced the object: telling the client it was denied would be telling it nothing
+    /// happened, which is false. It arises only on the plaintext modes, where the backend
+    /// write is the commit and the gateway does not own it — the window `apps/gateway/README.md`
+    /// records as accepted.
+    #[error("the write landed but its object lock could not be recorded: {0}")]
+    LockNotRecorded(String),
+
     /// A `Content-MD5` or `x-amz-checksum-*` that does not match the body.
     ///
     /// Verified when present and never required (ADR-002 §7.1): SigV4 already covers the
@@ -250,6 +260,13 @@ impl GatewayError {
                 StatusCode::NOT_FOUND,
                 "NoSuchObjectLockConfiguration",
                 "The specified object does not have an ObjectLock configuration".into(),
+            ),
+            GatewayError::LockNotRecorded(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalError",
+                "The object was written, but the object lock for it could not be recorded. \
+                 The object's existing lock, if any, is unchanged."
+                    .into(),
             ),
             GatewayError::BadDigest => (
                 StatusCode::BAD_REQUEST,
@@ -426,6 +443,20 @@ mod tests {
             assert_eq!(s3.status, status, "{code}");
             assert_eq!(s3.code, code);
         }
+    }
+
+    #[test]
+    fn a_write_that_landed_without_its_lock_does_not_report_a_refusal() {
+        // A `403` would tell the client nothing happened, and by the time this can be
+        // raised the bytes have already replaced the object. The status has to say the
+        // request half-succeeded, because it did.
+        let s3 = GatewayError::LockNotRecorded("photos/a.jpg".into()).to_s3_error();
+        assert_eq!(s3.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(s3.code, "InternalError");
+        assert!(s3.message.contains("was written"), "{}", s3.message);
+        assert!(s3.message.contains("unchanged"), "{}", s3.message);
+        // And it does not echo the key back, like every other message here.
+        assert!(!s3.message.contains("photos/a.jpg"));
     }
 
     #[test]

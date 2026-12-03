@@ -387,6 +387,54 @@ describe('back storages and buckets', () => {
       ).toEqual([]);
     });
 
+    it('clears only the expired retentions, so the RESTRICT guard still has something to catch', async () => {
+      // The count and the cleanup are two statements under READ COMMITTED, so a
+      // `PUT ?retention` from the gateway can commit between them. An unconditional
+      // `DELETE FROM object_retention` erased that live row — and RESTRICT could not stop
+      // it, because the row had been deleted explicitly, which defeats the guard the
+      // constraint exists for.
+      //
+      // The window itself cannot be opened from a single-threaded test: the count and the
+      // cleanup share a predicate, so any row this test can insert is either seen by the
+      // count (and refused before the cleanup runs) or expired. What is asserted instead
+      // is in two halves — the cleanup's predicate, with the statement mirrored from
+      // `BucketsService.remove`, and that a live row left behind makes the delete fail
+      // through the *foreign key* rather than through the count, which is the path the
+      // race actually takes.
+      const { body: bucket } = await harness
+        .http()
+        .post('/api/buckets')
+        .set(asMember())
+        .send({ name: 'vault', mode: 'internal', objectLockEnabled: true })
+        .expect(201);
+
+      await harness.dataSource.query(
+        `INSERT INTO object_retention (bucket_id, object_key, mode, retain_until)
+         VALUES ($1, 'expired.bin', 'COMPLIANCE', now() - interval '1 day'),
+                ($1, 'arrived.bin', 'COMPLIANCE', now() + interval '1 day')`,
+        [bucket.id],
+      );
+
+      // Mirrored from BucketsService.remove. A copy, so a drift between the two would go
+      // unnoticed here — which is why the second half below exercises the real endpoint.
+      await harness.dataSource.query(
+        `DELETE FROM object_retention
+         WHERE bucket_id = $1 AND NOT (legal_hold OR retain_until > now())`,
+        [bucket.id],
+      );
+
+      const rows = await harness.dataSource.query(
+        'SELECT object_key FROM object_retention WHERE bucket_id = $1 ORDER BY object_key',
+        [bucket.id],
+      );
+      expect(rows.map((row: { object_key: string }) => row.object_key)).toEqual(['arrived.bin']);
+
+      // And with that row left behind, the bucket delete is refused — by the foreign key
+      // rather than by the count, which is the path the race takes.
+      await harness.http().delete(`/api/buckets/${bucket.id}`).set(asMember()).expect(409);
+      await harness.http().get(`/api/buckets/${bucket.id}`).set(asMember()).expect(200);
+    });
+
     it('keeps a live retention even if the delete guard is bypassed', async () => {
       // The foreign key is RESTRICT, so a code path that forgot the check above cannot
       // take a live lock with it either. This asserts the constraint rather than the

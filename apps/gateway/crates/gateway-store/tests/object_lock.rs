@@ -435,15 +435,78 @@ async fn an_upload_intent_belongs_to_its_own_upload_and_is_cleared_by_an_abort()
         Some(lock)
     );
 
-    // An abort takes it with the upload, and is idempotent.
-    store.discard_upload_intent("upload-a").await.unwrap();
-    store.discard_upload_intent("upload-a").await.unwrap();
+    // An id that already has an intent in this bucket is an error, not an overwrite: on
+    // `external` the tenant owns the backend and so the ids it mints, and overwriting
+    // would silently replace an intent still waiting for its completion.
+    assert!(store
+        .record_upload_intent("upload-a", &bucket, "another-key.bin", lock)
+        .await
+        .is_err());
+    // The attempt left the first intent alone.
+    assert_eq!(
+        store
+            .upload_intent("upload-a", &bucket, "big.bin")
+            .await
+            .unwrap(),
+        Some(lock)
+    );
+
+    // Discarding is scoped to all three. A delete keyed on the id alone lets anyone
+    // holding `write` strip someone else's lock: abort their id against your own key, take
+    // the 404 the backend answers, and their completion lands unlocked.
+    store
+        .discard_upload_intent("upload-a", &bucket, "someone-elses-key.bin")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .upload_intent("upload-a", &bucket, "big.bin")
+            .await
+            .unwrap(),
+        Some(lock),
+        "an intent was discarded by an abort naming the wrong key"
+    );
+
+    // Its own upload and key takes it, and is idempotent.
+    store
+        .discard_upload_intent("upload-a", &bucket, "big.bin")
+        .await
+        .unwrap();
+    store
+        .discard_upload_intent("upload-a", &bucket, "big.bin")
+        .await
+        .unwrap();
     assert_eq!(
         store
             .upload_intent("upload-a", &bucket, "big.bin")
             .await
             .unwrap(),
         None
+    );
+
+    // The same id in a different bucket is a different intent — `(bucket_id, upload_id)`
+    // is the primary key for exactly this reason, because on `external` the tenant's
+    // backend mints ids that are unique only within it.
+    let other = locked_bucket(&pool).await;
+    store
+        .record_upload_intent("upload-a", &bucket, "big.bin", lock)
+        .await
+        .unwrap();
+    store
+        .record_upload_intent("upload-a", &other, "big.bin", lock)
+        .await
+        .unwrap();
+    store
+        .discard_upload_intent("upload-a", &bucket, "big.bin")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .upload_intent("upload-a", &other, "big.bin")
+            .await
+            .unwrap(),
+        Some(lock),
+        "discarding one bucket's intent took another bucket's with it"
     );
 }
 

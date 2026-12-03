@@ -98,6 +98,11 @@ pub trait LockStore: Send + Sync {
     /// Remember the lock a `CreateMultipartUpload` asked for, until the completion that
     /// will own it.
     ///
+    /// An id that already has an intent in this bucket is an **error**, not an overwrite.
+    /// On `external` the tenant owns the backend and therefore the ids it mints, so a
+    /// backend that reuses one would otherwise silently replace an intent that is still
+    /// waiting for its completion.
+    ///
     /// A multipart upload cannot carry its lock the way a `PutObject` does: the object
     /// does not exist until `CompleteMultipartUpload`, and locking the key at `Create`
     /// would make the completion refuse its own upload. So the intent waits — keyed by the
@@ -132,11 +137,20 @@ pub trait LockStore: Send + Sync {
         key: &str,
     ) -> Result<Option<ObjectLock>, GatewayError>;
 
-    /// Forget an upload's intent without applying it — what `AbortMultipartUpload` does.
+    /// Forget an upload's intent without applying it — what `AbortMultipartUpload` does,
+    /// and what a completion does once it has applied it.
     ///
-    /// Without this an aborted upload leaves its lock waiting for whoever completes that
-    /// key next.
-    async fn discard_upload_intent(&self, upload_id: &str) -> Result<(), GatewayError>;
+    /// Scoped to all three of `(upload_id, bucket_id, object_key)`, not to the id alone.
+    /// An upload id is the *backend's* on a plaintext bucket and a client can read it off
+    /// `ListMultipartUploads`, so a delete keyed on it by itself is a way for anyone
+    /// holding `write` to strip someone else's lock: abort their id against your own key,
+    /// take the `404` the backend answers, and their completion lands unlocked.
+    async fn discard_upload_intent(
+        &self,
+        upload_id: &str,
+        bucket_id: &str,
+        key: &str,
+    ) -> Result<(), GatewayError>;
 
     /// The bucket's default retention rule, as `PUT ?object-lock` last set it.
     ///
@@ -423,7 +437,11 @@ pub struct InMemoryLockStore {
     rules: parking_lot::Mutex<std::collections::BTreeMap<String, DefaultRetention>>,
     /// Keyed by upload id, carrying the bucket and key it was recorded for so a
     /// completion cannot claim another upload's intent.
-    intents: parking_lot::Mutex<std::collections::BTreeMap<String, (String, String, ObjectLock)>>,
+    /// Keyed by `(bucket_id, upload_id)` as the SQL store's primary key is, carrying the
+    /// object key it was recorded for so a completion cannot claim another upload's
+    /// intent. On `external` the tenant's backend mints ids unique only within itself, so
+    /// the bucket belongs in the key rather than merely beside it.
+    intents: parking_lot::Mutex<std::collections::BTreeMap<(String, String), (String, ObjectLock)>>,
 }
 
 impl InMemoryLockStore {
@@ -496,10 +514,15 @@ impl LockStore for InMemoryLockStore {
         key: &str,
         lock: ObjectLock,
     ) -> Result<(), GatewayError> {
-        self.intents.lock().insert(
-            upload_id.to_string(),
-            (bucket_id.to_string(), key.to_string(), lock),
-        );
+        let mut intents = self.intents.lock();
+        let at = (bucket_id.to_string(), upload_id.to_string());
+        if intents.contains_key(&at) {
+            return Err(GatewayError::Server(format!(
+                "upload id {} already has an object lock intent in this bucket",
+                upload_id
+            )));
+        }
+        intents.insert(at, (key.to_string(), lock));
         Ok(())
     }
 
@@ -512,14 +535,24 @@ impl LockStore for InMemoryLockStore {
         Ok(self
             .intents
             .lock()
-            .get(upload_id)
-            .and_then(|(intent_bucket, intent_key, lock)| {
-                (intent_bucket == bucket_id && intent_key == key).then_some(*lock)
-            }))
+            .get(&(bucket_id.to_string(), upload_id.to_string()))
+            .and_then(|(intent_key, lock)| (intent_key == key).then_some(*lock)))
     }
 
-    async fn discard_upload_intent(&self, upload_id: &str) -> Result<(), GatewayError> {
-        self.intents.lock().remove(upload_id);
+    async fn discard_upload_intent(
+        &self,
+        upload_id: &str,
+        bucket_id: &str,
+        key: &str,
+    ) -> Result<(), GatewayError> {
+        let mut intents = self.intents.lock();
+        let at = (bucket_id.to_string(), upload_id.to_string());
+        if intents
+            .get(&at)
+            .is_some_and(|(intent_key, _)| intent_key == key)
+        {
+            intents.remove(&at);
+        }
         Ok(())
     }
 
@@ -1229,30 +1262,7 @@ mod tests {
             .await
             .unwrap();
 
-        // A different upload on the same key does not inherit it.
-        assert_eq!(
-            store
-                .upload_intent("upload-b", "bkt-1", "big.bin")
-                .await
-                .unwrap(),
-            None
-        );
-        // Nor does the same upload id against a different key or bucket.
-        assert_eq!(
-            store
-                .upload_intent("upload-a", "bkt-1", "other.bin")
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            store
-                .upload_intent("upload-a", "bkt-2", "big.bin")
-                .await
-                .unwrap(),
-            None
-        );
-        // Its own upload does.
+        // Its own upload and key sees it; nothing else does.
         assert_eq!(
             store
                 .upload_intent("upload-a", "bkt-1", "big.bin")
@@ -1260,6 +1270,17 @@ mod tests {
                 .unwrap(),
             Some(lock)
         );
+        for (upload_id, bucket, key) in [
+            ("upload-b", "bkt-1", "big.bin"),
+            ("upload-a", "bkt-1", "other.bin"),
+            ("upload-a", "bkt-2", "big.bin"),
+        ] {
+            assert_eq!(
+                store.upload_intent(upload_id, bucket, key).await.unwrap(),
+                None,
+                "{upload_id} / {bucket} / {key} saw another upload's intent"
+            );
+        }
 
         // Reading does not consume it, so a completion that fails can be retried.
         assert_eq!(
@@ -1270,15 +1291,67 @@ mod tests {
             Some(lock)
         );
 
-        // Abandoning the upload takes the intent with it, which is what stops it waiting
-        // for whoever completes that key next.
-        store.discard_upload_intent("upload-a").await.unwrap();
+        // An id that already has an intent in this bucket is an error, not an overwrite:
+        // on `external` the tenant owns the backend and so the ids it mints, and an
+        // overwrite would silently replace an intent still waiting for its completion.
+        assert!(store
+            .record_upload_intent("upload-a", "bkt-1", "another-key.bin", lock)
+            .await
+            .is_err());
+        assert_eq!(
+            store
+                .upload_intent("upload-a", "bkt-1", "big.bin")
+                .await
+                .unwrap(),
+            Some(lock),
+            "a refused conflict disturbed the intent it collided with"
+        );
+
+        // The same id in a different bucket is a different intent, because
+        // `(bucket_id, upload_id)` is the key — an id unique only within one tenant's
+        // backend must not collide across buckets.
+        store
+            .record_upload_intent("upload-a", "bkt-2", "big.bin", lock)
+            .await
+            .unwrap();
+
+        // Discarding is scoped to all three, not the id alone. A delete keyed on the id by
+        // itself lets anyone holding `write` strip someone else's lock: abort their id
+        // against your own key, take the 404 the backend answers, and their completion
+        // lands unlocked.
+        store
+            .discard_upload_intent("upload-a", "bkt-1", "someone-elses-key.bin")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .upload_intent("upload-a", "bkt-1", "big.bin")
+                .await
+                .unwrap(),
+            Some(lock),
+            "an intent was discarded by an abort naming the wrong key"
+        );
+
+        // Its own upload and key takes it, which is what stops it waiting for whoever
+        // completes that key next — and leaves the other bucket's alone.
+        store
+            .discard_upload_intent("upload-a", "bkt-1", "big.bin")
+            .await
+            .unwrap();
         assert_eq!(
             store
                 .upload_intent("upload-a", "bkt-1", "big.bin")
                 .await
                 .unwrap(),
             None
+        );
+        assert_eq!(
+            store
+                .upload_intent("upload-a", "bkt-2", "big.bin")
+                .await
+                .unwrap(),
+            Some(lock),
+            "discarding one bucket's intent took another bucket's with it"
         );
     }
 

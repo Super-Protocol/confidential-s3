@@ -120,13 +120,19 @@ class ObjectLock1773800000000 {
       CREATE TABLE "object_lock_upload_intents" (
         -- The client-visible upload id: the gateway's own for an encrypted bucket, the
         -- backend's for a plaintext one, so text rather than uuid.
-        "upload_id" text PRIMARY KEY,
+        "upload_id" text NOT NULL,
         "bucket_id" uuid NOT NULL REFERENCES "buckets" ("id") ON DELETE CASCADE,
         "object_key" text NOT NULL,
         "mode" text CHECK ("mode" IN ('GOVERNANCE', 'COMPLIANCE')),
         "retain_until" timestamptz,
         "legal_hold" boolean NOT NULL DEFAULT false,
         "created_at" timestamptz NOT NULL DEFAULT now(),
+        -- Keyed by bucket as well as id. On an external bucket the tenant owns the
+        -- backend and so the ids it mints: an id unique only within that backend must not
+        -- be able to collide with one from another bucket. The gateway inserts without an
+        -- ON CONFLICT clause, so a collision inside one bucket is raised rather than
+        -- overwriting an intent that is still waiting for its completion.
+        PRIMARY KEY ("bucket_id", "upload_id"),
         CONSTRAINT "object_lock_upload_intents_mode_with_date"
           CHECK (("mode" IS NULL) = ("retain_until" IS NULL))
       )

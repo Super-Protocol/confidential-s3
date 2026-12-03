@@ -235,6 +235,21 @@ down somewhere a reader of this file will find it rather than discovered.
 The paths that are checked: `PutObject`, `CreateMultipartUpload`,
 `CompleteMultipartUpload` and `DeleteObject`.
 
+Two more rough edges worth knowing about rather than discovering:
+
+- **`PUT ?retention` on an `external` bucket needs the backend to answer a `HEAD`
+  honestly.** The gateway checks the object exists before creating a lock for it, and on a
+  plaintext bucket that is a `HEAD` signed with the registered backend's own credential.
+  AWS answers `403` rather than `404` for a missing key when that credential lacks
+  `s3:ListBucket`, and the gateway reports an unexpected status as `502` rather than
+  guessing — so on such a bucket a lock on a key that is not there reads as a backend
+  error. Grant the registered credential `s3:ListBucket`, or expect the `502`.
+- **A `CompleteMultipartUpload` that answers `200` with an `<Error>` body records no
+  lock.** S3 streams that document after the status line, so a failure half way through
+  cannot change the status. The gateway reads the body and declines to lock an object the
+  completion did not create; the client still sees the backend's answer verbatim, and has
+  to read it to learn the upload failed.
+
 ### Payload signing modes
 
 `x-amz-content-sha256` tells the gateway how the body is presented, and there are four

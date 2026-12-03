@@ -9,6 +9,8 @@ import { type BucketView, toBucketView } from './bucket.view';
 import type { CreateBucketDto, DefaultRetentionDto, UpdateBucketObjectLockDto } from './dto/bucket.dto';
 
 const UNIQUE_VIOLATION = '23505';
+/** `object_retention` references `buckets` with RESTRICT, so a live lock surfaces here. */
+const FK_VIOLATION = '23503';
 const KEK_BYTES = 32;
 
 @Injectable()
@@ -201,31 +203,49 @@ export class BucketsService {
       }
     }
 
-    await this.buckets.manager.transaction(async (tx) => {
-      if (bucket.objectLockEnabled) {
-        // Deleting the bucket would otherwise erase every retention and legal hold in it,
-        // including a COMPLIANCE row that ADR-002 §11 promises no credential can lift —
-        // and on an `internal` or `external` bucket any workspace member can call this.
-        // A lock that a `DELETE /api/buckets/:id` away from gone is not Object Lock.
-        const [{ locked }] = await tx.query(
-          `SELECT count(*)::int AS locked FROM object_retention
-           WHERE bucket_id = $1 AND (legal_hold OR retain_until > now())`,
-          [bucket.id],
-        );
-        if (locked > 0) {
-          throw new ConflictException(
-            `bucket "${bucket.name}" still holds ${locked} object(s) under an Object Lock retention or legal hold, and cannot be deleted until they expire`,
+    try {
+      await this.buckets.manager.transaction(async (tx) => {
+        if (bucket.objectLockEnabled) {
+          // Deleting the bucket would otherwise erase every retention and legal hold in
+          // it, including a COMPLIANCE row that ADR-002 §11 promises no credential can
+          // lift — and on an internal or external bucket any workspace member can call
+          // this. A lock one DELETE /api/buckets/:id away from gone is not Object Lock.
+          const [{ locked }] = await tx.query(
+            `SELECT count(*)::int AS locked FROM object_retention
+             WHERE bucket_id = $1 AND (legal_hold OR retain_until > now())`,
+            [bucket.id],
+          );
+          if (locked > 0) {
+            throw new ConflictException(
+              `bucket "${bucket.name}" still holds ${locked} object(s) under an Object Lock retention or legal hold, and cannot be deleted until they expire`,
+            );
+          }
+
+          // Only the expired rows, and the predicate is repeated rather than inherited
+          // from the count above. The two statements run under READ COMMITTED, so a
+          // `PUT ?retention` can commit between them: an unconditional delete would erase
+          // that live row, and RESTRICT could not stop it because the row would have been
+          // deleted explicitly — which defeats the very guard the constraint is there for.
+          await tx.query(
+            `DELETE FROM object_retention
+             WHERE bucket_id = $1 AND NOT (legal_hold OR retain_until > now())`,
+            [bucket.id],
           );
         }
 
-        // The rows that remain record expired retentions, which protect nothing. They go
-        // with the bucket — the foreign key is RESTRICT precisely so that a path which
-        // forgot this check cannot take a live lock with it.
-        await tx.query('DELETE FROM object_retention WHERE bucket_id = $1', [bucket.id]);
+        // A lock that arrived in that window is still here, so the foreign key refuses
+        // the bucket — which is the outcome the count above was aiming at, reached by the
+        // database rather than by the check that lost the race.
+        await tx.remove(bucket);
+      });
+    } catch (error) {
+      if (error instanceof QueryFailedError && (error.driverError as { code?: string })?.code === FK_VIOLATION) {
+        throw new ConflictException(
+          `bucket "${bucket.name}" still holds object(s) under an Object Lock retention or legal hold, and cannot be deleted until they expire`,
+        );
       }
-
-      await tx.remove(bucket);
-    });
+      throw error;
+    }
   }
 
   private async require(principal: Principal, id: string): Promise<Bucket> {

@@ -641,12 +641,14 @@ async fn resolve_requested_lock(
 /// - **`CreateMultipartUpload`** — record an intent against the upload id this response
 ///   just minted, because the object does not exist yet and locking the key now would make
 ///   the completion refuse its own upload.
-/// - **`AbortMultipartUpload`** — discard the intent. Without this an abandoned upload
-///   leaves its lock waiting for whoever completes that key next, which is how one
-///   caller's `COMPLIANCE` lands on another caller's bytes.
+/// - **`AbortMultipartUpload`** — discard the intent, and only on a response that says the
+///   upload is actually gone. Without this an abandoned upload leaves its lock waiting for
+///   whoever completes that key next, which is how one caller's `COMPLIANCE` lands on
+///   another caller's bytes.
 ///
-/// Takes and returns the response because `CreateMultipartUpload` has to read the upload id
-/// out of it, which means buffering that one small document and handing back an equivalent.
+/// Takes and returns the response because two operations have to read their own body: a
+/// `CreateMultipartUpload` for the upload id, and a plaintext `CompleteMultipartUpload`
+/// for the `<Error>` document AWS can put inside a `200`.
 async fn record_requested_lock(
     state: &AppState,
     bucket: &Bucket,
@@ -660,11 +662,16 @@ async fn record_requested_lock(
         return Ok(response);
     }
 
-    // An abort is the one case that acts on a *failed* response too: the upload is gone
-    // either way, so its intent must be.
+    // Only a response that says the upload is gone discards its intent, and only for the
+    // upload *and key* the request actually named. On any other status the upload is still
+    // there, so its lock has to still be waiting for it — a transient `503` on a genuine
+    // abort must not silently unlock the completion that follows.
     if operation == Operation::AbortMultipartUpload {
-        if let Some(upload_id) = upload_id {
-            state.locks.discard_upload_intent(upload_id).await?;
+        if let (Some(upload_id), true) = (upload_id, response.status().is_success()) {
+            state
+                .locks
+                .discard_upload_intent(upload_id, &bucket.id, key)
+                .await?;
         }
         return Ok(response);
     }
@@ -706,29 +713,77 @@ async fn record_requested_lock(
             if bucket.mode == BucketMode::ExternalEncrypted {
                 if operation == Operation::CompleteMultipartUpload {
                     if let Some(upload_id) = upload_id {
-                        state.locks.discard_upload_intent(upload_id).await?;
+                        state
+                            .locks
+                            .discard_upload_intent(upload_id, &bucket.id, key)
+                            .await?;
                     }
                 }
                 return Ok(response);
             }
 
+            // AWS can answer `CompleteMultipartUpload` with `200` and an `<Error>`
+            // document — a `200` that did not complete anything. Locking on it would put
+            // this upload's lock on whatever object happens to sit at that key, which on
+            // an `external` bucket may be someone else's. The body is small and already
+            // fully formed, so reading it is the same trick `read_upload_id` uses.
+            let response = if operation == Operation::CompleteMultipartUpload {
+                let (completed, response) = read_completion_outcome(response).await?;
+                if !completed {
+                    tracing::warn!(
+                        bucket = %bucket.id,
+                        %key,
+                        "the backend answered CompleteMultipartUpload with 200 and an \
+                         <Error> body, so no object lock was recorded"
+                    );
+                    return Ok(response);
+                }
+                response
+            } else {
+                response
+            };
+
             let lock = requested.unwrap_or_default();
             // Refusing here is defence in depth rather than the primary check: a blind
             // upsert would let an ordinary write replace a `COMPLIANCE` retention running
             // to 2036 with the bucket default's `GOVERNANCE` for a day.
+            //
+            // And the failure is reported as a `5xx`, not the `403` the pre-forward check
+            // uses, because by this point the backend has already replaced the bytes and
+            // consumed the upload. A `403` would tell the client nothing happened. This is
+            // reachable only through the plaintext window `apps/gateway/README.md` records
+            // as accepted — a retention that landed after the check and before the write.
             if !state
                 .locks
                 .set_object_lock_if_unprotected(&bucket.id, key, lock, now_epoch())
                 .await?
             {
-                return Err(GatewayError::Forbidden(format!(
-                    "object lock: '{}' is under a retention or a legal hold",
-                    key
-                )));
+                tracing::error!(
+                    bucket = %bucket.id,
+                    %key,
+                    operation = operation.name(),
+                    "the write landed and its object lock was refused by a retention that \
+                     arrived after the pre-forward check; the object's existing lock is \
+                     unchanged"
+                );
+                // The intent goes either way: the upload it belonged to is consumed, so
+                // leaving it would hand this lock to the next completion on this key.
+                if operation == Operation::CompleteMultipartUpload {
+                    if let Some(upload_id) = upload_id {
+                        state
+                            .locks
+                            .discard_upload_intent(upload_id, &bucket.id, key)
+                            .await?;
+                    }
+                }
+                return Err(GatewayError::LockNotRecorded(key.to_string()));
             }
             if operation == Operation::CompleteMultipartUpload {
                 if let Some(upload_id) = upload_id {
-                    state.locks.discard_upload_intent(upload_id).await?;
+                    state
+                        .locks
+                        .discard_upload_intent(upload_id, &bucket.id, key)
+                        .await?;
                 }
             }
             Ok(response)
@@ -736,6 +791,22 @@ async fn record_requested_lock(
 
         _ => Ok(response),
     }
+}
+
+/// Whether a `CompleteMultipartUpload` response actually completed anything, and an
+/// equivalent response to hand on.
+///
+/// S3 streams this document after it has already answered `200`, so a failure half way
+/// through cannot change the status — it arrives as an `<Error>` element in the body
+/// instead. A client that ignores it gets a success for an object that was never created;
+/// a *gateway* that ignores it records a lock against whatever object is at that key.
+async fn read_completion_outcome(response: Response) -> Result<(bool, Response), GatewayError> {
+    const MAX_COMPLETE_RESPONSE: usize = 64 * 1024;
+
+    let (parts, body) = response.into_parts();
+    let bytes = gateway_proxy::encrypted::origin::collect(body, MAX_COMPLETE_RESPONSE).await?;
+    let completed = !std::str::from_utf8(&bytes).is_ok_and(|text| text.contains("<Error"));
+    Ok((completed, Response::from_parts(parts, Body::from(bytes))))
 }
 
 /// The upload id a `CreateMultipartUpload` response just minted, and an equivalent
@@ -1018,14 +1089,41 @@ mod tests {
                 // ADR-002 §4 request asked for. `BACKEND_UPLOAD_ID` is the backend's own
                 // id, which is the point: on a plaintext bucket the gateway never chose it.
                 if query == "?uploads" || query == "?uploads=" {
-                    return format!(
-                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-                         <InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key>\
-                         <UploadId>{BACKEND_UPLOAD_ID}</UploadId>\
-                         </InitiateMultipartUploadResult>"
+                    return (
+                        StatusCode::OK,
+                        format!(
+                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                             <InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key>\
+                             <UploadId>{BACKEND_UPLOAD_ID}</UploadId>\
+                             </InitiateMultipartUploadResult>"
+                        ),
                     );
                 }
-                "engine-ok".to_string()
+                // The two shapes a lock test needs from a backend it cannot otherwise
+                // steer. A key under `refuse-abort/` answers `404 NoSuchUpload` to an
+                // abort, as a backend does for an upload that is not there; a key under
+                // `complete-error/` answers S3's `200` with an `<Error>` body, which is
+                // how `CompleteMultipartUpload` reports a failure it discovered after the
+                // status line had already gone out.
+                if req.uri().path().contains("/refuse-abort/")
+                    && req.method() == http::Method::DELETE
+                {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        "<?xml version=\"1.0\"?><Error><Code>NoSuchUpload</Code></Error>"
+                            .to_string(),
+                    );
+                }
+                if req.uri().path().contains("/complete-error/") && query.starts_with("?uploadId") {
+                    return (
+                        StatusCode::OK,
+                        "<?xml version=\"1.0\"?><Error><Code>InternalError</Code>\
+                         <Message>We encountered an internal error. Please try again.</Message>\
+                         </Error>"
+                            .to_string(),
+                    );
+                }
+                (StatusCode::OK, "engine-ok".to_string())
             }
         }));
 
@@ -2121,6 +2219,186 @@ mod tests {
             locks.object_lock("bkt-5", "shared.bin").await.unwrap(),
             None,
             "an abandoned upload's lock landed on another caller's bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_abort_that_names_another_uploads_id_does_not_strip_its_lock() {
+        // An upload id is the backend's on a plaintext bucket, and a client can read it
+        // off `ListMultipartUploads`. Discarding on the id alone was therefore a way for
+        // anyone holding `write` to unlock someone else's upload: abort their id against
+        // your own key, take the 404 the backend answers, and their completion lands with
+        // nothing locked — the original defect, reintroduced.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let victim = gateway_core::ObjectLock {
+            mode: Some(gateway_core::RetentionMode::Compliance),
+            retain_until: Some(now_epoch() + 300 * 86_400),
+            legal_hold: false,
+        };
+        locks
+            .record_upload_intent(BACKEND_UPLOAD_ID, "bkt-5", "victims-key.bin", victim)
+            .await
+            .unwrap();
+
+        // The attacker's own key, the victim's upload id.
+        let (status, _) = send(
+            state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+            signed(
+                "DELETE",
+                "/vault/attackers-key.bin",
+                &format!("uploadId={BACKEND_UPLOAD_ID}"),
+                "sa-1",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            locks
+                .upload_intent(BACKEND_UPLOAD_ID, "bkt-5", "victims-key.bin")
+                .await
+                .unwrap(),
+            Some(victim),
+            "an abort against another key stripped the victim's lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_abort_the_backend_refused_leaves_the_intent_alone() {
+        // Same end state, no attacker needed: a transient failure on a genuine abort would
+        // otherwise unlock the completion that follows. The upload is still there, so its
+        // lock has to still be waiting for it.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let lock = gateway_core::ObjectLock {
+            mode: Some(gateway_core::RetentionMode::Compliance),
+            retain_until: Some(now_epoch() + 300 * 86_400),
+            legal_hold: false,
+        };
+        locks
+            .record_upload_intent(BACKEND_UPLOAD_ID, "bkt-5", "refuse-abort/big.bin", lock)
+            .await
+            .unwrap();
+
+        let (status, _) = send(
+            state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+            signed(
+                "DELETE",
+                "/vault/refuse-abort/big.bin",
+                &format!("uploadId={BACKEND_UPLOAD_ID}"),
+                "sa-1",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            locks
+                .upload_intent(BACKEND_UPLOAD_ID, "bkt-5", "refuse-abort/big.bin")
+                .await
+                .unwrap(),
+            Some(lock),
+            "a refused abort discarded the intent anyway"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_completion_that_answers_200_with_an_error_body_locks_nothing() {
+        // AWS streams this document after the status line has already gone out, so a
+        // failure half way through arrives as an `<Error>` element inside a `200`. Locking
+        // on it would put this upload's lock on whatever object currently sits at that key
+        // — on an `external` bucket, possibly someone else's.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+        let key = "complete-error/big.bin";
+        let lock = gateway_core::ObjectLock {
+            mode: Some(gateway_core::RetentionMode::Compliance),
+            retain_until: Some(now_epoch() + 300 * 86_400),
+            legal_hold: false,
+        };
+        locks
+            .record_upload_intent(BACKEND_UPLOAD_ID, "bkt-5", key, lock)
+            .await
+            .unwrap();
+
+        let (status, body) = send(
+            state_with_locks(&engine, vault_rules(&[]), locks.clone()),
+            signed_with(
+                "POST",
+                &format!("/vault/{key}"),
+                &format!("uploadId={BACKEND_UPLOAD_ID}"),
+                "sa-1",
+                &[],
+                "<CompleteMultipartUpload/>",
+            ),
+        )
+        .await;
+
+        // The backend's answer is passed through unchanged — body included, which is what
+        // the client has to read to learn it failed.
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<Error>"), "{body}");
+        assert_eq!(
+            locks.object_lock("bkt-5", key).await.unwrap(),
+            None,
+            "a completion that completed nothing recorded a lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_write_that_landed_without_its_lock_does_not_report_a_refusal() {
+        // The plaintext window `apps/gateway/README.md` records as accepted: a retention
+        // that arrives after the pre-forward check and before the write reaches the
+        // backend. By the time the late lock write is refused the bytes have already
+        // replaced the object, so a `403` would be telling the client nothing happened.
+        let engine = fake_engine().await;
+        let locks = Arc::new(InMemoryLockStore::new());
+
+        // Stand in for the race by locking the key *after* the check would have run: the
+        // store is shared, so a lock recorded here is what the late write meets.
+        let protected = gateway_core::ObjectLock {
+            mode: Some(gateway_core::RetentionMode::Compliance),
+            retain_until: Some(now_epoch() + 300 * 86_400),
+            legal_hold: false,
+        };
+        let state = state_with_locks(&engine, vault_rules(&["lock_write"]), locks.clone());
+        locks
+            .record_upload_intent(BACKEND_UPLOAD_ID, "bkt-5", "raced.bin", protected)
+            .await
+            .unwrap();
+        locks
+            .set_object_lock_if_unprotected("bkt-5", "raced.bin", protected, now_epoch())
+            .await
+            .unwrap();
+
+        // `refuse_protected_write` would normally stop this; it is bypassed here by going
+        // straight at the recording step, which is the only thing the race can reach.
+        let response = record_requested_lock(
+            &state,
+            &locked_bucket("ws-1", "vault", "bkt-5"),
+            "raced.bin",
+            Operation::CompleteMultipartUpload,
+            Some(BACKEND_UPLOAD_ID),
+            Some(protected),
+            "engine-ok".into_response(),
+        )
+        .await;
+
+        let err = response.unwrap_err();
+        let s3 = err.to_s3_error();
+        assert_eq!(s3.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(s3.message.contains("was written"), "{}", s3.message);
+        // The existing lock is untouched, and the intent is gone — the upload it belonged
+        // to is consumed, so leaving it would hand this lock to the next completion.
+        assert_eq!(
+            locks.object_lock("bkt-5", "raced.bin").await.unwrap(),
+            Some(protected)
+        );
+        assert_eq!(
+            locks
+                .upload_intent(BACKEND_UPLOAD_ID, "bkt-5", "raced.bin")
+                .await
+                .unwrap(),
+            None
         );
     }
 

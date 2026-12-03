@@ -166,17 +166,14 @@ impl LockStore for PostgresControlPlane {
         key: &str,
         lock: ObjectLock,
     ) -> Result<(), GatewayError> {
+        // A plain INSERT. `ON CONFLICT … DO UPDATE` was an overwrite, and on `external`
+        // the tenant owns the backend and so the ids it mints — a backend that reused one
+        // would have silently replaced an intent still waiting for its completion. A
+        // conflict is an invariant failure, not a request to apply, so it is raised.
         sqlx::query(
             "INSERT INTO object_lock_upload_intents
                  (upload_id, bucket_id, object_key, mode, retain_until, legal_hold, created_at)
-             VALUES ($1, $2::uuid, $3, $4, to_timestamp($5), $6, now())
-             ON CONFLICT (upload_id) DO UPDATE SET
-                 bucket_id    = EXCLUDED.bucket_id,
-                 object_key   = EXCLUDED.object_key,
-                 mode         = EXCLUDED.mode,
-                 retain_until = EXCLUDED.retain_until,
-                 legal_hold   = EXCLUDED.legal_hold,
-                 created_at   = now()",
+             VALUES ($1, $2::uuid, $3, $4, to_timestamp($5), $6, now())",
         )
         .bind(upload_id)
         .bind(bucket_id)
@@ -187,7 +184,20 @@ impl LockStore for PostgresControlPlane {
         .execute(&self.pool)
         .await
         .map(|_| ())
-        .map_err(store_error)
+        .map_err(|err| {
+            if is_unique_violation(&err) {
+                tracing::error!(
+                    %upload_id,
+                    %bucket_id,
+                    "the backend minted an upload id that already has an object lock intent"
+                );
+                return GatewayError::Server(format!(
+                    "upload id {} already has an object lock intent in this bucket",
+                    upload_id
+                ));
+            }
+            store_error(err)
+        })
     }
 
     async fn upload_intent(
@@ -210,13 +220,28 @@ impl LockStore for PostgresControlPlane {
         .transpose()
     }
 
-    async fn discard_upload_intent(&self, upload_id: &str) -> Result<(), GatewayError> {
-        sqlx::query("DELETE FROM object_lock_upload_intents WHERE upload_id = $1")
-            .bind(upload_id)
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
-            .map_err(store_error)
+    async fn discard_upload_intent(
+        &self,
+        upload_id: &str,
+        bucket_id: &str,
+        key: &str,
+    ) -> Result<(), GatewayError> {
+        // All three, not the id alone. An upload id is the backend's on a plaintext bucket
+        // and a client can read it off `ListMultipartUploads`, so a delete keyed on it by
+        // itself lets anyone holding `write` strip someone else's lock: abort their id
+        // against your own key, take the `404` the backend answers, and their completion
+        // lands unlocked.
+        sqlx::query(
+            "DELETE FROM object_lock_upload_intents \
+             WHERE upload_id = $1 AND bucket_id = $2::uuid AND object_key = $3",
+        )
+        .bind(upload_id)
+        .bind(bucket_id)
+        .bind(key)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(store_error)
     }
 
     async fn default_retention(
@@ -348,6 +373,13 @@ pub(crate) async fn write_lock(
         .map(|_| ())
         .map_err(store_error)
     }
+}
+
+/// Whether a database error is a unique-constraint violation.
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .and_then(|db| db.code())
+        .is_some_and(|code| code == "23505")
 }
 
 fn lock_from_row(row: sqlx::postgres::PgRow) -> Result<ObjectLock, GatewayError> {
