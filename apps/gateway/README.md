@@ -182,15 +182,94 @@ kept so client expectations hold.
 | `PUT /{bucket}/{key}?retention` | `lock_write` (+ `lock_bypass` to relax) |
 | `GET /{bucket}/{key}?legal-hold` | `lock_read` |
 | `PUT /{bucket}/{key}?legal-hold` | `lock_write` |
+| `GET /{bucket}?versioning` | `list` |
+| `PUT /{bucket}?versioning` | `write` |
+| `GET /{bucket}?versions` | `list` |
 
 `x-amz-object-lock-mode`, `-retain-until-date` and `-legal-hold` are honoured on
 `PutObject` and `CreateMultipartUpload`, need `lock_write` **in addition to** `write`, and
 are **never forwarded to a backend** — forwarding them to a real AWS bucket with Object
 Lock on would create a lock in that backend's ledger which this deployment never recorded,
 cannot report and cannot lift. They come back on `GetObject`/`HeadObject` only to a caller
-holding `lock_read`. The versioning family (`?versioning`, `?versions`, `?versionId`) still
-answers `501`, with a message naming where versioning is set; the compatibility surface is
-SUP-994.
+holding `lock_read`.
+
+#### The single-version presentation
+
+A lock-enabled bucket answers as **a versioned bucket holding exactly one version per key**
+(ADR-002 §1). This is not decoration: AWS defines Object Lock on versions and requires
+versioning on the bucket, MinIO turns it on implicitly, and `mc`, backup software and
+compliance scanners all read `GetBucketVersioning` first — so `object-lock: Enabled` beside
+`versioning: not enabled` is a combination no real S3 emits, and a tool that sees it
+concludes the bucket is unprotected or refuses to configure locking at all.
+
+| Surface | A lock-enabled bucket | Any other bucket |
+| --- | --- | --- |
+| `GET /{bucket}?versioning` | `<Status>Enabled</Status>` | empty `<VersioningConfiguration/>` |
+| `GET /{bucket}?versions` | one `<Version>` per key, `IsLatest: true` | the same, `VersionId: null` |
+| `x-amz-version-id` on a response | the object's id | absent |
+| `?versionId=` on an object verb | accepted for the current version | accepted for `null` |
+| `<DeleteMarker>` / `x-amz-delete-marker` | never emitted | never emitted |
+
+**Both reads are served on every bucket**, not only on lock-enabled ones: an empty
+configuration and a `VersionId` of `null` are exactly what AWS returns for a bucket where
+versioning was never enabled, so answering them is strictly more accurate than the `501`
+that preceded them — and it is the only thing this feature changes for a deployment where
+no bucket has locking on.
+
+`PUT /{bucket}?versioning` is the one member of the family not served as AWS serves it,
+because versioning here follows the bucket's lock flag rather than a client's request:
+`Enabled` on a lock bucket is a `200` no-op (backup tools call it to *ensure* versioning
+before configuring locking, and refusing the state the bucket is already in would fail them
+for no reason), `Suspended` on a lock bucket is `409 InvalidBucketState`, and anything on a
+bucket without locking is `501` naming the control plane.
+
+A `VersionId` is an opaque 32-character keyed MAC over what identifies the stored bytes —
+the `backend_key` on an `external_encrypted` bucket, the ETag on the two plaintext modes —
+under an HKDF subkey of the app master key. Its first character is always alphanumeric,
+which is deliberate: base64url starts about one id in sixty-four with `-`, and every
+command-line client reads that as the start of a flag. Two properties are the contract and the formula
+is not: **a version id never addresses different bytes than it did when it was minted** (so
+after an overwrite the old one answers `404 NoSuchVersion`), and it is **opaque** — clients
+must not parse it, and `null` is reserved for the unversioned presentation. It is never
+forwarded to a backend, which has never heard of it.
+
+`ListObjectVersions` is a re-rendering of a listing the gateway already obtains — the
+backend's `ListObjectsV2` for `internal` and `external`, the object index for
+`external_encrypted` — so it costs no per-key lookup. Its pagination is S3's versioned kind
+rather than an opaque token: `key-marker` resumes after a key, `version-id-marker` is
+accepted and means the same position (a key has one version), and a `NextKeyMarker` that is
+a `CommonPrefix` resumes *past* that whole run.
+
+`?versionId=` costs one backend `HEAD` on a plaintext bucket, because validating it needs
+the object's ETag — paid only by a request that names a version.
+
+**The check alone would not be the guarantee.** It is a round trip of its own, and an
+operation that merely *follows* it hands an overwrite landing in between exactly what §1.1
+forbids: the new bytes under the old id, or a delete of the new object. So the verified
+discriminator is carried into the operation, and each path makes its own operation
+conditional on it:
+
+| Mode | Operation | What holds it to the version |
+| --- | --- | --- |
+| `internal`, `external` | `GetObject`, `HeadObject` | `If-Match` with the verified ETag; a backend `412` becomes `404 NoSuchVersion` |
+| `internal`, `external` | `DeleteObject` | nothing — see the race below |
+| `external_encrypted` | `GetObject`, `HeadObject` | the `backend_key`, compared where the index row is read |
+| `external_encrypted` | `DeleteObject` | the `backend_key`, compared **inside** the per-key advisory-lock transaction that deletes |
+
+A client's own `If-Match` is not quietly loosened: `If-Match` is a disjunction, so replacing
+its list with the one verified ETag is equivalent only when that ETag is in the list. When it
+is not, the request is one that cannot succeed and the gateway answers the
+`412 PreconditionFailed` the backend would have given it. That decision is a plaintext one,
+because only the plaintext paths replace the header — an `external_encrypted` bucket serves
+the object from the index and ignores conditional headers altogether, which is older than
+this surface and is not narrowed by it.
+
+One exception is written down rather than discovered: **a `DeleteObjects` entry's
+`<VersionId>` is accepted and not validated** — and, on a plaintext bucket, forwarded to the
+backend with the rest of the body. Checking one would need the object's ETag per key, and the
+batch is still forwarded whole rather than decided per key; SUP-993 is what makes
+`DeleteObjects` a per-key decision on every mode, and both the validation and the stripping
+belong with it.
 
 #### A race this does not close, on `internal` and `external`
 
@@ -222,6 +301,34 @@ duration of a multi-gigabyte upload — worse than the race it fixes.
 The client-visible consequence, which the console must not imply otherwise: **set the lock,
 then verify what it protects.** That is the only sequence that is safe against a concurrent
 writer on a plaintext bucket.
+
+#### And the same window on a version-qualified `DeleteObject`
+
+`DELETE /{bucket}/{key}?versionId=…` verifies the id against the object's current ETag and
+then deletes. On a plaintext bucket there is nothing to make the delete conditional on: S3's
+API has no conditional delete and Garage offers none, so an overwrite landing between the
+check and the delete means the **new** object is removed under the old version's id.
+
+**This window is accepted on `internal` and `external`, and closed on `external_encrypted`**
+— there the comparison runs inside the same per-key advisory-lock transaction as the delete,
+so the two are one decision. What is done about it on the plaintext modes:
+
+- the check is the last thing before the request is forwarded, so the window is that one hop
+  and no more;
+- `GetObject` and `HeadObject` *are* conditional, through `If-Match`, so a version-qualified
+  **read** never serves the wrong bytes on any mode. The window is the delete alone;
+- it is written here rather than implied, because the caller that walks into it is an
+  ordinary one: a backup tool pruning by stored version id while something rewrites the same
+  key is its normal behaviour, not an exotic race.
+
+A client that cannot accept the window has the same two answers as for the retention race:
+use an `internal` or `external_encrypted` bucket, or do not delete by version id concurrently
+with writes to the same key.
+
+The retention and legal-hold verbs take `?versionId=` too and have the same shape, on every
+mode. Losing that race over-protects rather than destroys — the lock lands on whatever an
+overwrite put at the key, which is a lock over bytes the caller did not name rather than no
+lock at all — so they are left with the check and no conditional.
 
 #### What is not enforced yet
 

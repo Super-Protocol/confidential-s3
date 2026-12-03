@@ -22,6 +22,8 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use hkdf::Hkdf;
+use sha2::Sha256;
 
 use crate::GatewayError;
 
@@ -115,6 +117,26 @@ impl MasterKey {
 
     fn cipher(&self) -> Aes256Gcm {
         Aes256Gcm::new(self.0.as_slice().into())
+    }
+
+    /// A 32-byte subkey for one named purpose, HKDF-SHA256 off the master key.
+    ///
+    /// The master key's bytes stay inside this type: a caller names what the subkey is
+    /// for and gets a key that is useless for anything else, and two purposes cannot
+    /// collide into one key. Used for the object version-id MAC key (ADR-002 §1.1), which
+    /// has to be stable across restarts and across replicas of one deployment — and
+    /// different between two deployments over the same backend — which is exactly what
+    /// deriving it from the master key gives.
+    ///
+    /// No salt: HKDF with a constant (empty) salt is the standard construction when the
+    /// input key material is already a uniformly random 32-byte key, and the `info` label
+    /// carries all the domain separation there is to carry.
+    pub fn derive_subkey(&self, info: &str) -> [u8; MASTER_KEY_BYTES] {
+        let mut subkey = [0u8; MASTER_KEY_BYTES];
+        Hkdf::<Sha256>::new(None, &self.0)
+            .expand(info.as_bytes(), &mut subkey)
+            .expect("32 bytes is far inside HKDF-SHA256's output limit");
+        subkey
     }
 }
 
@@ -352,6 +374,27 @@ mod tests {
             format!("{:?}", MasterKey::parse(hex).unwrap()),
             "MasterKey(<redacted>)"
         );
+    }
+
+    #[test]
+    fn a_subkey_is_the_same_every_time_and_different_per_purpose() {
+        let key =
+            MasterKey::parse("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+                .unwrap();
+
+        // Stable, because it has to survive a restart and agree across replicas: an
+        // object version id derived here must still address the same bytes tomorrow.
+        assert_eq!(key.derive_subkey("a"), key.derive_subkey("a"));
+        assert_eq!(key.derive_subkey("a").len(), MASTER_KEY_BYTES);
+
+        // And separated by purpose, so a subkey is useless for anything but its label.
+        assert_ne!(key.derive_subkey("a"), key.derive_subkey("b"));
+        assert_ne!(key.derive_subkey("a").to_vec(), vec![0u8; MASTER_KEY_BYTES]);
+
+        // A different master key is a different subkey, which is what makes two
+        // deployments over one backend mint different version ids.
+        let other = MasterKey::from_bytes([9u8; MASTER_KEY_BYTES]);
+        assert_ne!(key.derive_subkey("a"), other.derive_subkey("a"));
     }
 
     #[test]

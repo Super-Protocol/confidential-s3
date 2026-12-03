@@ -35,6 +35,8 @@ bytes = "1"
 crc = "3"
 sha1 = "0.10"
 futures-util = "0.3"
+# HKDF for the object version-id key (ADR-002 §1.1); already in the tree through rustls.
+hkdf = "0.12"
 hmac = "0.12"
 http = "1"
 http-body = "1"
