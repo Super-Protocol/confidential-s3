@@ -24,6 +24,7 @@ import {
   GetObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
+  paginateListObjectsV2,
   UploadPartCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -129,6 +130,61 @@ describe('what the backend owner can see', () => {
 
     const after = await backendKeys();
     expect(after.length).toBe(before.length - 1);
+  });
+});
+
+describe('the listing this mode answers from its own index', () => {
+  const prefix = 'paged-zero/';
+
+  beforeAll(async () => {
+    for (const name of ['a.txt', 'b.txt']) {
+      await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: `${prefix}${name}`, Body: name }));
+    }
+  });
+
+  it('terminates a listing that asked for a page of nothing', async () => {
+    // `MaxKeys=0` is a request an SDK generates from a page size computed to zero, and
+    // AWS answers it with `KeyCount: 0` and `IsTruncated: false`. What it used to produce
+    // here is not an error a client reports: a truncated empty page has no key to resume
+    // after, so a client paging until `IsTruncated` is false pages forever.
+    //
+    // Only this mode, because only this mode answers the listing itself — on an internal
+    // or a plain external bucket the request is forwarded, and `max-keys=0` is then the
+    // backend's to answer. Garage reads it as 1 and hands back one key and a token, which
+    // is not what AWS answers but does terminate; reinterpreting a backend's own listing
+    // is not this gateway's job.
+    const empty = await s3.send(new ListObjectsV2Command({ Bucket: BUCKET, Prefix: prefix, MaxKeys: 0 }));
+    expect(empty.KeyCount).toBe(0);
+    expect(empty.Contents ?? []).toEqual([]);
+    expect(empty.IsTruncated ?? false).toBe(false);
+    expect(empty.NextContinuationToken).toBeUndefined();
+
+    // And resumed from a real token, which is the shape that spins even for a client
+    // paging on the token: the answer must not hand that token straight back.
+    const first = await s3.send(new ListObjectsV2Command({ Bucket: BUCKET, Prefix: prefix, MaxKeys: 1 }));
+    expect(first.NextContinuationToken).toBeTruthy();
+    const resumed = await s3.send(
+      new ListObjectsV2Command({
+        Bucket: BUCKET,
+        Prefix: prefix,
+        MaxKeys: 0,
+        ContinuationToken: first.NextContinuationToken,
+      }),
+    );
+    expect(resumed.IsTruncated ?? false).toBe(false);
+    expect(resumed.NextContinuationToken).toBeUndefined();
+
+    // The SDK's own paginator, driven the way a page size computed to zero reaches it.
+    // Bounded, so that a listing which does not terminate fails this assertion rather
+    // than the suite's timeout.
+    const pages = [];
+    for await (const page of paginateListObjectsV2({ client: s3, pageSize: 0 }, { Bucket: BUCKET, Prefix: prefix })) {
+      pages.push(page);
+      if (pages.length === 5) {
+        break;
+      }
+    }
+    expect(pages).toHaveLength(1);
   });
 });
 
