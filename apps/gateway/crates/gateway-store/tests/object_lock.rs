@@ -135,23 +135,23 @@ fn object(key: &str, backend_key: &str) -> IndexedObject {
     }
 }
 
-/// `object_retention.updated_at`, as epoch microseconds, or `None` when there is no row.
-async fn retention_written_at(pool: &PgPool, bucket: &str, key: &str) -> Option<f64> {
+/// Whether a retention row exists for one key.
+async fn has_retention(pool: &PgPool, bucket: &str, key: &str) -> bool {
     sqlx::query_scalar(
-        "SELECT extract(epoch FROM updated_at)::double precision FROM object_retention \
-         WHERE bucket_id = $1::uuid AND object_key = $2",
+        "SELECT EXISTS (SELECT 1 FROM object_retention \
+         WHERE bucket_id = $1::uuid AND object_key = $2)",
     )
     .bind(bucket)
     .bind(key)
-    .fetch_optional(pool)
+    .fetch_one(pool)
     .await
     .unwrap()
 }
 
-/// `encrypted_objects.updated_at` and `backend_key` for one key.
-async fn object_written_at(pool: &PgPool, bucket: &str, key: &str) -> Option<(f64, String)> {
-    sqlx::query(
-        "SELECT extract(epoch FROM updated_at)::double precision AS at, backend_key FROM encrypted_objects \
+/// The `backend_key` the index currently points at for one key.
+async fn indexed_backend_key(pool: &PgPool, bucket: &str, key: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT backend_key FROM encrypted_objects \
          WHERE bucket_id = $1::uuid AND object_key = $2",
     )
     .bind(bucket)
@@ -159,7 +159,6 @@ async fn object_written_at(pool: &PgPool, bucket: &str, key: &str) -> Option<(f6
     .fetch_optional(pool)
     .await
     .unwrap()
-    .map(|row| (row.get("at"), row.get("backend_key")))
 }
 
 #[tokio::test]
@@ -191,7 +190,7 @@ async fn a_lock_round_trips_and_leaves_no_row_once_it_records_nothing() {
         .await
         .unwrap();
     assert_eq!(store.object_lock(&bucket, "a.jpg").await.unwrap(), None);
-    assert_eq!(retention_written_at(&pool, &bucket, "a.jpg").await, None);
+    assert!(!has_retention(&pool, &bucket, "a.jpg").await);
 }
 
 #[tokio::test]
@@ -379,32 +378,108 @@ async fn an_upload_intent_is_claimed_once_and_then_gone() {
 }
 
 #[tokio::test]
-async fn an_index_commit_never_lands_under_a_retention_that_predates_it() {
+async fn an_index_commit_waits_for_a_retention_write_and_is_then_refused_by_it() {
     // **The check/write race, as ADR-002 describes it and SUP-992 closes it.**
     //
-    // A write and a retention write race on one key. The advisory lock both sides take
-    // means the outcome is always one of the two serial orders:
+    // Driven deterministically rather than by racing two tasks and hoping, because the
+    // dangerous interleaving is exactly the one a scheduler is least likely to produce —
+    // and because the final rows cannot tell the two legal serial orders apart, so a
+    // state assertion after a race has no teeth.
     //
-    //   retention, then write → the write is refused, and the old bytes stay protected;
-    //   write, then retention → the write lands, and the retention protects *those* bytes.
+    // This test *is* the dangerous interleaving: a retention write holds the per-key
+    // advisory lock with its row inserted but not yet committed, and the index commit
+    // arrives in that window. What must happen is that the commit blocks — and then, once
+    // the retention lands, is refused by it.
     //
-    // The state neither order produces, and the one the race would have produced, is a
-    // committed write with a retention written *before* it: an object under a retention
-    // that protects content the lock-setter never saw. That is the assertion below, and
-    // it is checked on timestamps rather than on outcomes because the outcome alone
-    // cannot tell the two legal orders apart.
+    // Without the advisory lock on the write side this fails twice over: the commit would
+    // not block (step 2), and it would not see the uncommitted retention, so it would
+    // write under a retention the lock-setter never saw (step 4). A single statement with
+    // a `NOT EXISTS` guard behaves exactly that way, which is why it is not what the
+    // store does.
+    let pool = with_pool!(pool);
+    let bucket = locked_bucket(&pool).await;
+    let store = Arc::new(store(&pool));
+    let key = "race/contested.bin";
+
+    // The object the lock-setter can see.
+    let first = object(key, "old");
+    assert!(store.put_object(&bucket, &first).await.unwrap().is_none());
+
+    // 1. A retention write, mid-transaction: lock taken, row inserted, not yet committed.
+    //    This is what `change_object_lock` looks like from the outside at that moment.
+    let mut locker = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2 || '/' || $3))")
+        .bind(gateway_store::object_lock::LOCK_NAMESPACE)
+        .bind(&bucket)
+        .bind(key)
+        .execute(&mut *locker)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO object_retention (bucket_id, object_key, mode, retain_until, legal_hold)
+         VALUES ($1::uuid, $2, 'COMPLIANCE', to_timestamp($3), FALSE)",
+    )
+    .bind(&bucket)
+    .bind(key)
+    .bind(FUTURE as f64)
+    .execute(&mut *locker)
+    .await
+    .unwrap();
+
+    // 2. The write arrives in the window, and must wait rather than read past it.
+    let writer = {
+        let (store, bucket) = (store.clone(), bucket.clone());
+        tokio::spawn(async move {
+            let second = object(key, "new");
+            store
+                .put_object_if_unlocked(&bucket, &second, now())
+                .await
+                .unwrap()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !writer.is_finished(),
+        "the index commit did not wait for the retention write's advisory lock, so the \
+         check and the write are not atomic"
+    );
+    // Nothing of the waiting write is visible, and neither is the uncommitted retention.
+    assert_eq!(
+        indexed_backend_key(&pool, &bucket, key).await.as_deref(),
+        Some("__swarm_encrypted/old")
+    );
+    assert!(!has_retention(&pool, &bucket, key).await);
+
+    // 3. The retention lands.
+    locker.commit().await.unwrap();
+
+    // 4. The write now sees it and is refused. The protected bytes are the ones the
+    //    lock-setter saw, which is the whole property.
+    assert_eq!(writer.await.unwrap(), PutOutcome::Protected);
+    assert_eq!(
+        indexed_backend_key(&pool, &bucket, key).await.as_deref(),
+        Some("__swarm_encrypted/old")
+    );
+    assert!(has_retention(&pool, &bucket, key).await);
+}
+
+#[tokio::test]
+async fn a_write_racing_a_retention_write_ends_in_one_of_the_two_serial_orders() {
+    // The same pair, left to the scheduler. Neither order is wrong — retention-then-write
+    // refuses the write, write-then-retention protects the new bytes — and what this
+    // rules out is any third outcome: a write reported as refused that landed anyway, or
+    // one reported as written that did not.
+    //
+    // Deliberately not asserted on timestamps. `now()` in Postgres is *transaction start*
+    // time, and the transaction that waits on the advisory lock started before the one it
+    // waits for committed — so `updated_at` orders the starts and says nothing about the
+    // commits. That mistake is what this comment exists to stop someone making again.
     let pool = with_pool!(pool);
     let bucket = locked_bucket(&pool).await;
     let store = Arc::new(store(&pool));
 
-    // Enough rounds that the interleaving varies; each uses its own key so rounds cannot
-    // interfere with one another.
     for round in 0..24 {
         let key = format!("race-{round}.bin");
-        let store = store.clone();
-        let bucket = bucket.clone();
-
-        // The object the lock-setter can see: written before the race starts.
         let first = object(&key, &format!("old-{round}"));
         assert!(store.put_object(&bucket, &first).await.unwrap().is_none());
 
@@ -440,33 +515,19 @@ async fn an_index_commit_never_lands_under_a_retention_that_predates_it() {
         let outcome = writer.await.unwrap();
         locker.await.unwrap();
 
-        let (object_at, backend_key) = object_written_at(&pool, &bucket, &key).await.unwrap();
-        let retention_at = retention_written_at(&pool, &bucket, &key)
-            .await
-            .expect("the retention write always succeeds on an unlocked key");
+        // The retention write succeeds either way: setting one on an unlocked key is
+        // always permitted, and the key was unlocked in both orders.
+        assert!(has_retention(&pool, &bucket, &key).await, "round {round}");
 
-        match outcome {
-            // Retention first. The write was refused, so the protected bytes are the ones
-            // the lock-setter saw, and nothing of the rejected write is visible.
-            PutOutcome::Protected => {
-                assert_eq!(
-                    backend_key,
-                    format!("__swarm_encrypted/old-{round}"),
-                    "round {round}: a refused write must not be visible"
-                );
-            }
-            // Write first. The retention necessarily came after the commit, which is the
-            // whole of the property: it protects the bytes it was set against.
-            PutOutcome::Written(_) => {
-                assert_eq!(backend_key, format!("__swarm_encrypted/new-{round}"));
-                assert!(
-                    retention_at >= object_at,
-                    "round {round}: a committed write is under a retention written \
-                     {} seconds before it — the race ADR-002 describes",
-                    object_at - retention_at
-                );
-            }
-        }
+        let expected = match outcome {
+            PutOutcome::Protected => format!("__swarm_encrypted/old-{round}"),
+            PutOutcome::Written(_) => format!("__swarm_encrypted/new-{round}"),
+        };
+        assert_eq!(
+            indexed_backend_key(&pool, &bucket, &key).await.as_deref(),
+            Some(expected.as_str()),
+            "round {round}: the outcome and the index disagree about what was written"
+        );
     }
 }
 
@@ -596,10 +657,9 @@ async fn a_write_to_an_unlocked_key_takes_the_same_path_it_always_did() {
     );
     // And the refused write left the index untouched.
     assert_eq!(
-        object_written_at(&pool, &bucket, "plain.bin")
+        indexed_backend_key(&pool, &bucket, "plain.bin")
             .await
-            .unwrap()
-            .1,
-        "__swarm_encrypted/three"
+            .as_deref(),
+        Some("__swarm_encrypted/three")
     );
 }

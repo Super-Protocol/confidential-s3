@@ -45,7 +45,12 @@ use crate::control_plane::{store_error, PostgresControlPlane};
 
 /// The advisory-lock namespace this feature uses, so it cannot collide with another
 /// user of `pg_advisory_lock` in the same database.
-pub(crate) const LOCK_NAMESPACE: i32 = 0x53_4c_4b_31; // "SLK1"
+///
+/// Public because it is part of the store's observable contract rather than an internal
+/// detail: anything else that wants to serialize against an object's lock has to take the
+/// same lock, and `tests/object_lock.rs` takes it by hand to prove that the write side
+/// waits for it.
+pub const LOCK_NAMESPACE: i32 = 0x53_4c_4b_31; // "SLK1"
 
 /// `SELECT` list for a retention row, with the timestamp already reduced to the epoch
 /// seconds the rest of the gateway compares against.
