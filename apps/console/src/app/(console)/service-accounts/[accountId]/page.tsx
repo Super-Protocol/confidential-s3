@@ -10,7 +10,7 @@ import { AttestedCredentialCard } from '../../../../components/service-accounts/
 import { ConfinementCard } from '../../../../components/service-accounts/confinement-card';
 import { GrantsEditor } from '../../../../components/service-accounts/grants-editor';
 import { RotateKeyButton } from '../../../../components/service-accounts/rotate-key-button';
-import { ApiError, api } from '../../../../lib/api';
+import { ApiError, api, requireSession } from '../../../../lib/api';
 import { defaultEvidenceSource } from '../../../../lib/deployment';
 import { formatDate } from '../../../../lib/format';
 import type { Bucket, ServiceAccount } from '../../../../lib/types';
@@ -29,6 +29,7 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
 
 export default async function ServiceAccountPage({ params }: PageProps) {
   const { accountId } = await params;
+  const session = await requireSession();
 
   let account: ServiceAccount;
   try {
@@ -93,7 +94,7 @@ export default async function ServiceAccountPage({ params }: PageProps) {
       <div className="flex flex-col gap-6">
         <section className="flex flex-col gap-3">
           <h2 className="font-semibold text-sm">Bucket grants</h2>
-          <GrantsEditor accountId={account.id} buckets={buckets} grants={account.grants} />
+          <GrantsEditor accountId={account.id} buckets={buckets} grants={account.grants} role={session.user.role} />
         </section>
 
         {/*

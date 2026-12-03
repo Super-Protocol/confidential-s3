@@ -1,3 +1,4 @@
+import { Badge } from '@confidential-router/ui/components/badge';
 import {
   Breadcrumb,
   BreadcrumbItem,
@@ -16,19 +17,22 @@ import {
   TableHeader,
   TableRow,
 } from '@confidential-router/ui/components/table';
-import { Download, File, Folder, Trash2 } from 'lucide-react';
+import { Download, File, Folder } from 'lucide-react';
 import Link from 'next/link';
 import { formatBytes, formatDate } from '../../lib/format';
 import { byName, folderHref, parentPrefix, prefixCrumbs } from '../../lib/object-paths';
-import type { Bucket, ObjectListing } from '../../lib/types';
-import { ConfirmAction } from '../confirm-action';
-import { deleteObjectsAction } from './actions';
+import type { Bucket, ObjectListing, UserRole } from '../../lib/types';
+import { DeleteObjectButton } from './delete-object-button';
 import { NewFolderDialog } from './new-folder-dialog';
+import { lockBadge } from './object-lock';
+import { ObjectLockDialog } from './object-lock-dialog';
 import { UploadButton } from './upload-button';
 
 export interface ObjectBrowserProps {
   bucket: Bucket;
   listing: ObjectListing;
+  /** Decides whether a governance override is offered at all (ADR-002 §6). */
+  role: UserRole;
 }
 
 /**
@@ -39,12 +43,14 @@ export interface ObjectBrowserProps {
  * — nothing, re-signing to an external backend, or decryption — happens down there, so
  * this screen is the same on all three.
  */
-export function ObjectBrowser({ bucket, listing }: ObjectBrowserProps) {
+export function ObjectBrowser({ bucket, listing, role }: ObjectBrowserProps) {
   const crumbs = prefixCrumbs(listing.prefix);
   const up = parentPrefix(listing.prefix);
   const folders = [...listing.folders].sort(byName);
   const objects = [...listing.objects].sort(byName);
   const empty = folders.length === 0 && objects.length === 0;
+  // Name, size, last modified, actions — plus the lock column where there can be a lock.
+  const columns = bucket.objectLockEnabled ? 5 : 4;
 
   return (
     <div className="flex flex-col gap-4">
@@ -100,13 +106,14 @@ export function ObjectBrowser({ bucket, listing }: ObjectBrowserProps) {
               <TableHead>Name</TableHead>
               <TableHead className="w-32">Size</TableHead>
               <TableHead className="w-48">Last modified</TableHead>
+              {bucket.objectLockEnabled ? <TableHead className="w-56">Object Lock</TableHead> : null}
               <TableHead className="w-0" />
             </TableRow>
           </TableHeader>
           <TableBody>
             {up !== null ? (
               <TableRow>
-                <TableCell colSpan={4}>
+                <TableCell colSpan={columns}>
                   <Link
                     href={folderHref(bucket.id, { prefix: up, name: '..' })}
                     className="flex items-center gap-2 text-muted-foreground text-sm underline-offset-4 hover:underline"
@@ -119,7 +126,7 @@ export function ObjectBrowser({ bucket, listing }: ObjectBrowserProps) {
 
             {folders.map((folder) => (
               <TableRow key={folder.prefix}>
-                <TableCell colSpan={3}>
+                <TableCell colSpan={columns - 1}>
                   <Link
                     href={folderHref(bucket.id, folder)}
                     className="flex items-center gap-2 font-medium font-mono text-sm underline-offset-4 hover:underline"
@@ -134,46 +141,54 @@ export function ObjectBrowser({ bucket, listing }: ObjectBrowserProps) {
               </TableRow>
             ))}
 
-            {objects.map((object) => (
-              <TableRow key={object.key}>
-                <TableCell>
-                  <span className="flex items-center gap-2 font-mono text-sm">
-                    <File className="size-4 text-muted-foreground" aria-hidden="true" />
-                    {object.name}
-                  </span>
-                </TableCell>
-                <TableCell className="text-muted-foreground text-sm">{formatBytes(object.size)}</TableCell>
-                <TableCell className="text-muted-foreground text-sm">{formatDate(object.lastModified)}</TableCell>
-                <TableCell>
-                  <div className="flex items-center justify-end gap-1">
-                    <Button variant="ghost" size="icon" asChild aria-label={`Download ${object.name}`}>
-                      {/* A plain link, not a fetch: the browser streams the body to disk
-                          and the console never holds the object in memory. */}
-                      <a
-                        href={`/bff/buckets/${bucket.id}/objects/download?key=${encodeURIComponent(object.key)}`}
-                        download={object.name}
-                      >
-                        <Download className="size-4" aria-hidden="true" />
-                      </a>
-                    </Button>
-                    <ConfirmAction
-                      action={deleteObjectsAction}
-                      fields={{ bucketId: bucket.id, key: object.key }}
-                      title={`Delete ${object.name}?`}
-                      description="The object is removed from the bucket. There is no versioning in this deployment, so it cannot be restored."
-                      confirmLabel="Delete object"
-                      pendingLabel="Deleting…"
-                      successMessage={`Deleted ${object.name}.`}
-                      trigger={
-                        <Button variant="ghost" size="icon" aria-label={`Delete ${object.name}`}>
-                          <Trash2 className="size-4" aria-hidden="true" />
-                        </Button>
-                      }
-                    />
-                  </div>
-                </TableCell>
-              </TableRow>
-            ))}
+            {objects.map((object) => {
+              const badge = lockBadge(object.lock);
+
+              return (
+                <TableRow key={object.key}>
+                  <TableCell>
+                    <span className="flex items-center gap-2 font-mono text-sm">
+                      <File className="size-4 text-muted-foreground" aria-hidden="true" />
+                      {object.name}
+                    </span>
+                  </TableCell>
+                  <TableCell className="text-muted-foreground text-sm">{formatBytes(object.size)}</TableCell>
+                  <TableCell className="text-muted-foreground text-sm">{formatDate(object.lastModified)}</TableCell>
+                  {bucket.objectLockEnabled ? (
+                    <TableCell className="text-sm">
+                      {badge ? (
+                        // The badge's own text is the short form; the sentence behind it
+                        // is what a screen reader and a hovering pointer get, so the row
+                        // never says "locked" without saying by what and until when.
+                        <Badge variant={badge.tone} title={badge.detail}>
+                          {badge.label}
+                        </Badge>
+                      ) : (
+                        <span className="text-muted-foreground">Not locked</span>
+                      )}
+                    </TableCell>
+                  ) : null}
+                  <TableCell>
+                    <div className="flex items-center justify-end gap-1">
+                      <Button variant="ghost" size="icon" asChild aria-label={`Download ${object.name}`}>
+                        {/* A plain link, not a fetch: the browser streams the body to disk
+                            and the console never holds the object in memory. */}
+                        <a
+                          href={`/bff/buckets/${bucket.id}/objects/download?key=${encodeURIComponent(object.key)}`}
+                          download={object.name}
+                        >
+                          <Download className="size-4" aria-hidden="true" />
+                        </a>
+                      </Button>
+                      {bucket.objectLockEnabled ? (
+                        <ObjectLockDialog bucket={bucket} object={object} role={role} />
+                      ) : null}
+                      <DeleteObjectButton bucket={bucket} object={object} role={role} />
+                    </div>
+                  </TableCell>
+                </TableRow>
+              );
+            })}
           </TableBody>
         </Table>
       )}

@@ -1,5 +1,11 @@
 import { randomBytes } from 'node:crypto';
-import { buildCredentials, CONSOLE_GRANT_ACTIONS, type Credentials } from '@confidential-s3/contracts';
+import {
+  buildCredentials,
+  CONSOLE_BYPASS_GRANT_ACTIONS,
+  CONSOLE_GRANT_ACTIONS,
+  type Credentials,
+  type PolicyAction,
+} from '@confidential-s3/contracts';
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { QueryFailedError, Repository } from 'typeorm';
@@ -15,6 +21,22 @@ const SALT_BYTES = 32;
 export const CONSOLE_SERVICE_ACCOUNT_NAME = 'console';
 
 /**
+ * The second one: the only credential in the deployment that the control plane will sign
+ * a `x-amz-bypass-governance-retention` request with.
+ *
+ * Separate from the browsing account on purpose (ADR-002 §6). The key that signs every
+ * listing, download and upload holds no `lock_bypass`, so it cannot delete or overwrite
+ * an object a `GOVERNANCE` retention is protecting; this one is minted the first time an
+ * admin asks for a bypass, on the bucket they asked for it on.
+ *
+ * It is minted *before* the request is signed, so its row records that an override was
+ * asked for and not that one happened — a gateway that refuses the request still leaves
+ * the grant behind. The point of the split is the blast radius of the credential in
+ * constant use, not an audit trail.
+ */
+export const CONSOLE_BYPASS_SERVICE_ACCOUNT_NAME = 'console-bypass';
+
+/**
  * Credentials for the console's file browser.
  *
  * The console reaches objects through the S3 data plane, not around it: whatever the
@@ -23,10 +45,16 @@ export const CONSOLE_SERVICE_ACCOUNT_NAME = 'console';
  * of listing or reading an object. But the gateway authenticates service accounts and
  * nothing else, so the console needs one.
  *
- * It is one per workspace, created on first use, and granted on a bucket the first time
- * that bucket is browsed. That grant is not an escalation: every member of a workspace
- * can already create a service account and grant it every bucket, and the object routes
- * that use these credentials check the caller's session and workspace first.
+ * There are two, both per workspace, both created on first use and both granted on a
+ * bucket the first time they are needed for it. The browsing one is what every listing,
+ * download and upload is signed with; the bypass one exists only where an admin has asked
+ * to bypass a `GOVERNANCE` retention, and is the only credential here that can.
+ * Splitting them is what keeps the key in constant use from being able to delete an
+ * object a retention is protecting.
+ *
+ * Neither grant is an escalation: every member of a workspace can already create a
+ * service account and grant it every bucket, and the object routes that use these
+ * credentials check the caller's session, workspace and — for the bypass — role first.
  */
 @Injectable()
 export class ConsoleCredentialsService {
@@ -37,20 +65,48 @@ export class ConsoleCredentialsService {
 
   /** Credentials that can act on `bucketId`, minting the account and grant if needed. */
   async forBucket(workspaceId: string, bucketId: string): Promise<Credentials> {
-    const account = await this.account(workspaceId);
-    await this.ensureGrant(account.id, bucketId);
+    return this.mint(workspaceId, bucketId, {
+      name: CONSOLE_SERVICE_ACCOUNT_NAME,
+      description: 'Used by the console to browse objects. Managed automatically.',
+      actions: CONSOLE_GRANT_ACTIONS,
+    });
+  }
+
+  /**
+   * Credentials that may send `x-amz-bypass-governance-retention` on `bucketId`.
+   *
+   * The caller is responsible for having established that the signed-in human may bypass
+   * — this method mints the capability, it does not authorize it. Nothing else in the
+   * control plane asks for these, so the account and the grant come into existence the
+   * first time a bypass is actually performed.
+   */
+  async bypassForBucket(workspaceId: string, bucketId: string): Promise<Credentials> {
+    return this.mint(workspaceId, bucketId, {
+      name: CONSOLE_BYPASS_SERVICE_ACCOUNT_NAME,
+      description: 'Used by the console when an admin bypasses a GOVERNANCE retention. Managed automatically.',
+      actions: CONSOLE_BYPASS_GRANT_ACTIONS,
+    });
+  }
+
+  private async mint(
+    workspaceId: string,
+    bucketId: string,
+    spec: { name: string; description: string; actions: readonly PolicyAction[] },
+  ): Promise<Credentials> {
+    const account = await this.account(workspaceId, spec);
+    await this.ensureGrant(account.id, bucketId, spec.actions);
     return buildCredentials({ saId: account.id }, account.salt);
   }
 
-  /** The workspace's console account, with its salt — created on first use. */
-  private async account(workspaceId: string): Promise<ServiceAccount> {
-    const existing = await this.find(workspaceId);
+  /** One of the workspace's system accounts, with its salt — created on first use. */
+  private async account(workspaceId: string, spec: { name: string; description: string }): Promise<ServiceAccount> {
+    const existing = await this.find(workspaceId, spec.name);
     if (existing) return existing;
 
     const created = this.accounts.create({
       workspaceId,
-      name: CONSOLE_SERVICE_ACCOUNT_NAME,
-      description: 'Used by the console to browse objects. Managed automatically.',
+      name: spec.name,
+      description: spec.description,
       salt: randomBytes(SALT_BYTES).toString('base64'),
       enabled: true,
       system: true,
@@ -64,27 +120,31 @@ export class ConsoleCredentialsService {
       // Two console requests on a fresh workspace race here; the partial unique index
       // decides which one wins and the loser reads the winner's row.
       if (error instanceof QueryFailedError && (error.driverError as { code?: string })?.code === UNIQUE_VIOLATION) {
-        const winner = await this.find(workspaceId);
+        const winner = await this.find(workspaceId, spec.name);
         if (winner) return winner;
       }
       throw error;
     }
   }
 
-  private find(workspaceId: string): Promise<ServiceAccount | null> {
+  private find(workspaceId: string, name: string): Promise<ServiceAccount | null> {
     return this.accounts.findOne({
-      where: { workspaceId, system: true },
+      where: { workspaceId, name, system: true },
       // `salt` is `select: false` on the entity, so that no ordinary read of a service
       // account can leak it; here it is the whole point of the read.
       select: { id: true, workspaceId: true, salt: true },
     });
   }
 
-  private async ensureGrant(serviceAccountId: string, bucketId: string): Promise<void> {
+  private async ensureGrant(
+    serviceAccountId: string,
+    bucketId: string,
+    actions: readonly PolicyAction[],
+  ): Promise<void> {
     const existing = await this.grants.findOne({ where: { serviceAccountId, bucketId } });
     if (existing) return;
 
-    const grant = this.grants.create({ serviceAccountId, bucketId, actions: [...CONSOLE_GRANT_ACTIONS] });
+    const grant = this.grants.create({ serviceAccountId, bucketId, actions: [...actions] });
     try {
       await this.grants.save(grant);
     } catch (error) {

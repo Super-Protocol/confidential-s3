@@ -1,5 +1,5 @@
 import { decodeAccessKey, deriveSecretKey } from '@confidential-s3/contracts';
-import { createHarness, type Harness, signInAsAdmin } from './harness';
+import { createHarness, type Harness, signInAsAdmin, signInAsMember } from './harness';
 
 describe('service accounts', () => {
   let harness: Harness;
@@ -213,6 +213,93 @@ describe('service accounts', () => {
       .set(auth())
       .send({ actions: ['read', 'read'] })
       .expect(400);
+  });
+
+  describe('lock_bypass is admin-only (ADR-002 §6)', () => {
+    /**
+     * The console offers the governance override to an admin alone, and that is worth
+     * nothing unless the *grant* is admin-only too: a `user` who could tick
+     * `lock_bypass` would simply mint an S3 key that overrides a `GOVERNANCE` retention
+     * from any client and never open the console again.
+     */
+    const lockBucket = (name = 'vault') =>
+      harness
+        .http()
+        .post('/api/buckets')
+        .set(auth())
+        .send({ name, mode: 'internal', objectLockEnabled: true })
+        .expect(201);
+
+    it('refuses a user who tries to grant it, and says why', async () => {
+      const { body: sa } = await createAccount();
+      const { body: bucket } = await lockBucket();
+      const member = { Authorization: `Bearer ${await signInAsMember(harness, token, 'member@example.com')}` };
+      const path = `/api/service-accounts/${sa.serviceAccount.id}/grants/${bucket.id}`;
+
+      const refused = await harness
+        .http()
+        .put(path)
+        .set(member)
+        .send({ actions: ['read', 'write', 'delete', 'lock_write', 'lock_bypass'] })
+        .expect(403);
+      expect(refused.body.message).toContain('admin role');
+
+      // Nothing was stored — not even the actions the member was entitled to, because the
+      // whole set is one request.
+      const rules = await harness.dataSource.query('SELECT action FROM gateway_policy_rules WHERE object = $1', [
+        `/s3/${bucket.id}/**`,
+      ]);
+      expect(rules).toEqual([]);
+
+      // Everything short of the bypass is theirs to grant.
+      await harness
+        .http()
+        .put(path)
+        .set(member)
+        .send({ actions: ['read', 'write', 'delete', 'lock_read', 'lock_write'] })
+        .expect(200);
+    });
+
+    it('lets an admin grant it, and lets a user save a grant that already holds it', async () => {
+      const { body: sa } = await createAccount();
+      const { body: bucket } = await lockBucket();
+      const path = `/api/service-accounts/${sa.serviceAccount.id}/grants/${bucket.id}`;
+
+      await harness
+        .http()
+        .put(path)
+        .set(auth())
+        .send({ actions: ['delete', 'lock_bypass'] })
+        .expect(200);
+
+      const member = { Authorization: `Bearer ${await signInAsMember(harness, token, 'member@example.com')}` };
+
+      // A `user` editing an admin's grant has to be able to save it. The console carries
+      // the action it cannot render as a hidden field, so this is the request it sends —
+      // and it is a save of what is there rather than a grant of it.
+      const saved = await harness
+        .http()
+        .put(path)
+        .set(member)
+        .send({ actions: ['read', 'delete', 'lock_bypass'] })
+        .expect(200);
+      expect(saved.body.actions).toEqual(expect.arrayContaining(['lock_bypass', 'read', 'delete']));
+
+      // And narrowing is always allowed: dropping it, or revoking the grant outright.
+      await harness
+        .http()
+        .put(path)
+        .set(member)
+        .send({ actions: ['read', 'delete'] })
+        .expect(200);
+      // Which means it cannot be put back by the same member.
+      await harness
+        .http()
+        .put(path)
+        .set(member)
+        .send({ actions: ['read', 'delete', 'lock_bypass'] })
+        .expect(403);
+    });
   });
 
   it('will not grant access to a bucket of another workspace', async () => {

@@ -49,7 +49,11 @@ export async function api<T>(path: string, request: ApiRequest = {}, session?: C
     throw new ApiError(response.status, await messageOf(response));
   }
 
-  return response.status === 204 ? (undefined as T) : ((await response.json()) as T);
+  // A `204`, and also a `200` whose body is empty — a Nest handler that resolves to
+  // `null` sends one, and `json()` on it throws a parse error that looks like a failure
+  // of the request rather than of the parse.
+  const body = response.status === 204 ? '' : await response.text();
+  return body === '' ? (undefined as T) : (JSON.parse(body) as T);
 }
 
 /** The same call without a session — the two endpoints that exist before there is one. */
