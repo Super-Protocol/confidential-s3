@@ -34,6 +34,9 @@ Accepted consequences:
 - **One schema, two readers.** Changing a view is a cross-component change, with the
   release ordering that implies. That is exactly why the interface is three views rather
   than the tables.
+- **Two relations are written, not read.** The object index of ADR-001 §5 and the Object
+  Lock store of ADR-002 are tables the gateway writes, because both are created by an S3
+  request rather than by the console. Everything else here it only reads.
 
 ## The read interface
 
@@ -54,6 +57,12 @@ GRANT SELECT ON gateway_service_accounts, gateway_buckets, gateway_policy_rules
   TO confidential_s3_gateway;
 GRANT SELECT, INSERT, UPDATE, DELETE
   ON encrypted_objects, encrypted_uploads, encrypted_upload_parts
+  TO confidential_s3_gateway;
+-- Object Lock (ADR-002). Writable for the same reason the index is: `PUT ?retention`,
+-- `PUT ?legal-hold` and `PUT ?object-lock` are S3 verbs, so a lock can be created without
+-- the console ever being involved.
+GRANT SELECT, INSERT, UPDATE, DELETE
+  ON object_retention, object_lock_rules, object_lock_upload_intents
   TO confidential_s3_gateway;
 ```
 
@@ -89,12 +98,17 @@ backend. Feeds `BucketResolver::resolve_bucket` and the routing that follows it.
 | `mode` | `internal`, `external`, `external_encrypted` |
 | `back_storage_id` | text; NULL for `internal` |
 | `backend_bucket` | the bucket's name on the backend; NULL for `internal` |
-| `created_at` | timestamptz; the gateway formats it as ISO-8601 in its own query |
+| `created_at` | timestamptz; what `ListBuckets` renders as `<CreationDate>`, formatted as ISO-8601 in the gateway's own query |
 | `wrapped_kek` | bucket KEK sealed under the master key; set only for `external_encrypted` |
 | `endpoint`, `region`, `force_path_style` | the registered backend; NULL for `internal` |
 | `access_key_id_enc`, `secret_access_key_enc` | sealed backend credentials (below) |
-| `back_storage_id` | text; which registered storage, NULL for `internal` |
-| `created_at` | what `ListBuckets` renders as `<CreationDate>` |
+| `object_lock_enabled` | boolean; true only if it was true when the bucket was created (ADR-002 §10) |
+| `max_retention_days` | integer; the retention ceiling of ADR-002 §6.1, NULL for none |
+
+The bucket's **default retention rule** is deliberately not here; it lives in
+`object_lock_rules` below. It is mutable through `PUT /{bucket}?object-lock`, and this view
+is cached for the control-plane TTL, so a rule set by one request would otherwise be
+invisible to the `GET` after it.
 
 `force_path_style` decides how the gateway addresses the backend: `true` keeps the
 bucket in the path (MinIO, Garage, most S3-compatible services), `false` makes it the
@@ -116,7 +130,7 @@ deserializes. Feeds `PolicyStore::rules_for_subject`.
 | --- | --- |
 | `subject` | service account id |
 | `object` | `/s3/<bucket id>/**` |
-| `action` | `read` / `write` / `delete` / `list` |
+| `action` | `read` / `write` / `delete` / `list` / `lock_read` / `lock_write` / `lock_bypass` |
 | `effect` | always `allow`; the model is default-deny |
 | `conditions` | simple-mode conditions, or NULL |
 
@@ -141,9 +155,9 @@ compiled from `gateway_service_accounts.confinement_rego`, and never folded into
 built-in one — a module that declared `package s3` would otherwise be able to add an
 `allow` rule to the model that reads this view.
 
-## The object index
+## The object index, and the Object Lock store
 
-Tables, not views, and the one part of the schema the data plane writes.
+Tables, not views, and the part of the schema the data plane writes.
 
 An external-encrypted bucket's backend holds opaque keys under `__swarm_encrypted/` and
 ciphertext. There is nothing there to ask what the bucket contains, so these rows *are*
@@ -162,8 +176,8 @@ Two consequences follow, and both are accepted in ADR-001 §5:
   That is the price of the backend owner learning nothing, and the listing's backup
   guidance has to say so.
 
-Unlike the three views, these are addressed by the control plane's own bucket id, cast to
-`uuid` in the query. A view could not hide that: a column that is an expression is not
+Unlike the three views, these — and the three Object Lock tables below — are addressed by
+the control plane's own bucket id, cast to `uuid` in the query. A view could not hide that: a column that is an expression is not
 writable, so exposing a text-keyed, writable view would mean `INSTEAD OF` triggers for
 every statement. Changing how bucket ids are generated is a cross-component change either
 way, which is what the view boundary was for.
@@ -184,6 +198,66 @@ way, which is what the view boundary was for.
 `slot` is not the S3 part number. Every `UploadPart` is handed a slot the upload has never
 issued, because S3 lets a client re-upload a part and resealing at the old position would
 reuse an AES-GCM nonce under the object's key.
+
+### `object_retention`
+
+One row **per locked object** (ADR-002). Rows only while locked is what keeps `internal`
+and `external` buckets out of needing the per-object index that only `external_encrypted`
+has — the store is proportional to what is locked rather than to what is stored.
+
+| Column | Meaning |
+| --- | --- |
+| `bucket_id`, `object_key` | the primary key: the name the client uses |
+| `mode` | `GOVERNANCE` or `COMPLIANCE`; null together with `retain_until` |
+| `retain_until` | the object is protected while this is in the future |
+| `legal_hold` | independent of the retention, and has no expiry of its own |
+
+`bucket_id` references `buckets` with **`ON DELETE RESTRICT`**, not a cascade. A cascade
+would mean any member who can delete a bucket can erase every retention and legal hold in
+it, including a `COMPLIANCE` row §11 promises no credential can lift — a lock one
+`DELETE /api/buckets/:id` away from gone is not Object Lock. The control plane refuses the
+deletion while any lock is still in force and clears the expired rows itself; the
+constraint is the guard for a code path that forgets to.
+
+A lock that records nothing deletes its row rather than storing an empty one, which has
+one client-visible consequence the ADR accepts: an object whose hold was turned on and then
+off answers `404 NoSuchObjectLockConfiguration` to `GET ?legal-hold`, where AWS would
+answer `OFF`. It is the same `404` an object that never had a hold gives.
+
+Every write takes `pg_advisory_xact_lock` on `(bucket_id, object_key)` for the duration of
+its own short transaction. That serializes two retention writes against each other — the
+`PUT ?retention` path is a read-modify-write, and interleaving could let a shorter date win
+over a longer one — and serializes a retention write against the `encrypted_objects` upsert,
+which is how ADR-002's check/write race is closed on an encrypted bucket. It is never held
+across an object write: the body streams, and pinning a transaction for the duration of a
+multi-gigabyte upload would be worse than the race.
+
+### `object_lock_rules`
+
+A bucket's default retention rule, one row per bucket that has one. A bucket property in a
+table of its own, because `PUT /{bucket}?object-lock` is an S3 verb and the gateway reads
+`gateway_buckets` through a view it holds nothing but `SELECT` on. `days` and `years` are
+mutually exclusive and one is required; both are kept rather than reduced to a day count so
+that `GET ?object-lock` renders back the element the bucket was configured with.
+
+`buckets.object_lock_enabled` and `buckets.max_retention_days` stay on the bucket, and are
+exposed read-only through `gateway_buckets`: neither is settable over S3 — the flag only at
+creation, the ceiling only upward and only through the control-plane API.
+
+### `object_lock_upload_intents`
+
+The lock a `CreateMultipartUpload` asked for, waiting for the completion that will own it.
+The object does not exist until `CompleteMultipartUpload`, and locking the key at `Create`
+would make the completion refuse its own upload.
+
+Keyed by the **upload id**, which is the only key that cannot attach one caller's lock to
+another caller's bytes. Keying it by object name is the obvious shape and the wrong one:
+nothing clears an intent but the completion that consumes it, so one keyed by name outlives
+the upload that made it — a caller holding `lock_write` could create a `COMPLIANCE` upload,
+abort it, and leave the lock waiting for whoever completes that key next, who needs only
+`write` and cannot have it lifted by anyone. The id is `text` because on a plaintext bucket
+it is the *backend's*, which the gateway reads out of its own `CreateMultipartUpload`
+response; `AbortMultipartUpload` clears the intent.
 
 ### `encrypted_uploads`, `encrypted_upload_parts`
 

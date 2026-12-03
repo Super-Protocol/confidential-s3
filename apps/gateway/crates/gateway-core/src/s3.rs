@@ -12,9 +12,16 @@
 //!    objects, and letting it through on a write grant would hand every writer the
 //!    ability to erase a bucket's contents.
 //!
-//! Anything outside the v1 subset of ADR-001 §6 is rejected here with `NotImplemented`
-//! rather than forwarded. Passing, say, `PutBucketVersioning` through to the engine
-//! would let a caller configure behaviour the gateway does not model and cannot enforce.
+//! Anything outside the subset is rejected here with `NotImplemented` rather than
+//! forwarded. Passing, say, `PutBucketVersioning` through to the engine would let a
+//! caller configure behaviour the gateway does not model and cannot enforce.
+//!
+//! The Object Lock family (ADR-002) is the first thing to leave those refusal lists, and
+//! it leaves them *because* the enforcement lands with it: the gateway models a retention
+//! and a legal hold, and is the only thing that creates one. The versioning family
+//! (`versioning`, `versions`, `versionId`) is still refused, but with the message ADR-002
+//! §1 chose, so a client discovers the shape of the subset from the error rather than
+//! from a document it does not have.
 
 use http::{HeaderMap, Method};
 
@@ -34,7 +41,6 @@ const UNSUPPORTED_BUCKET_SUBRESOURCES: &[&str] = &[
     "logging",
     "metrics",
     "notification",
-    "object-lock",
     "ownershipControls",
     "policy",
     "policyStatus",
@@ -42,8 +48,6 @@ const UNSUPPORTED_BUCKET_SUBRESOURCES: &[&str] = &[
     "replication",
     "requestPayment",
     "tagging",
-    "versioning",
-    "versions",
     "website",
 ];
 
@@ -51,16 +55,28 @@ const UNSUPPORTED_BUCKET_SUBRESOURCES: &[&str] = &[
 const UNSUPPORTED_OBJECT_SUBRESOURCES: &[&str] = &[
     "acl",
     "attributes",
-    "legal-hold",
     "restore",
-    "retention",
     "select",
     "tagging",
     "torrent",
-    "versionId",
 ];
 
-/// An S3 operation inside the v1 subset (ADR-001 §6).
+/// The versioning family, refused until the compatibility surface of ADR-002 §1 lands
+/// (SUP-994) — with the wording that ADR chose, rather than the generic refusal the rest
+/// of the out-of-subset list gets.
+///
+/// Separate from the two lists above because the reason differs and a client can act on
+/// the difference: `acl` is not coming, while these three are the next stage of a feature
+/// whose bucket-level half is already being served.
+const VERSIONING_SUBRESOURCES: &[&str] = &["versioning", "versions", "versionId"];
+
+/// What a versioning request is told. ADR-002 §1: versioning here follows the bucket's
+/// object-lock flag and both are set when the bucket is created, so there is nothing for
+/// an S3 client to switch on.
+const VERSIONING_REFUSAL: &str = "versioning follows object lock on this deployment and \
+     both are set when the bucket is created, by the Confidential S3 control plane";
+
+/// An S3 operation inside the subset (ADR-001 §6, extended by ADR-002 §2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     ListBuckets,
@@ -78,6 +94,31 @@ pub enum Operation {
     CompleteMultipartUpload,
     AbortMultipartUpload,
     ListParts,
+    GetBucketObjectLockConfiguration,
+    PutBucketObjectLockConfiguration,
+    GetObjectRetention,
+    PutObjectRetention,
+    GetObjectLegalHold,
+    PutObjectLegalHold,
+}
+
+impl Operation {
+    /// Whether this is one of the six Object Lock verbs of ADR-002 §2.
+    ///
+    /// They are answered by the gateway on every bucket mode, from the retention store,
+    /// rather than routed to a backend — the backend has no lock of ours to report, and
+    /// on an encrypted bucket it does not even know the object's name.
+    pub fn is_object_lock(&self) -> bool {
+        matches!(
+            self,
+            Operation::GetBucketObjectLockConfiguration
+                | Operation::PutBucketObjectLockConfiguration
+                | Operation::GetObjectRetention
+                | Operation::PutObjectRetention
+                | Operation::GetObjectLegalHold
+                | Operation::PutObjectLegalHold
+        )
+    }
 }
 
 impl Operation {
@@ -86,6 +127,9 @@ impl Operation {
     /// Multipart is `write` throughout, abort included: a caller that may create an
     /// upload must be able to abandon it, and an abort destroys nothing but the
     /// caller's own unfinished parts.
+    /// `lock_read` and `lock_write` rather than `read` and `write` (ADR-002 §8): a
+    /// retention is not the object's bytes, and a caller granted one has not been granted
+    /// the other in either direction.
     pub fn action(&self) -> PolicyAction {
         match self {
             Operation::ListBuckets
@@ -102,6 +146,12 @@ impl Operation {
             | Operation::CompleteMultipartUpload
             | Operation::AbortMultipartUpload => PolicyAction::Write,
             Operation::DeleteObject | Operation::DeleteObjects => PolicyAction::Delete,
+            Operation::GetBucketObjectLockConfiguration
+            | Operation::GetObjectRetention
+            | Operation::GetObjectLegalHold => PolicyAction::LockRead,
+            Operation::PutBucketObjectLockConfiguration
+            | Operation::PutObjectRetention
+            | Operation::PutObjectLegalHold => PolicyAction::LockWrite,
         }
     }
 
@@ -122,6 +172,12 @@ impl Operation {
             Operation::CompleteMultipartUpload => "CompleteMultipartUpload",
             Operation::AbortMultipartUpload => "AbortMultipartUpload",
             Operation::ListParts => "ListParts",
+            Operation::GetBucketObjectLockConfiguration => "GetObjectLockConfiguration",
+            Operation::PutBucketObjectLockConfiguration => "PutObjectLockConfiguration",
+            Operation::GetObjectRetention => "GetObjectRetention",
+            Operation::PutObjectRetention => "PutObjectRetention",
+            Operation::GetObjectLegalHold => "GetObjectLegalHold",
+            Operation::PutObjectLegalHold => "PutObjectLegalHold",
         }
     }
 }
@@ -159,7 +215,17 @@ fn classify_bucket(method: &Method, query: &str) -> Result<Operation, GatewayErr
         )));
     }
 
+    if first_present(query, VERSIONING_SUBRESOURCES).is_some() {
+        return Err(unsupported(VERSIONING_REFUSAL.to_string()));
+    }
+
     match *method {
+        Method::GET if has_param(query, "object-lock") => {
+            Ok(Operation::GetBucketObjectLockConfiguration)
+        }
+        Method::PUT if has_param(query, "object-lock") => {
+            Ok(Operation::PutBucketObjectLockConfiguration)
+        }
         Method::GET if has_param(query, "uploads") => Ok(Operation::ListMultipartUploads),
         Method::GET if has_param(query, "location") => Ok(Operation::GetBucketLocation),
         Method::GET => Ok(Operation::ListObjects),
@@ -186,6 +252,38 @@ fn classify_object(
             "the '{}' object subresource is not supported",
             sub
         )));
+    }
+
+    if first_present(query, VERSIONING_SUBRESOURCES).is_some() {
+        return Err(unsupported(VERSIONING_REFUSAL.to_string()));
+    }
+
+    // Checked before the method arms below, and before `uploadId`: `?retention` and
+    // `?legal-hold` are their own verbs, not a GetObject or a PutObject carrying an odd
+    // query, and a PUT that reached `Operation::PutObject` would consume a `write` grant
+    // instead of `lock_write`.
+    for (name, get, put) in [
+        (
+            "retention",
+            Operation::GetObjectRetention,
+            Operation::PutObjectRetention,
+        ),
+        (
+            "legal-hold",
+            Operation::GetObjectLegalHold,
+            Operation::PutObjectLegalHold,
+        ),
+    ] {
+        if has_param(query, name) {
+            return match *method {
+                Method::GET => Ok(get),
+                Method::PUT => Ok(put),
+                _ => Err(unsupported(format!(
+                    "{} on the '{}' object subresource is not supported",
+                    method, name
+                ))),
+            };
+        }
     }
 
     let upload_id = has_param(query, "uploadId");
@@ -455,13 +553,12 @@ mod tests {
     #[test]
     fn out_of_subset_subresources_are_refused_rather_than_forwarded() {
         for (bucket, key, query) in [
-            ("b", "", "versioning="),
             ("b", "", "acl="),
             ("b", "", "lifecycle="),
-            ("b", "", "object-lock="),
+            ("b", "", "tagging="),
             ("b", "k", "acl="),
             ("b", "k", "tagging="),
-            ("b", "k", "versionId=abc"),
+            ("b", "k", "restore="),
         ] {
             let err = rejected("GET", bucket, key, query);
             assert!(
@@ -473,15 +570,122 @@ mod tests {
 
     #[test]
     fn an_unsupported_subresource_is_refused_even_when_the_method_looks_ordinary() {
-        // PUT /bucket?versioning must not be mistaken for a PutObject with an odd query.
+        // PUT /bucket?acl must not be mistaken for a PutObject with an odd query.
         assert!(matches!(
-            rejected("PUT", "b", "", "versioning="),
+            rejected("PUT", "b", "", "acl="),
             GatewayError::NotImplemented(_)
         ));
     }
 
     #[test]
+    fn the_object_lock_verbs_classify_to_their_own_lock_actions() {
+        // ADR-002 §2. Reading a retention is not reading the object and setting one is
+        // not writing it: these must not fall through to read/write, or the lock grants
+        // would be unenforceable.
+        for (method, key, query, expected, action) in [
+            (
+                "GET",
+                "",
+                "object-lock=",
+                Operation::GetBucketObjectLockConfiguration,
+                PolicyAction::LockRead,
+            ),
+            (
+                "PUT",
+                "",
+                "object-lock=",
+                Operation::PutBucketObjectLockConfiguration,
+                PolicyAction::LockWrite,
+            ),
+            (
+                "GET",
+                "k",
+                "retention=",
+                Operation::GetObjectRetention,
+                PolicyAction::LockRead,
+            ),
+            (
+                "PUT",
+                "k",
+                "retention=",
+                Operation::PutObjectRetention,
+                PolicyAction::LockWrite,
+            ),
+            (
+                "GET",
+                "k",
+                "legal-hold=",
+                Operation::GetObjectLegalHold,
+                PolicyAction::LockRead,
+            ),
+            (
+                "PUT",
+                "k",
+                "legal-hold=",
+                Operation::PutObjectLegalHold,
+                PolicyAction::LockWrite,
+            ),
+        ] {
+            let classified = op(method, "b", key, query);
+            assert_eq!(classified, expected, "{method} ?{query}");
+            assert_eq!(classified.action(), action, "{expected:?}");
+            assert!(classified.is_object_lock(), "{expected:?}");
+        }
+
+        // Nothing outside the family claims to be in it — `is_object_lock` is what routes
+        // a request away from the backend, so a false positive would stop serving an
+        // ordinary PUT.
+        assert!(!op("PUT", "b", "k", "").is_object_lock());
+        assert!(!op("GET", "b", "", "").is_object_lock());
+    }
+
+    #[test]
+    fn a_retention_subresource_is_its_own_verb_even_mid_multipart() {
+        // `?retention&uploadId=u` is nonsense a client could still send; it must not be
+        // classified as UploadPart (a write grant) or ListParts (a read one).
+        assert_eq!(
+            op("PUT", "b", "k", "retention=&uploadId=u"),
+            Operation::PutObjectRetention
+        );
+        assert_eq!(
+            op("GET", "b", "k", "legal-hold=&uploadId=u"),
+            Operation::GetObjectLegalHold
+        );
+        // A method the subresource has no verb for is refused rather than silently
+        // falling through to DeleteObject.
+        assert!(matches!(
+            rejected("DELETE", "b", "k", "retention="),
+            GatewayError::NotImplemented(_)
+        ));
+    }
+
+    #[test]
+    fn the_versioning_family_is_still_refused_and_says_why() {
+        // ADR-002 §1 and SUP-994: the compatibility surface is the next stage. Until it
+        // lands the subset has to be legible from the error, because a client that reads
+        // "not supported" and a client that reads this message take different actions.
+        for (key, query) in [
+            ("", "versioning="),
+            ("", "versions="),
+            ("k", "versionId=abc"),
+        ] {
+            for method in ["GET", "PUT"] {
+                let err = rejected(method, "b", key, query);
+                assert!(
+                    matches!(err, GatewayError::NotImplemented(_)),
+                    "{method} ?{query}: {err:?}"
+                );
+                assert!(
+                    err.to_string().contains("control plane"),
+                    "{method} ?{query} should name where versioning is set: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn bucket_creation_and_deletion_belong_to_the_control_plane() {
+        // Unqualified PUT/DELETE on a bucket only — `PUT /b?object-lock` is a verb now.
         for method in ["PUT", "DELETE"] {
             let err = rejected(method, "b", "", "");
             assert!(matches!(err, GatewayError::NotImplemented(_)), "{err:?}");

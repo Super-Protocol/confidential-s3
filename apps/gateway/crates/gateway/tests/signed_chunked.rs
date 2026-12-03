@@ -29,7 +29,7 @@ use gateway_core::{Bucket, BucketMode, GatewayError};
 use gateway_policy::{InMemoryPolicyStore, PolicyRule};
 use gateway_proxy::{
     BucketProvisioner, ControlPlaneBackendResolver, EncryptedGateway, InMemoryBackStorages,
-    InMemoryBucketKeys, InMemoryObjectIndex, InternalEngine,
+    InMemoryBucketKeys, InMemoryLockStore, InMemoryObjectIndex, InternalEngine,
 };
 use support::chunked::ChunkedUpload;
 use support::{fake_object_store, FakeObjectStore};
@@ -69,6 +69,7 @@ fn gateway(backend: &FakeObjectStore) -> Router {
                 back_storage_id: None,
                 backend_bucket: None,
                 created_at: "2026-09-11T12:00:00.000Z".into(),
+                lock: Default::default(),
             }),
     );
 
@@ -96,6 +97,8 @@ fn gateway(backend: &FakeObjectStore) -> Router {
             Arc::new(InMemoryBucketKeys::new()),
             4 * 1024 * 1024,
         )),
+        locks: Arc::new(InMemoryLockStore::new()),
+        index: Arc::new(InMemoryObjectIndex::new()),
         readiness: Arc::new(AlwaysReady),
     })
     .unwrap();

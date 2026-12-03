@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS gateway_service_accounts (
 -- the bucket's name on the registered storage, and the two `…_enc` columns are its
 -- credentials sealed under the app master key (docs/contracts/control-plane-state.md).
 -- The gateway opens them; the view never decrypts.
+--
+-- `object_lock_enabled` and `max_retention_days` are ADR-002. The bucket's *default
+-- retention rule* is not here on purpose: it is mutable through `PUT ?object-lock`, and
+-- this view is cached for the control-plane TTL, so the gateway reads the rule from
+-- `object_lock_rules` below instead.
 CREATE TABLE IF NOT EXISTS gateway_buckets (
     id                    TEXT PRIMARY KEY,
     workspace_id          TEXT NOT NULL,
@@ -65,6 +70,8 @@ CREATE TABLE IF NOT EXISTS gateway_buckets (
     force_path_style      BOOLEAN,
     access_key_id_enc     TEXT,
     secret_access_key_enc TEXT,
+    object_lock_enabled   BOOLEAN NOT NULL DEFAULT FALSE,
+    max_retention_days    INTEGER,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (workspace_id, name)
 );
@@ -81,7 +88,10 @@ CREATE TABLE IF NOT EXISTS gateway_buckets (
 CREATE TABLE IF NOT EXISTS gateway_policy_rules (
     subject    TEXT NOT NULL,
     object     TEXT NOT NULL,
-    action     TEXT NOT NULL CHECK (action IN ('read', 'write', 'delete', 'list')),
+    action     TEXT NOT NULL CHECK (
+                   action IN ('read', 'write', 'delete', 'list',
+                              'lock_read', 'lock_write', 'lock_bypass')
+               ),
     effect     TEXT NOT NULL DEFAULT 'allow' CHECK (effect IN ('allow')),
     conditions JSONB,
     PRIMARY KEY (subject, object, action)
@@ -151,4 +161,62 @@ CREATE TABLE IF NOT EXISTS encrypted_upload_parts (
     etag         TEXT NOT NULL,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (upload_id, part_number)
+);
+
+
+-- ---------------------------------------------------------------------------
+-- The Object Lock store of ADR-002, as the control plane's migrations create it.
+--
+-- Also not views: `PUT ?retention`, `PUT ?legal-hold` and `PUT ?object-lock` are S3 verbs,
+-- so a lock can be created without the console ever being involved and the gateway has to
+-- write these. Rows exist **only while an object is locked**, which is what keeps
+-- `internal` and `external` buckets out of needing the per-object index that only
+-- `external_encrypted` has.
+--
+-- Keep these in step with `apps/api/src/migrations/*-ObjectLock.js`; the `gateway-views`
+-- integration suite asserts it. The `buckets` foreign keys are dropped here for the same
+-- reason the object index drops its own: there is no `buckets` table in this double.
+
+CREATE TABLE IF NOT EXISTS object_retention (
+    bucket_id    UUID NOT NULL,
+    object_key   TEXT NOT NULL,
+    mode         TEXT CHECK (mode IN ('GOVERNANCE', 'COMPLIANCE')),
+    retain_until TIMESTAMPTZ,
+    legal_hold   BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (bucket_id, object_key),
+    CONSTRAINT object_retention_mode_with_date
+        CHECK ((mode IS NULL) = (retain_until IS NULL)),
+    CONSTRAINT object_retention_not_empty
+        CHECK (mode IS NOT NULL OR legal_hold)
+);
+
+CREATE TABLE IF NOT EXISTS object_lock_rules (
+    bucket_id  UUID PRIMARY KEY,
+    mode       TEXT NOT NULL CHECK (mode IN ('GOVERNANCE', 'COMPLIANCE')),
+    days       INTEGER CHECK (days > 0),
+    years      INTEGER CHECK (years > 0),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT object_lock_rules_days_xor_years
+        CHECK ((days IS NULL) <> (years IS NULL))
+);
+
+-- Keyed by the client-visible upload id, never by the object name: an intent keyed by
+-- name outlives the upload that made it, and the next completion on that key inherits a
+-- lock it never asked for. See the migration's own note.
+CREATE TABLE IF NOT EXISTS object_lock_upload_intents (
+    upload_id    TEXT NOT NULL,
+    bucket_id    UUID NOT NULL,
+    object_key   TEXT NOT NULL,
+    mode         TEXT CHECK (mode IN ('GOVERNANCE', 'COMPLIANCE')),
+    retain_until TIMESTAMPTZ,
+    legal_hold   BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- Keyed by bucket as well as id: on `external` the tenant owns the backend and so the
+    -- ids it mints, and one unique only within that backend must not collide across
+    -- buckets.
+    PRIMARY KEY (bucket_id, upload_id),
+    CONSTRAINT object_lock_upload_intents_mode_with_date
+        CHECK ((mode IS NULL) = (retain_until IS NULL))
 );

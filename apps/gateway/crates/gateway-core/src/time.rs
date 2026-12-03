@@ -9,6 +9,12 @@
 //!
 //! Converted here rather than stored twice, and without a date library: the input is a
 //! fixed-width string this deployment produced, and the arithmetic is a dozen lines.
+//!
+//! ADR-002 added the other direction. A retain-until date arrives from a *client* — in a
+//! header or in XML — so it has to be parsed rather than trusted, compared against now,
+//! and rendered back in the one form §3 fixes (ISO 8601 UTC with milliseconds). That is
+//! still arithmetic rather than a calendar library, because the comparison is on an
+//! instant and the only calendar question is which day a second belongs to.
 
 /// `2026-09-12T07:56:01.266Z` → `Sat, 12 Sep 2026 07:56:01 GMT`.
 ///
@@ -108,5 +114,243 @@ mod tests {
         ] {
             assert_eq!(http_date_from_iso8601(junk), None, "{junk}");
         }
+    }
+}
+
+/// Seconds since the Unix epoch for an ISO 8601 instant, or `None` if it is not one.
+///
+/// Accepts what a client actually sends: `2027-01-01T00:00:00Z`, the same with a
+/// fractional second of any length, a `+HH:MM` / `-HH:MM` offset, and a bare instant with
+/// no zone (read as UTC, which is the only zone this deployment stores). The fractional
+/// part is *truncated* rather than rounded — a retention is a second-resolution deadline,
+/// and rounding up would extend a lock the caller did not ask to extend.
+///
+/// Deliberately strict about shape: a value this returns `None` for is reported to the
+/// caller as `InvalidArgument` naming the field, never silently taken as "now".
+pub fn epoch_seconds_from_iso8601(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    // Both separators RFC 3339 allows; S3's own documents use `T`.
+    if bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ' {
+        return None;
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+
+    let number = |from: usize, to: usize| -> Option<i64> {
+        let part = value.get(from..to)?;
+        part.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // A leap second is reported as :60 by some clients; everything above is not a time.
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // 31 April is not a date, and accepting it would silently move a retention a day.
+    if day > days_in_month(year, month) {
+        return None;
+    }
+
+    let offset = zone_offset_seconds(&value[19..])?;
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second - offset)
+}
+
+/// The seconds a trailing zone designator adds to the civil time, for the tail of a
+/// timestamp after its seconds field — a fractional part, then `Z`, an offset, or nothing.
+fn zone_offset_seconds(tail: &str) -> Option<i64> {
+    let tail = match tail.split_once('.') {
+        Some((before, after)) => {
+            if !before.is_empty() {
+                return None;
+            }
+            // Truncate the fraction: at least one digit, then the zone.
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return None;
+            }
+            &after[digits..]
+        }
+        None => tail,
+    };
+
+    // Nothing here is a zone designator unless it is ASCII, and slicing a multi-byte
+    // character by byte offset panics rather than failing to parse. On this path that
+    // meant a `<RetainUntilDate>` whose zone held one took down the connection task
+    // instead of answering `400 InvalidArgument`.
+    if !tail.is_ascii() {
+        return None;
+    }
+
+    match tail.as_bytes() {
+        [] | [b'Z'] | [b'z'] => Some(0),
+        // `+HH:MM` and `+HHMM`, both of which RFC 3339 and the SDKs produce. Matched as
+        // bytes, so there is no slicing left to get wrong.
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] | [sign @ (b'+' | b'-'), h1, h2, m1, m2] => {
+            let digit = |byte: &u8| byte.is_ascii_digit().then(|| i64::from(byte - b'0'));
+            let hours = digit(h1)? * 10 + digit(h2)?;
+            let minutes = digit(m1)? * 10 + digit(m2)?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let magnitude = hours * 3_600 + minutes * 60;
+            Some(if *sign == b'-' { -magnitude } else { magnitude })
+        }
+        _ => None,
+    }
+}
+
+/// The one form ADR-002 §3 renders a date in: ISO 8601 UTC with milliseconds.
+///
+/// The milliseconds are always `.000` — a retention is stored at second resolution, and
+/// inventing precision the store does not have would make two equal dates compare unequal
+/// as strings.
+pub fn iso8601_from_epoch_seconds(epoch: i64) -> String {
+    let days = epoch.div_euclid(86_400);
+    let rest = epoch.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
+        year,
+        month,
+        day,
+        rest / 3_600,
+        (rest % 3_600) / 60,
+        rest % 60
+    )
+}
+
+/// How many days a month has, leap years included.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// The inverse of [`days_from_civil`], by the same Howard Hinnant derivation.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    (year + i64::from(month <= 2), month, day)
+}
+
+#[cfg(test)]
+mod object_lock_tests {
+    use super::*;
+
+    #[test]
+    fn a_retain_until_date_parses_in_every_form_a_client_sends_it() {
+        // `aws s3api` passes the user's string through, so all of these arrive in practice.
+        for (value, expected) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("2027-01-01T00:00:00Z", 1_798_761_600),
+            ("2027-01-01T00:00:00.000Z", 1_798_761_600),
+            // A fraction is truncated, never rounded up: a retention is a deadline.
+            ("2027-01-01T00:00:00.999Z", 1_798_761_600),
+            ("2027-01-01T00:00:00.123456789Z", 1_798_761_600),
+            // No zone is UTC, which is the only zone anything here stores.
+            ("2027-01-01T00:00:00", 1_798_761_600),
+            ("2027-01-01t00:00:00Z", 1_798_761_600),
+            // An offset moves the instant, in both directions and both spellings.
+            ("2027-01-01T03:00:00+03:00", 1_798_761_600),
+            ("2027-01-01T03:00:00+0300", 1_798_761_600),
+            ("2026-12-31T21:00:00-03:00", 1_798_761_600),
+        ] {
+            assert_eq!(epoch_seconds_from_iso8601(value), Some(expected), "{value}");
+        }
+    }
+
+    #[test]
+    fn anything_that_is_not_a_date_is_refused_rather_than_read_as_now() {
+        // Every one of these would otherwise become a retention the caller did not set —
+        // in a product where a COMPLIANCE retention cannot be undone.
+        for junk in [
+            "",
+            "tomorrow",
+            "2027-01-01",
+            "2027-01-01T00:00",
+            "2027/01/01T00:00:00Z",
+            "2027-13-01T00:00:00Z",
+            "2027-01-32T00:00:00Z",
+            // 2027 is not a leap year, and 31 April never is a date.
+            "2027-02-29T00:00:00Z",
+            "2027-04-31T00:00:00Z",
+            "2027-01-01T24:00:00Z",
+            "2027-01-01T00:60:00Z",
+            "2027-01-01T00:00:00+99:00",
+            "2027-01-01T00:00:00+3:00",
+            "2027-01-01T00:00:00.Z",
+            "2027-01-01T00:00:00 UTC",
+            "2027-01-01T00:00:00PST",
+            "20x7-01-01T00:00:00Z",
+        ] {
+            assert_eq!(epoch_seconds_from_iso8601(junk), None, "{junk}");
+        }
+    }
+
+    #[test]
+    fn a_multibyte_character_in_the_zone_is_refused_rather_than_a_panic() {
+        // The value arrives from a client, in a header or in XML. Slicing the zone
+        // designator by byte offset panicked on anything multi-byte, which took down the
+        // connection task instead of answering `400 InvalidArgument`.
+        for junk in [
+            "2027-01-01T00:00:00+1\u{e9}1",
+            "2027-01-01T00:00:00+1\u{e9}1\u{e9}",
+            "2027-01-01T00:00:00\u{e9}",
+            "2027-01-01T00:00:00.000+\u{4e2d}\u{6587}",
+            "2027-01-01T00:00:00+\u{1f600}",
+        ] {
+            assert_eq!(epoch_seconds_from_iso8601(junk), None, "{junk}");
+        }
+    }
+
+    #[test]
+    fn rendering_and_parsing_are_inverses_at_the_awkward_dates() {
+        for iso in [
+            "1970-01-01T00:00:00.000Z",
+            "2000-02-29T12:00:00.000Z",
+            "2024-02-29T23:59:59.000Z",
+            "2026-12-31T23:59:59.000Z",
+            "2027-01-01T00:00:00.000Z",
+            "2126-07-04T08:09:10.000Z",
+        ] {
+            let epoch = epoch_seconds_from_iso8601(iso).expect(iso);
+            assert_eq!(iso8601_from_epoch_seconds(epoch), iso);
+        }
+    }
+
+    #[test]
+    fn a_rendered_date_is_the_form_the_rest_of_the_gateway_already_speaks() {
+        // The retention documents and `Last-Modified` have to agree about what a date
+        // looks like, or one of the two stops being parseable by an SDK.
+        let iso = iso8601_from_epoch_seconds(1_798_761_600);
+        assert_eq!(iso, "2027-01-01T00:00:00.000Z");
+        assert_eq!(
+            http_date_from_iso8601(&iso).as_deref(),
+            Some("Fri, 01 Jan 2027 00:00:00 GMT")
+        );
     }
 }

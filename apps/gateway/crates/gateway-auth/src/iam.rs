@@ -131,6 +131,7 @@ mod tests {
             back_storage_id: None,
             backend_bucket: None,
             created_at: "2026-09-11T12:00:00.000Z".into(),
+            lock: Default::default(),
         }
     }
 

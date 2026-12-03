@@ -280,6 +280,7 @@ mod tests {
                 _ => Some("their-bucket".into()),
             },
             created_at: "2026-09-11T12:00:00.000Z".into(),
+            lock: Default::default(),
         }
     }
 

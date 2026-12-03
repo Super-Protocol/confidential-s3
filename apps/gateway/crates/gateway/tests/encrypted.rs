@@ -33,7 +33,8 @@ use gateway_crypto::{BucketKek, ENCRYPTED_PREFIX};
 use gateway_policy::{InMemoryPolicyStore, PolicyRule};
 use gateway_proxy::{
     BackStorage, BucketProvisioner, ControlPlaneBackendResolver, EncryptedGateway,
-    InMemoryBackStorages, InMemoryBucketKeys, InMemoryObjectIndex, InternalEngine,
+    InMemoryBackStorages, InMemoryBucketKeys, InMemoryLockStore, InMemoryObjectIndex,
+    InternalEngine,
 };
 use support::chunked::ChunkedUpload;
 use support::{fake_object_store, FakeObjectStore};
@@ -66,6 +67,7 @@ fn encrypted_bucket() -> Bucket {
         back_storage_id: Some("bs-1".into()),
         backend_bucket: Some(BACKEND_BUCKET.into()),
         created_at: "2026-09-11T12:00:00.000Z".into(),
+        lock: Default::default(),
     }
 }
 
@@ -116,6 +118,8 @@ fn gateway(backend: &FakeObjectStore) -> Router {
             ),
             CHUNK,
         )),
+        locks: Arc::new(InMemoryLockStore::new()),
+        index: Arc::new(InMemoryObjectIndex::new()),
         readiness: Arc::new(AlwaysReady),
     })
     .unwrap();

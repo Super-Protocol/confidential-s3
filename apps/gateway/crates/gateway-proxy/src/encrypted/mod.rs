@@ -43,6 +43,7 @@ use http::request::Parts;
 use http::StatusCode;
 use md5::{Digest as _, Md5};
 
+use gateway_core::object_lock::ObjectLock;
 use gateway_core::{http_date_from_iso8601, Bucket, GatewayError, Operation};
 use gateway_crypto::{
     decrypting_stream, encrypting_stream, opaque_backend_key, parse_range, part_cipher_len,
@@ -54,7 +55,10 @@ use crate::chunked_body::verified_empty_stream;
 
 use aws_chunked::{plaintext_of, Plaintext};
 use gateway_auth::sigv4::chunked::SignedChunkedPayload;
-use index::{IndexedObject, IndexedPart, IndexedUpload, ListCursor, ListQuery, ObjectIndex};
+use index::{
+    IndexedDelete, IndexedObject, IndexedPart, IndexedUpload, ListCursor, ListQuery, ObjectIndex,
+    PutOutcome,
+};
 use keys::BucketKeyStore;
 use origin::{body_stream, collect, send, send_for_document, send_ok, OriginRequest};
 use xml::{DeleteOutcome, KeyEncoding};
@@ -89,6 +93,11 @@ pub struct EncryptedRequest<'a> {
     /// sent as signed `aws-chunked` under an `Authorization` header. Built during
     /// authentication because that is the only place the caller's signing key exists.
     pub signed_chunks: Option<&'a SignedChunkedPayload>,
+    /// The Object Lock this write asked for (ADR-002 §4), already authorized and
+    /// validated, or the bucket's default rule — resolved by the pipeline and written in
+    /// the *same* transaction as the index commit, which is what closes the race on this
+    /// mode. `None` on a bucket without locking, and on every read.
+    pub requested_lock: Option<ObjectLock>,
 }
 
 /// The request without its body.
@@ -103,6 +112,7 @@ struct Context<'a> {
     backend: &'a ResolvedBackend,
     key: &'a str,
     signed_chunks: Option<&'a SignedChunkedPayload>,
+    requested_lock: Option<ObjectLock>,
 }
 
 impl<'a> EncryptedRequest<'a> {
@@ -114,6 +124,7 @@ impl<'a> EncryptedRequest<'a> {
                 backend: self.backend,
                 key: self.key,
                 signed_chunks: self.signed_chunks,
+                requested_lock: self.requested_lock,
             },
             self.body,
         )
@@ -158,6 +169,19 @@ impl EncryptedGateway {
             Operation::ListBuckets => Err(GatewayError::Server(
                 "ListBuckets is not routed to a bucket".into(),
             )),
+            // Answered before routing too, from the retention store: the lock is this
+            // deployment's record and no backend holds it, least of all one that cannot
+            // read the object's name (ADR-002 §2). Listed rather than matched by a guard
+            // so that a seventh lock verb cannot be added without this arm noticing.
+            Operation::GetBucketObjectLockConfiguration
+            | Operation::PutBucketObjectLockConfiguration
+            | Operation::GetObjectRetention
+            | Operation::PutObjectRetention
+            | Operation::GetObjectLegalHold
+            | Operation::PutObjectLegalHold => Err(GatewayError::Server(format!(
+                "{} is not routed to a bucket mode",
+                operation.name()
+            ))),
         }
     }
 
@@ -283,11 +307,7 @@ impl EncryptedGateway {
 
     async fn put_object(&self, ctx: &Context<'_>, body: Body) -> Result<Response, GatewayError> {
         let Context {
-            parts,
-            bucket,
-            backend,
-            key,
-            ..
+            parts, bucket, key, ..
         } = *ctx;
 
         let kek = self.keys.resolve_bucket_kek(&bucket.id).await?;
@@ -311,8 +331,7 @@ impl EncryptedGateway {
             last_modified: String::new(),
         };
 
-        let replaced = self.index.put_object(&bucket.id, &object).await?;
-        self.forget_ciphertext(backend, replaced).await;
+        self.commit_object(ctx, &object).await?;
 
         let mut response = empty(StatusCode::OK);
         set(response.headers_mut(), ETAG, &sealed.etag);
@@ -320,7 +339,29 @@ impl EncryptedGateway {
     }
 
     async fn delete_object(&self, ctx: &Context<'_>) -> Result<Response, GatewayError> {
-        let orphan = self.index.delete_object(&ctx.bucket.id, ctx.key).await?;
+        // On a lock-enabled bucket the protection test and the delete are one transaction
+        // under the per-key advisory lock: the gateway owns the commit point here, so
+        // unlike the plaintext modes there is no window to accept. A bucket without the
+        // flag takes the path it always took, down to the same query.
+        let orphan = if ctx.bucket.lock.enabled {
+            match self
+                .index
+                .delete_object_if_unlocked(&ctx.bucket.id, ctx.key, now_epoch())
+                .await?
+            {
+                IndexedDelete::Deleted(orphan) => orphan,
+                // ADR-002 D2 and §7: with exactly one version every delete is a permanent
+                // delete, so this is AWS's permanent-delete answer, opaque body and all.
+                IndexedDelete::Protected => {
+                    return Err(GatewayError::Forbidden(format!(
+                        "object lock: '{}' is under a retention or a legal hold",
+                        ctx.key
+                    )))
+                }
+            }
+        } else {
+            self.index.delete_object(&ctx.bucket.id, ctx.key).await?
+        };
         // S3's DeleteObject is idempotent: deleting what is not there succeeds.
         self.forget_ciphertext(ctx.backend, orphan).await;
         Ok(empty(StatusCode::NO_CONTENT))
@@ -533,9 +574,12 @@ impl EncryptedGateway {
             last_modified: String::new(),
         };
 
-        let replaced = self.index.put_object(&ctx.bucket.id, &object).await?;
+        // The upload row goes whatever the commit decided. A completion refused by a lock
+        // is still a completion the client cannot retry into success, and leaving the row
+        // behind would leave an upload that `ListMultipartUploads` reports forever.
+        let committed = self.commit_object(ctx, &object).await;
         self.index.delete_upload(&upload.id).await?;
-        self.forget_ciphertext(ctx.backend, replaced).await;
+        committed?;
 
         Ok(document(xml::complete_multipart_upload(
             &format!("/{}/{}", ctx.bucket.name, upload.object_key),
@@ -734,6 +778,50 @@ impl EncryptedGateway {
         })
     }
 
+    /// Make a sealed object visible — the one commit point an encrypted bucket has.
+    ///
+    /// On a lock-enabled bucket the retention test happens *inside* that commit, which is
+    /// how ADR-002's check/write race is closed here (see
+    /// [`ObjectIndex::put_object_if_unlocked`]). The refusal lands after the bytes are
+    /// sealed and before the index points at them, so the rejected write is never
+    /// readable; the ciphertext it left behind is cleaned up like any other orphan.
+    ///
+    /// A bucket without the flag takes the path it always took, down to the same query.
+    async fn commit_object(
+        &self,
+        ctx: &Context<'_>,
+        object: &IndexedObject,
+    ) -> Result<(), GatewayError> {
+        if !ctx.bucket.lock.enabled {
+            let replaced = self.index.put_object(&ctx.bucket.id, object).await?;
+            self.forget_ciphertext(ctx.backend, replaced).await;
+            return Ok(());
+        }
+
+        match self
+            .index
+            .put_object_if_unlocked(&ctx.bucket.id, object, ctx.requested_lock, now_epoch())
+            .await?
+        {
+            PutOutcome::Written(replaced) => {
+                self.forget_ciphertext(ctx.backend, replaced).await;
+                Ok(())
+            }
+            PutOutcome::Protected => {
+                // The bytes we just sealed are unreachable: nothing points at them.
+                self.forget_ciphertext(ctx.backend, Some(object.backend_key.clone()))
+                    .await;
+                // ADR-002 §7, D2: overwriting the only version destroys the protected
+                // bytes, so it *is* the delete the lock exists to refuse, and it takes the
+                // delete's code. Opaque, like every other lock refusal.
+                Err(GatewayError::Forbidden(format!(
+                    "object lock: '{}' is under a retention or a legal hold",
+                    object.object_key
+                )))
+            }
+        }
+    }
+
     /// Remove ciphertext nothing points at any more.
     ///
     /// Best effort on purpose: the index is the truth, and an object that has already
@@ -880,6 +968,14 @@ impl AsHeaderName for &String {
     fn into_name(self) -> Option<http::HeaderName> {
         http::HeaderName::from_bytes(self.as_bytes()).ok()
     }
+}
+
+/// Seconds since the epoch, for comparing a retention against now.
+fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or_default()
 }
 
 fn empty(status: StatusCode) -> Response {

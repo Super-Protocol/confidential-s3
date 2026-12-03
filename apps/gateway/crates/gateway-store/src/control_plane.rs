@@ -30,7 +30,7 @@ use sqlx::{PgPool, Row};
 
 use gateway_auth::iam::{BucketStore, ServiceAccount, ServiceAccountStore};
 use gateway_core::sealed::{open, MasterKey, SealPurpose};
-use gateway_core::{Bucket, BucketMode, GatewayError};
+use gateway_core::{Bucket, BucketLock, BucketMode, GatewayError};
 use gateway_crypto::BucketKek;
 use gateway_policy::{PolicyRule, PolicyStore};
 use gateway_proxy::{BackStorage, BackStorageStore};
@@ -38,6 +38,19 @@ use gateway_proxy::{BackStorage, BackStorageStore};
 /// Postgres rows render their timestamps to exactly the form `ListBuckets` needs, so the
 /// gateway never has to carry a date library.
 pub(crate) const ISO8601: &str = r#"YYYY-MM-DD"T"HH24:MI:SS.MS"Z""#;
+
+/// Every column the data plane reads out of `gateway_buckets`, in one place so the two
+/// queries that read it cannot drift apart — and so `gateway-views.spec.ts` in the control
+/// plane has one list to assert the real view against.
+///
+/// The object-lock columns are ADR-002. The default retention rule is *not* among them:
+/// it is mutable through `PUT ?object-lock`, and reading it from a TTL-cached bucket
+/// record would mean a rule set by one request is invisible to the `GET` after it. It is
+/// read from [`crate::object_lock`] instead, uncached, like everything else the data plane
+/// writes.
+pub(crate) const BUCKET_COLUMNS: &str = "id, name, workspace_id, mode, back_storage_id, \
+     backend_bucket, object_lock_enabled, max_retention_days, \
+     to_char(created_at AT TIME ZONE 'UTC', '{ISO8601}') AS created_at";
 
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
@@ -162,16 +175,12 @@ impl PostgresControlPlane {
         workspace_id: &str,
         name: &str,
     ) -> Result<Option<Arc<Bucket>>, GatewayError> {
-        let row = sqlx::query(&format!(
-            "SELECT id, name, workspace_id, mode, back_storage_id, backend_bucket, \
-                    to_char(created_at AT TIME ZONE 'UTC', '{ISO8601}') AS created_at \
-             FROM gateway_buckets WHERE workspace_id = $1 AND name = $2"
-        ))
-        .bind(workspace_id)
-        .bind(name)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(store_error)?;
+        let row = sqlx::query(&bucket_query("WHERE workspace_id = $1 AND name = $2"))
+            .bind(workspace_id)
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(store_error)?;
 
         row.map(bucket_from_row).transpose()
     }
@@ -180,15 +189,11 @@ impl PostgresControlPlane {
         &self,
         workspace_id: &str,
     ) -> Result<Arc<Vec<Arc<Bucket>>>, GatewayError> {
-        let rows = sqlx::query(&format!(
-            "SELECT id, name, workspace_id, mode, back_storage_id, backend_bucket, \
-                    to_char(created_at AT TIME ZONE 'UTC', '{ISO8601}') AS created_at \
-             FROM gateway_buckets WHERE workspace_id = $1 ORDER BY name"
-        ))
-        .bind(workspace_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(store_error)?;
+        let rows = sqlx::query(&bucket_query("WHERE workspace_id = $1 ORDER BY name"))
+            .bind(workspace_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(store_error)?;
 
         rows.into_iter()
             .map(bucket_from_row)
@@ -391,6 +396,16 @@ impl PolicyStore for PostgresControlPlane {
     }
 }
 
+/// `SELECT <the bucket columns> FROM gateway_buckets <tail>`, with the date format
+/// interpolated into the column list.
+fn bucket_query(tail: &str) -> String {
+    format!(
+        "SELECT {} FROM gateway_buckets {}",
+        BUCKET_COLUMNS.replace("{ISO8601}", ISO8601),
+        tail
+    )
+}
+
 fn bucket_from_row(row: PgRow) -> Result<Arc<Bucket>, GatewayError> {
     let mode: String = row.get("mode");
     let mode = BucketMode::parse(&mode).ok_or_else(|| {
@@ -406,6 +421,19 @@ fn bucket_from_row(row: PgRow) -> Result<Arc<Bucket>, GatewayError> {
         back_storage_id: row.get("back_storage_id"),
         backend_bucket: row.get("backend_bucket"),
         created_at: row.get("created_at"),
+        lock: BucketLock {
+            // Settable only at creation (ADR-002 §10). A NULL cannot reach here through
+            // the view — the column is NOT NULL DEFAULT false — but defaulting to `false`
+            // is the only safe reading anyway: the alternative is a bucket the gateway
+            // believes is locked while the control plane never recorded it.
+            enabled: row.try_get("object_lock_enabled").unwrap_or(false),
+            // Read per request from the retention store, not from this cached record: a
+            // rule set through `PUT ?object-lock` has to be visible to the `GET` after it.
+            default_retention: None,
+            max_retention_days: row
+                .get::<Option<i32>, _>("max_retention_days")
+                .map(|days| days as u32),
+        },
     }))
 }
 

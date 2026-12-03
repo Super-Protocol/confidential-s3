@@ -25,7 +25,7 @@ is their schema.
 | --- | --- | --- |
 | `subject` | string | Service account id — the `sa_id` carried in the access-key envelope, not the human name the console shows. |
 | `object` | string | `/s3/<bucket id>/<key>`. The bucket **id**, so renaming a bucket never re-points a policy. The key is percent-encoded as it arrived. |
-| `action` | string | One of `read`, `write`, `delete`, `list`. |
+| `action` | string | One of `read`, `write`, `delete`, `list`, `lock_read`, `lock_write`, `lock_bypass`. |
 | `evidence` | object \| null | The dereferenced attestation document, verbatim. `null` when the caller brought no evidence token — and also when one could not be dereferenced. |
 
 `action` is the normalization of an S3 operation, not the operation itself:
@@ -36,10 +36,35 @@ is their schema.
 | `read` | `GetObject`, `HeadObject` |
 | `write` | `PutObject`, the whole multipart sequence |
 | `delete` | `DeleteObject`, `DeleteObjects` |
+| `lock_read` | `GetObjectLockConfiguration`, `GetObjectRetention`, `GetObjectLegalHold`, and whether a `GetObject`/`HeadObject` response carries the `x-amz-object-lock-*` headers |
+| `lock_write` | `PutObjectLockConfiguration`, `PutObjectRetention`, `PutObjectLegalHold`, and the `x-amz-object-lock-*` headers at upload time |
+| `lock_bypass` | honouring `x-amz-bypass-governance-retention: true` |
 
 A single `ListBuckets` evaluates the policy once per bucket in the workspace, with
 `action: "list"` and an empty key — so a bucket never appears in a listing the caller's
 next request would be refused for.
+
+### The three Object Lock actions
+
+ADR-002 §8 added them, and they are **independent of the four above in both directions**:
+`write` does not imply `lock_write`, and `lock_write` does not imply `write`. Reading a
+retention is not reading the object, setting one is not writing it, and bypassing a
+governance retention is a third thing that has to be grantable on its own — otherwise any
+writer could put a seven-year `COMPLIANCE` retention on the customer's own storage, which
+is a denial of service nothing can undo.
+
+`lock_bypass` is useless alone: a bypassed delete still needs `delete`, a bypassed
+overwrite still needs `write`, a bypassed unlock still needs `lock_write`.
+
+A request is normalized into one of these only on a bucket created with Object Lock
+enabled, so an account that never touches such a bucket never sees them.
+
+Two bucket-level verbs of ADR-002 §2 deliberately take the *ordinary* actions rather than
+a lock one. `GetBucketVersioning` and `ListObjectVersions` take `list`, because they report
+on the bucket's contents and a caller holding `list` already learns every key.
+`PutBucketVersioning` takes `write`, because on this deployment it can never mutate
+anything — every outcome is a no-op, a `409` or a `501` — and gating it behind the lock
+grant would only break the backup tools it exists for.
 
 ## Stability
 
@@ -47,6 +72,15 @@ The shape is **additive**. Fields may be added; the four above will not change m
 disappear, and `evidence` is always present even when it is `null`. ADR-001 §2 requires
 this: a later channel-bound trust model has to be expressible without invalidating Rego
 written today.
+
+`action`'s value set is additive in the same sense, and ADR-002 is the first time it grew.
+That has one consequence for **advanced mode** specifically, and it is worth saying
+plainly because the failure looks like a broken feature rather than a stale policy: a
+hand-written module that enumerates the actions it admits will not mention the lock ones,
+so a confined service account is **denied** them until the module is updated. That is the
+safe direction to fail in, and it means enabling Object Lock on a bucket whose service
+accounts are confined by hand-written Rego needs a policy edit before the lock verbs work.
+Prefer testing for the actions you mean to refuse over enumerating the ones you admit.
 
 Two consequences worth writing policy around:
 

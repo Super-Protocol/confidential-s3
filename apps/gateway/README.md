@@ -166,6 +166,90 @@ this deployment's database *and* its master key. The ciphertext on the backend s
 losing either, but nothing can open it or even say what it was. Backup guidance ships with
 the listing; there is no recovery path here to document because there is none.
 
+### Object Lock (ADR-002)
+
+Served on all three modes, from the gateway's own retention store rather than from any
+backend — the lock is this deployment's record, and on an encrypted bucket the backend does
+not even know the object's name. Only a bucket **created** with locking has it; the flag is
+a control-plane property and cannot be turned on afterwards, which is AWS's restriction
+kept so client expectations hold.
+
+| Verb | Policy action |
+| --- | --- |
+| `GET /{bucket}?object-lock` | `lock_read` |
+| `PUT /{bucket}?object-lock` | `lock_write` |
+| `GET /{bucket}/{key}?retention` | `lock_read` |
+| `PUT /{bucket}/{key}?retention` | `lock_write` (+ `lock_bypass` to relax) |
+| `GET /{bucket}/{key}?legal-hold` | `lock_read` |
+| `PUT /{bucket}/{key}?legal-hold` | `lock_write` |
+
+`x-amz-object-lock-mode`, `-retain-until-date` and `-legal-hold` are honoured on
+`PutObject` and `CreateMultipartUpload`, need `lock_write` **in addition to** `write`, and
+are **never forwarded to a backend** — forwarding them to a real AWS bucket with Object
+Lock on would create a lock in that backend's ledger which this deployment never recorded,
+cannot report and cannot lift. They come back on `GetObject`/`HeadObject` only to a caller
+holding `lock_read`. The versioning family (`?versioning`, `?versions`, `?versionId`) still
+answers `501`, with a message naming where versioning is set; the compatibility surface is
+SUP-994.
+
+#### A race this does not close, on `internal` and `external`
+
+A write's retention check and the write itself are not one operation on a plaintext bucket.
+The backend write *is* the commit and the gateway does not own it, so a
+`PUT ?retention` landing between the check and the bytes arriving at the backend produces
+an object under a retention that protects content the lock-setter never saw. The same shape
+applies to `DeleteObject`.
+
+**This window is accepted on `internal` and `external`, and closed on
+`external_encrypted`.** What is done about it:
+
+- the check sits immediately before the request is forwarded, so the plaintext window is
+  that one hop and no more;
+- on `external_encrypted` the gateway owns the commit point, so there is no window: the
+  protection test, the `encrypted_objects` write **and the lock the request asked for** are
+  one transaction under a per-key advisory lock, and `DeleteObject` runs its test and its
+  delete in another. Writing the lock after the commit instead would reopen the window from
+  the other side — a header-less `PutObject` landing in the gap would inherit this write's
+  lock, and a `PUT ?retention COMPLIANCE` landing there would be overwritten by it;
+- the retention *writes* (`PUT ?retention`, `PUT ?legal-hold`) take the same short per-key
+  advisory lock, which removes a second and cheaper race: two of them interleaving through
+  the read-modify-write could let a shorter date win over a longer one.
+
+A per-key lock held across the whole write would close the plaintext window too, and is
+deliberately not used: the write streams, so that pins a Postgres transaction for the
+duration of a multi-gigabyte upload — worse than the race it fixes.
+
+The client-visible consequence, which the console must not imply otherwise: **set the lock,
+then verify what it protects.** That is the only sequence that is safe against a concurrent
+writer on a plaintext bucket.
+
+#### What is not enforced yet
+
+`DeleteObjects` (`POST /{bucket}?delete`) is **not** checked against a lock, on any mode —
+so `aws s3 rm --recursive` deletes locked objects today. Neither is the
+`x-amz-bypass-governance-retention` relaxation of a `GOVERNANCE` lock implemented, which
+means a `GOVERNANCE` object is currently refused as strictly as a `COMPLIANCE` one on the
+paths that *are* checked. Both are SUP-993; this section exists so that the gap is written
+down somewhere a reader of this file will find it rather than discovered.
+
+The paths that are checked: `PutObject`, `CreateMultipartUpload`,
+`CompleteMultipartUpload` and `DeleteObject`.
+
+Two more rough edges worth knowing about rather than discovering:
+
+- **`PUT ?retention` on an `external` bucket needs the backend to answer a `HEAD`
+  honestly.** The gateway checks the object exists before creating a lock for it, and on a
+  plaintext bucket that is a `HEAD` signed with the registered backend's own credential.
+  AWS answers `403` rather than `404` for a missing key when that credential lacks
+  `s3:ListBucket`, and the gateway reports an unexpected status as `502` rather than
+  guessing — so on such a bucket a lock on a key that is not there reads as a backend
+  error. Grant the registered credential `s3:ListBucket`, or expect the `502`.
+- **A `CompleteMultipartUpload` that answers `200` with an `<Error>` body records no
+  lock.** S3 streams that document after the status line, so a failure half way through
+  cannot change the status. The gateway reads the body and declines to lock an object the
+  completion did not create; the client still sees the backend's answer verbatim, and has
+  to read it to learn the upload failed.
+
 ### Payload signing modes
 
 `x-amz-content-sha256` tells the gateway how the body is presented, and there are four
