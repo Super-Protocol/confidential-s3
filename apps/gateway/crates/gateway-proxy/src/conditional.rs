@@ -101,9 +101,18 @@ pub fn etag_list_contains(list: &str, etag: &str) -> bool {
     if list == "*" {
         return true;
     }
-    let wanted = strip_weak(etag);
     list.split(',')
-        .any(|candidate| strip_weak(candidate.trim()) == wanted)
+        .any(|candidate| etags_agree(candidate, etag))
+}
+
+/// Whether two entity-tags name the same representation — the comparison
+/// [`etag_list_contains`] makes, over one tag rather than a list.
+///
+/// For the one condition the gateway states *itself* and must therefore judge itself: a
+/// version-qualified read's `If-Match`, which a backend is free to ignore. See
+/// `screen_version_guard` in `crates/gateway/src/server.rs`.
+pub fn etags_agree(one: &str, other: &str) -> bool {
+    strip_weak(one.trim()) == strip_weak(other.trim())
 }
 
 fn strip_weak(etag: &str) -> &str {
@@ -271,5 +280,15 @@ mod tests {
         assert!(etag_list_contains("\"x\", \"abc\" , \"y\"", "\"abc\""));
         assert!(!etag_list_contains("", "\"abc\""));
         assert!(!etag_list_contains("\"x\", \"y\"", "\"abc\""));
+
+        // And the single-tag form, which a version guard compares with: the same rule, so
+        // a backend that reports `W/"abc"` to the read and `"abc"` to the check it was
+        // verified against has not changed the object underneath it.
+        assert!(etags_agree("\"abc\"", "\"abc\""));
+        assert!(etags_agree("W/\"abc\"", "\"abc\""));
+        assert!(etags_agree(" \"abc\" ", "W/\"abc\""));
+        assert!(!etags_agree("\"abc\"", "\"other\""));
+        // `*` is a list wildcard, not an entity-tag, and names nothing on its own.
+        assert!(!etags_agree("*", "\"abc\""));
     }
 }
