@@ -67,8 +67,11 @@ ADR-002, and the console is the half of it a human sees. Three things shape the 
 
 A governance bypass is offered to an `admin` alone, as a disclosure that has to be opened
 rather than a checkbox beside Delete, and never for a `COMPLIANCE` retention or a legal
-hold — neither yields to it. Everything else about a lock is open to both roles, because
-the control plane's bucket and object routes are.
+hold — neither yields to it. The matching `lock_bypass` checkbox in the service-account
+editor is admin-only for the same reason, and refused by the control plane whatever this
+console renders: an admin-only override here would protect nothing if a `user` could grant
+itself a key that overrides a retention from any S3 client. Everything else about a lock is
+open to both roles, because the control plane's bucket and object routes are.
 
 ## Configuration
 

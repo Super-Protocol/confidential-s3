@@ -25,7 +25,14 @@ import type { BucketView } from '../buckets/bucket.view';
 import { BucketsService } from '../buckets/buckets.service';
 import type { RetentionMode } from '../db/entities';
 import { normalizePrefix, type ObjectListView, type ObjectLockView, relativeName } from './object.view';
-import { explainCeiling, explainLockNotRecorded, explainRefusal, type LockIntent } from './object-lock.refusal';
+import {
+  classifyFailure,
+  explainCeiling,
+  explainLockNotRecorded,
+  explainMalformed,
+  explainRefusal,
+  type LockIntent,
+} from './object-lock.refusal';
 import { ObjectLockStore } from './object-lock.store';
 import { type ConsoleIdentity, S3GatewayService } from './s3-gateway.service';
 
@@ -405,33 +412,28 @@ export class ObjectsService {
    * Re-raise a lock-caused refusal as something readable, or return and let the generic
    * mapping have it.
    *
-   * The status code decides, not the message: the gateway's `403` body is the fixed
-   * string `Access Denied` and its `InvalidArgument` message names a ceiling this
-   * service already knows, so nothing is read out of the response.
+   * What a failure means is `classifyFailure`'s to decide — and it decides on the code,
+   * not on the status, because `500` alone cannot tell "the bytes landed and the lock did
+   * not" from an IO failure that wrote nothing.
    */
   private async rethrowLockFailure(
     error: S3ServiceException,
     lock: { bucket: BucketView; key: string; intent: LockIntent },
   ): Promise<void> {
-    const status = error.$metadata.httpStatusCode;
-
-    if (status === 403) {
-      const current = lock.bucket.objectLockEnabled ? await this.locks.forKey(lock.bucket.id, lock.key) : null;
-      throw new ForbiddenException(explainRefusal(current, lock.key, lock.intent));
-    }
-    if (error.name === 'InvalidArgument') {
-      throw new BadRequestException(explainCeiling(lock.bucket));
-    }
-    if (error.name === 'InvalidRequest') {
-      throw new BadRequestException(
-        `The data plane would not accept that lock on "${lock.key}". A retention needs both a mode and a date in the future.`,
-      );
-    }
-    // ADR-002 §6: the bytes replaced the object and the lock for them was not recorded.
-    // It is reported as a `500 InternalError`, so this is the one place a lock path has
-    // to read the gateway's own code to know which failure it is looking at.
-    if (status === 500 && lock.bucket.objectLockEnabled && lock.intent === 'overwrite') {
-      throw new InternalServerErrorException(explainLockNotRecorded(lock.key));
+    switch (classifyFailure({ status: error.$metadata.httpStatusCode, code: codeOf(error) })) {
+      case 'protected': {
+        const current = lock.bucket.objectLockEnabled ? await this.locks.forKey(lock.bucket.id, lock.key) : null;
+        throw new ForbiddenException(explainRefusal(current, lock.key, lock.intent));
+      }
+      case 'ceiling':
+        throw new BadRequestException(explainCeiling(lock.bucket));
+      case 'malformed':
+        throw new BadRequestException(explainMalformed(lock.key));
+      case 'lock-not-recorded':
+        throw new InternalServerErrorException(explainLockNotRecorded(lock.key));
+      default:
+        // Not about Object Lock. `asHttpFailure` has it.
+        return;
     }
   }
 
@@ -479,6 +481,17 @@ function deletable(lock: ObjectLockView | null, bypassGovernance: boolean): bool
 /** A per-key refusal in the shape `DeleteObjects` reports one, with the reason filled in. */
 function refusalFor(locks: Map<string, ObjectLockView>, key: string): { key: string; message: string } {
   return { key, message: explainRefusal(locks.get(key) ?? null, key, 'delete') };
+}
+
+/**
+ * The S3 error code the gateway sent.
+ *
+ * For a code the SDK does not model — which every one of ADR-002's is — `name` is the
+ * code string. `Code` is read first anyway: it is what the XML actually carried, and a
+ * future modelled code would change `name` and not it.
+ */
+function codeOf(error: S3ServiceException): string {
+  return (error as unknown as { Code?: string }).Code ?? error.name;
 }
 
 /**

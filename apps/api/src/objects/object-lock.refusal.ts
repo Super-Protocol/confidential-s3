@@ -4,6 +4,37 @@ import type { ObjectLockView } from './object.view';
 /** What the caller was trying to do, which decides how a refusal is best explained. */
 export type LockIntent = 'delete' | 'overwrite' | 'retention' | 'legal-hold';
 
+/** A data-plane failure, reduced to the two fields that decide what it means. */
+export type DataPlaneFailure = { status: number | undefined; code: string };
+
+/**
+ * Which readable answer a data-plane failure maps to, or `null` for "not about Object
+ * Lock — let the generic mapping have it".
+ */
+export type RefusalKind = 'protected' | 'ceiling' | 'malformed' | 'lock-not-recorded' | null;
+
+/**
+ * Classify a data-plane failure on a lock path.
+ *
+ * **The code decides, never the message.** The gateway's `403` body is the fixed string
+ * `Access Denied` and carries nothing else by design (ADR-002 §7); its `InvalidArgument`
+ * message names a ceiling this service already knows; and `LockNotRecorded` has a code of
+ * its own precisely so that nobody has to match prose to find it.
+ *
+ * That last one is the reason this is a function and not an inline chain of `if`s. The
+ * gateway answers `InternalError` for a config, server, IO or policy failure, and a
+ * failed multipart part is a `500` too — so "any `500` on a write to a lock-enabled
+ * bucket" would report a failed upload as a successful one with a missing lock, which is
+ * the opposite of what happened. Only the code tells them apart.
+ */
+export function classifyFailure(failure: DataPlaneFailure): RefusalKind {
+  if (failure.status === 403) return 'protected';
+  if (failure.code === 'LockNotRecorded') return 'lock-not-recorded';
+  if (failure.code === 'InvalidArgument') return 'ceiling';
+  if (failure.code === 'InvalidRequest') return 'malformed';
+  return null;
+}
+
 /**
  * Why the data plane refused, in words.
  *
@@ -48,11 +79,18 @@ export function explainCeiling(bucket: BucketView): string {
     : `A retention on a bucket in "${bucket.name}" may run at most ${bucket.maxRetentionDays} day(s) from now, which is this bucket's maximum retention period. Pick an earlier date, or raise the maximum first.`;
 }
 
+/** A retention the data plane would not accept at all, as opposed to a wrong value. */
+export function explainMalformed(key: string): string {
+  return `The data plane would not accept that lock on "${key}". A retention needs both a mode and a date in the future.`;
+}
+
 /**
  * ADR-002 §6: the write reached the backend and the lock it was to carry did not.
  *
  * It is a `5xx` rather than a refusal because the bytes have already replaced the object,
- * so "denied" would be false. The only useful thing to say is which half happened.
+ * so "denied" would be false. The only useful thing to say is which half happened — and
+ * this is said only for the gateway's own `LockNotRecorded` code, never for a `500` whose
+ * code says something else.
  */
 export function explainLockNotRecorded(key: string): string {
   return `"${key}" was written, but the Object Lock for it could not be recorded. The bytes landed; the lock did not. Check the object's lock before relying on it, and set it again if it is missing.`;

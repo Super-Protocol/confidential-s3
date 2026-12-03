@@ -155,9 +155,18 @@ and whether anything can be done about it.
 A governance bypass is signed with a **second** system credential, `console-bypass`, minted
 the first time an admin asks for one. The browsing credential deliberately holds no
 `lock_bypass`, so the key every listing, download and upload uses cannot delete an object a
-retention is protecting; and the bypass grant exists only in a workspace where it has
-actually been used. The role check is in `ObjectsService`, not on the route, so the gate
-travels with the capability.
+retention is protecting; and the bypass grant exists only in a workspace where an override
+has been asked for. It is minted before the request is signed, so the row records the ask
+and not its outcome — the split is about the blast radius of the credential in constant
+use, not about keeping an audit trail. The role check is in `ObjectsService`, not on the
+route, so the gate travels with the capability.
+
+`lock_bypass` is admin-only in `GrantsService` too, and that is the half that matters: a
+grant carrying it is an S3 key that overrides a `GOVERNANCE` retention from any client, so
+an admin-only override in the console would protect nothing if a `user` could grant itself
+one. Adding the action needs the admin role; keeping one that is already on the grant does
+not, because the editor sends the whole action set on every save and a rule about what the
+set *contains* would make every other checkbox on that bucket unusable for a `user`.
 
 Two secrets are shown exactly once and cannot be retrieved again, because they are not
 stored: a service account's `secretKey` (only its salt is kept — ADR-001 §2) and a

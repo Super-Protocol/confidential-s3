@@ -27,8 +27,12 @@ export const CONSOLE_SERVICE_ACCOUNT_NAME = 'console';
  * Separate from the browsing account on purpose (ADR-002 §6). The key that signs every
  * listing, download and upload holds no `lock_bypass`, so it cannot delete or overwrite
  * an object a `GOVERNANCE` retention is protecting; this one is minted the first time an
- * admin asks for a bypass, on the bucket they asked for it on, and its grant row is the
- * record that they did.
+ * admin asks for a bypass, on the bucket they asked for it on.
+ *
+ * It is minted *before* the request is signed, so its row records that an override was
+ * asked for and not that one happened — a gateway that refuses the request still leaves
+ * the grant behind. The point of the split is the blast radius of the credential in
+ * constant use, not an audit trail.
  */
 export const CONSOLE_BYPASS_SERVICE_ACCOUNT_NAME = 'console-bypass';
 
@@ -43,8 +47,8 @@ export const CONSOLE_BYPASS_SERVICE_ACCOUNT_NAME = 'console-bypass';
  *
  * There are two, both per workspace, both created on first use and both granted on a
  * bucket the first time they are needed for it. The browsing one is what every listing,
- * download and upload is signed with; the bypass one exists only where an admin has
- * actually bypassed a `GOVERNANCE` retention, and is the only credential here that can.
+ * download and upload is signed with; the bypass one exists only where an admin has asked
+ * to bypass a `GOVERNANCE` retention, and is the only credential here that can.
  * Splitting them is what keeps the key in constant use from being able to delete an
  * object a retention is protecting.
  *

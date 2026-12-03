@@ -1,6 +1,6 @@
 import type { BucketView } from '../buckets/bucket.view';
 import type { ObjectLockView } from './object.view';
-import { explainCeiling, explainLockNotRecorded, explainRefusal } from './object-lock.refusal';
+import { classifyFailure, explainCeiling, explainLockNotRecorded, explainRefusal } from './object-lock.refusal';
 
 /**
  * The sentences the console puts in place of the data plane's opaque `403`.
@@ -94,5 +94,33 @@ describe('explaining a lock that was not recorded', () => {
 
     expect(message).toContain('The bytes landed; the lock did not.');
     expect(message).toContain('a.bin');
+  });
+});
+
+describe('classifying a data-plane failure on a lock path', () => {
+  it('reads the code and not the status, so a 500 is not assumed to be a missing lock', () => {
+    // The whole point. The gateway answers `InternalError` for a config, server, IO or
+    // policy failure, and a failed multipart part is a `500` too. Reporting any of those
+    // as "the bytes landed; the lock did not" would tell the uploader their upload
+    // succeeded when it had not.
+    expect(classifyFailure({ status: 500, code: 'LockNotRecorded' })).toBe('lock-not-recorded');
+
+    for (const code of ['InternalError', 'ServiceUnavailable', 'SlowDown']) {
+      expect(classifyFailure({ status: 500, code })).toBeNull();
+    }
+  });
+
+  it('maps the refusal, the ceiling and a malformed retention', () => {
+    // A `403` is the one case decided by status: ADR-002 §7 gives every lock refusal the
+    // same opaque `AccessDenied`, so there is no finer code to read.
+    expect(classifyFailure({ status: 403, code: 'AccessDenied' })).toBe('protected');
+    expect(classifyFailure({ status: 400, code: 'InvalidArgument' })).toBe('ceiling');
+    expect(classifyFailure({ status: 400, code: 'InvalidRequest' })).toBe('malformed');
+  });
+
+  it('leaves anything else to the generic mapping', () => {
+    expect(classifyFailure({ status: 404, code: 'NoSuchKey' })).toBeNull();
+    expect(classifyFailure({ status: 409, code: 'InvalidBucketState' })).toBeNull();
+    expect(classifyFailure({ status: undefined, code: '' })).toBeNull();
   });
 });

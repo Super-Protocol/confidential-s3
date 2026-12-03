@@ -305,6 +305,59 @@ test('offers the lock grants on a lock-enabled bucket and nowhere else', async (
   await expect(lockedCard.getByLabel('Bypass governance')).not.toBeChecked();
 });
 
+test('does not offer a user the bypass grant, and keeps one an admin set', async ({ page, browser }) => {
+  const bucket = uniqueName('grants-role');
+  const account = uniqueName('bypass-key');
+  await createLockedBucket(page, bucket);
+
+  await page.goto('/service-accounts');
+  await page.getByRole('button', { name: 'New access key' }).click();
+  const form = page.getByRole('dialog');
+  await form.getByLabel('Name', { exact: true }).fill(account);
+  await form.getByRole('button', { name: 'Create', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'I have copied it' }).click();
+  await page.getByRole('link', { name: account }).click();
+
+  const card = page.locator('form').filter({ has: page.getByRole('button', { name: `Save ${bucket}` }) });
+  await card.getByLabel('Delete', { exact: true }).check();
+  await card.getByLabel('Bypass governance').check();
+  await card.getByRole('button', { name: `Save ${bucket}` }).click();
+  await expect(page.getByText(`Grants for ${bucket} saved.`)).toBeVisible();
+
+  const { context, page: member } = await signInAsNewMember(page, browser, 'user');
+  try {
+    await member.goto('/service-accounts');
+    await member.getByRole('link', { name: account }).click();
+    const memberCard = member.locator('form').filter({ has: member.getByRole('button', { name: `Save ${bucket}` }) });
+
+    // No checkbox: a grant carrying `lock_bypass` is an S3 key that overrides a
+    // GOVERNANCE retention from any client, so an admin-only override in the file
+    // browser would protect nothing if this were tickable.
+    await expect(memberCard.getByLabel('Set locks')).toBeVisible();
+    await expect(memberCard.getByLabel('Bypass governance')).toHaveCount(0);
+    // Visible all the same, as a kept badge — "nothing ticked" must never mean "nothing
+    // granted" without saying so.
+    await expect(memberCard.getByText('Also granted, and kept by a save:')).toBeVisible();
+    await expect(memberCard.getByText('lock_bypass')).toBeVisible();
+
+    // And a save by the member keeps it rather than dropping it on the floor.
+    await memberCard.getByLabel('Read', { exact: true }).check();
+    await memberCard.getByRole('button', { name: `Save ${bucket}` }).click();
+    await expect(member.getByText(`Grants for ${bucket} saved.`)).toBeVisible();
+    await member.reload();
+    await expect(memberCard.getByText('lock_bypass')).toBeVisible();
+    await expect(memberCard.getByLabel('Read', { exact: true })).toBeChecked();
+  } finally {
+    await context.close();
+  }
+
+  // The admin's view still shows it as a ticked checkbox rather than a badge. Navigated
+  // rather than reloaded: inviting the member above left this page on the roster.
+  await page.goto('/service-accounts');
+  await page.getByRole('link', { name: account }).click();
+  await expect(card.getByLabel('Bypass governance')).toBeChecked();
+});
+
 test('lets a user set a lock and never offers them the override', async ({ page, browser }) => {
   const bucket = uniqueName('roles');
   const key = 'member.txt';

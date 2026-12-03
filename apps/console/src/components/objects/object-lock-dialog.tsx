@@ -223,7 +223,7 @@ export function ObjectLockDialog({ bucket, object, role }: ObjectLockDialogProps
                 <input type="hidden" name="mode" value="GOVERNANCE" />
                 <p className="text-muted-foreground text-xs">
                   Shortening or lifting a retention early is a governance bypass. It is signed with a credential issued
-                  for this purpose alone, and the grant that lets it happen is created the first time it is used.
+                  for this purpose alone, separate from the one the file browser signs with.
                 </p>
                 <div className="flex flex-col gap-2">
                   <Label htmlFor={`override-until-${object.key}`}>New date, or leave empty to lift it entirely</Label>
