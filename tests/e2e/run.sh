@@ -169,31 +169,46 @@ log 'creating the external buckets on the external s3 and seeding their routing'
 E2E_BIN="${E2E_DIR}/.bin"
 MC_RELEASE='RELEASE.2025-08-13T08-35-41Z'
 
-fetch_cli_clients() {
-  mkdir -p "${E2E_BIN}"
+# An `aws` or `mc` already on PATH is used as it is — the GitHub runners ship the AWS CLI,
+# and a developer who has either installed does not need a second copy.
+resolve_aws_cli() {
+  if command -v aws >/dev/null 2>&1; then
+    command -v aws
+    return
+  fi
   if [[ ! -x "${E2E_BIN}/aws" ]]; then
-    log 'fetching the AWS CLI'
+    log 'fetching the AWS CLI' >&2
     local work
     work="$(mktemp -d)"
     curl -fsSL -o "${work}/awscli.zip" 'https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip'
     unzip -q "${work}/awscli.zip" -d "${work}"
-    "${work}/aws/install" -i "${E2E_BIN}/aws-cli" -b "${E2E_BIN}" --update
+    "${work}/aws/install" -i "${E2E_BIN}/aws-cli" -b "${E2E_BIN}" --update >&2
     rm -rf "${work}"
   fi
+  echo "${E2E_BIN}/aws"
+}
+
+resolve_mc() {
+  if command -v mc >/dev/null 2>&1; then
+    command -v mc
+    return
+  fi
   if [[ ! -x "${E2E_BIN}/mc" ]]; then
-    log 'fetching the MinIO client'
+    log 'fetching the MinIO client' >&2
     curl -fsSL -o "${E2E_BIN}/mc" \
       "https://github.com/minio/mc/releases/download/${MC_RELEASE}/mc.linux-amd64.${MC_RELEASE}"
     chmod +x "${E2E_BIN}/mc"
   fi
+  echo "${E2E_BIN}/mc"
 }
 
 if [[ "${E2E_SKIP_CLI:-0}" == '1' ]]; then
   log 'E2E_SKIP_CLI=1 — the aws and mc specs will be skipped'
 else
-  fetch_cli_clients
-  export E2E_AWS_CLI="${E2E_BIN}/aws"
-  export E2E_MC="${E2E_BIN}/mc"
+  mkdir -p "${E2E_BIN}"
+  E2E_AWS_CLI="$(resolve_aws_cli)"
+  E2E_MC="$(resolve_mc)"
+  export E2E_AWS_CLI E2E_MC
   "${E2E_AWS_CLI}" --version
   "${E2E_MC}" --version | head -1
 fi
