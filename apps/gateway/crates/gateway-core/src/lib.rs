@@ -17,7 +17,9 @@ pub use object_lock::{apply_lock_change, Bypass, LockChange, ObjectLock, Request
 pub use s3::{classify, resolve_addressing, Addressing, AddressingStyle, Operation};
 pub use sealed::{MasterKey, SealPurpose};
 pub use time::http_date_from_iso8601;
-pub use time::{epoch_seconds_from_iso8601, iso8601_from_epoch_seconds};
+pub use time::{
+    epoch_seconds_from_http_date, epoch_seconds_from_iso8601, iso8601_from_epoch_seconds,
+};
 pub use types::{
     Bucket, BucketLock, BucketMode, Decision, DefaultRetention, Evidence, NormalizedRequest,
     PolicyAction, RetentionMode,

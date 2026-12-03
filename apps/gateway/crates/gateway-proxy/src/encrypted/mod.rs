@@ -8,8 +8,10 @@
 //! sealing and opening in the middle.
 //!
 //! What stays identical is the client's view. The same SDK calls, the same XML, the same
-//! range semantics, the same ETags. That is the claim `tests/e2e` makes by running the
-//! CRUD, multipart and presigned suites against an encrypted bucket unchanged.
+//! range semantics, the same ETags, and the same answer to a conditional read — see
+//! [`crate::conditional`], which this path has to evaluate itself. That is the claim
+//! `tests/e2e` makes by running the CRUD, multipart and presigned suites against an
+//! encrypted bucket unchanged.
 //!
 //! Nothing is buffered. A `PutObject` seals as the body arrives and a `GetObject` opens
 //! as the backend's response arrives, a chunk at a time — see [`gateway_crypto::stream`].
@@ -44,7 +46,9 @@ use http::StatusCode;
 use md5::{Digest as _, Md5};
 
 use gateway_core::object_lock::{Bypass, ObjectLock};
-use gateway_core::{http_date_from_iso8601, Bucket, GatewayError, Operation, VersionIds};
+use gateway_core::{
+    epoch_seconds_from_iso8601, http_date_from_iso8601, Bucket, GatewayError, Operation, VersionIds,
+};
 use gateway_crypto::{
     decrypting_stream, encrypting_stream, opaque_backend_key, parse_range, part_cipher_len,
     DataKey, ObjectLayout, PartLayout,
@@ -54,6 +58,7 @@ use crate::backend::ResolvedBackend;
 use crate::bulk_delete::MAX_DELETE_KEYS;
 use crate::checksum::{verify_content_md5, verify_content_sha256};
 use crate::chunked_body::verified_empty_stream;
+use crate::conditional::{self, Precondition};
 
 use aws_chunked::{plaintext_of, Plaintext};
 use gateway_auth::sigv4::chunked::SignedChunkedPayload;
@@ -265,6 +270,26 @@ impl EncryptedGateway {
                 return Err(GatewayError::NoSuchVersion);
             }
         }
+
+        // The conditional headers, decided here because nothing else can (RFC 9110
+        // §13.2.2). On the plaintext modes the backend holds the object and evaluates
+        // them; here it holds ciphertext under an opaque name, so the index row that was
+        // just read *is* the representation's ETag and last-modified.
+        //
+        // After the version comparison above, so that a `?versionId=` naming bytes that
+        // are gone answers `404 NoSuchVersion` rather than a precondition about the bytes
+        // that replaced them — the same order the plaintext modes arrive at, where the id
+        // is verified a step before any header is installed.
+        match conditional::evaluate_read(
+            &ctx.parts.headers,
+            &object.etag,
+            epoch_seconds_from_iso8601(&object.last_modified),
+        ) {
+            Precondition::Failed => return Err(GatewayError::PreconditionFailed),
+            Precondition::NotModified => return Ok(not_modified(&object)),
+            Precondition::Serve => {}
+        }
+
         let range = parse_range(header(ctx.parts, "range").as_deref(), object.size)?;
         let resolved = object.layout.resolve(range);
 
@@ -1060,6 +1085,22 @@ fn user_metadata(parts: &Parts) -> BTreeMap<String, String> {
             Some((suffix.to_string(), value.to_str().ok()?.to_string()))
         })
         .collect()
+}
+
+/// The `304` a conditional read earns: the validators the client's condition was about,
+/// and nothing else.
+///
+/// Not [`object_headers`]: RFC 9110 §15.4.5 limits a `304` to the fields that would have
+/// been sent with the `200` *and are relevant to cache validation*, which is what AWS
+/// answers too. Sending the content type and the user metadata as well would describe a
+/// body this response does not have.
+fn not_modified(object: &IndexedObject) -> Response {
+    let mut response = empty(StatusCode::NOT_MODIFIED);
+    set(response.headers_mut(), ETAG, &object.etag);
+    if let Some(date) = http_date_from_iso8601(&object.last_modified) {
+        set(response.headers_mut(), LAST_MODIFIED, &date);
+    }
+    response
 }
 
 fn object_headers(headers: &mut http::HeaderMap, object: &IndexedObject) {

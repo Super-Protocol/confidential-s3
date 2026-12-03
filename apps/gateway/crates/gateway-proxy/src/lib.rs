@@ -12,12 +12,17 @@
 //! Two families are served by the gateway on *every* mode rather than routed anywhere:
 //! [`object_lock`], because the lock is this deployment's record and no backend holds it,
 //! and [`versions`], because no backend under any mode has versioning to report.
+//!
+//! [`conditional`] is the mirror image of those two: a conditional read is answered by the
+//! backend on the modes that have one, and by the gateway on the mode where the backend
+//! holds nothing it could compare.
 
 mod addressing;
 pub mod backend;
 pub mod bulk_delete;
 pub mod checksum;
 mod chunked_body;
+pub mod conditional;
 pub mod encrypted;
 mod exact_len_body;
 pub mod forwarder;

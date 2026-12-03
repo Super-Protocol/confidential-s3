@@ -82,6 +82,66 @@ describe.each(SERVED_BUCKETS)('object CRUD against a $mode bucket', ({ bucket: B
     expect(await body(ranged.Body)).toEqual(payload.subarray(1000, 1100));
   });
 
+  it('answers a conditional GET and HEAD the way AWS does', async () => {
+    // What SUP-1001 fixed, on all three modes. `external_encrypted` ignored these four
+    // headers entirely — its backend holds ciphertext under an opaque name, so there is
+    // nothing there to compare against — and the plaintext modes forwarded them to a
+    // Garage that implements only the two answering `304`, so a contradictory `If-Match`
+    // was served the object too. A conditional GET is what every cache and every sync tool
+    // does first, so the three modes have to agree, and this is the spec that says so.
+    const key = 'conditional/etag.txt';
+    await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: key, Body: 'conditional bytes' }));
+
+    const read = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
+    const etag = read.ETag as string;
+    const modified = read.LastModified as Date;
+    const before = new Date(modified.getTime() - 60_000);
+    const after = new Date(modified.getTime() + 60_000);
+
+    // `If-Match`: these bytes, or nothing. The ETag compared is the one the *client* was
+    // given, which on an encrypted bucket is the plaintext's and never the ciphertext's.
+    const served = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key, IfMatch: etag }));
+    expect((await body(served.Body)).toString()).toBe('conditional bytes');
+    const contradicted = await failure(
+      s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key, IfMatch: '"not-this-object"' })),
+    );
+    expect(contradicted.status).toBe(412);
+    expect(contradicted.code).toBe('PreconditionFailed');
+
+    // `If-None-Match`: a client that already holds these bytes is told so rather than sent
+    // them a second time — `304`, not the `412` the same failure earns on a write.
+    for (const unchanged of [
+      await failure(s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key, IfNoneMatch: etag }))),
+      await failure(s3.send(new HeadObjectCommand({ Bucket: BUCKET, Key: key, IfNoneMatch: etag }))),
+    ]) {
+      expect(unchanged.status).toBe(304);
+    }
+    const stale = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key, IfNoneMatch: '"something-else"' }));
+    expect((await body(stale.Body)).toString()).toBe('conditional bytes');
+
+    // The two dates, against the `Last-Modified` this very read reported.
+    const notSince = await failure(s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key, IfModifiedSince: after })));
+    expect(notSince.status).toBe(304);
+    await expect(
+      s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key, IfModifiedSince: before })),
+    ).resolves.toBeDefined();
+
+    const changedSince = await failure(
+      s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key, IfUnmodifiedSince: before })),
+    );
+    expect(changedSince.status).toBe(412);
+    await expect(
+      s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key, IfUnmodifiedSince: after })),
+    ).resolves.toBeDefined();
+
+    // RFC 9110 §13.2.2's precedence, which is the one S3 documents: the ETag header decides
+    // and the date beside it is never consulted. `If-Unmodified-Since` alone would refuse
+    // this read.
+    await expect(
+      s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key, IfMatch: etag, IfUnmodifiedSince: before })),
+    ).resolves.toBeDefined();
+  });
+
   it('deletes one object and reports the next read as missing', async () => {
     await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: 'doomed.txt', Body: 'x' }));
     await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: 'doomed.txt' }));
